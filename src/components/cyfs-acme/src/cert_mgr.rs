@@ -848,6 +848,17 @@ pub trait DnsProviderFactory: Send + Sync + 'static {
         }
         Ok(())
     }
+
+    /// Use the parameters of the manager handling this order. Factories can
+    /// be shared between gateway instances and overlapping config reloads.
+    async fn wait_configured_propagation(
+        &self,
+        domain: &str,
+        key_hash: &str,
+        _params: &Value,
+    ) -> Result<()> {
+        self.wait_propagation(domain, key_hash).await
+    }
 }
 pub type DnsProviderFactoryRef = Arc<dyn DnsProviderFactory>;
 
@@ -1322,26 +1333,38 @@ impl AcmeCertManager {
         let Some(cert_stub) = cert_stub else {
             return Ok(());
         };
-        let factory = cert_stub
+        let Some(provider) = cert_stub
             .inner
             .acme_item
             .data
             .clone()
             .and_then(|data| serde_json::from_value::<DnsProviderInfo>(data).ok())
-            .and_then(|info| {
-                self.dns_provider_factories
-                    .read()
-                    .unwrap()
-                    .get(info.dns_provider.as_str())
-                    .cloned()
-            });
-        match factory {
-            Some(factory) => {
+        else {
+            return Ok(());
+        };
+        let factory = self
+            .dns_provider_factories
+            .read()
+            .unwrap()
+            .get(&provider.dns_provider)
+            .cloned();
+        let Some(factory) = factory else {
+            return Ok(());
+        };
+
+        let domain = dns_challenge_name(&challenge.domain);
+        match self
+            .config
+            .dns_providers
+            .as_ref()
+            .and_then(|configs| configs.get(&provider.dns_provider))
+        {
+            Some(params) if !params.is_null() => {
                 factory
-                    .wait_propagation(&dns_challenge_name(&challenge.domain), key_hash)
+                    .wait_configured_propagation(&domain, key_hash, params)
                     .await
             }
-            None => Ok(()),
+            _ => factory.wait_propagation(&domain, key_hash).await,
         }
     }
 

@@ -97,6 +97,8 @@ impl AcmeDnsApiProviderFactory {
 #[serde(deny_unknown_fields)]
 struct AcmeDnsApiProviderConfig {
     credential_path: PathBuf,
+    #[serde(default)]
+    propagation_delay_secs: u32,
 }
 
 #[async_trait::async_trait]
@@ -128,6 +130,28 @@ impl DnsProviderFactory for AcmeDnsApiProviderFactory {
                 domain,
                 self.propagation_timeout
             ));
+        }
+        Ok(())
+    }
+
+    async fn wait_configured_propagation(
+        &self,
+        domain: &str,
+        key_hash: &str,
+        params: &serde_json::Value,
+    ) -> Result<()> {
+        let config = AcmeDnsApiProviderConfig::deserialize(params)?;
+        self.wait_propagation(domain, key_hash).await?;
+        if config.propagation_delay_secs > 0 {
+            log::info!(
+                "ACME TXT visible on authoritative servers for {}, waiting {}s before CA validation",
+                domain,
+                config.propagation_delay_secs
+            );
+            tokio::time::sleep(Duration::from_secs(u64::from(
+                config.propagation_delay_secs,
+            )))
+            .await;
         }
         Ok(())
     }
@@ -567,9 +591,8 @@ mod tests {
     #[tokio::test]
     async fn propagation_is_checked_and_times_out() {
         let fixture = Fixture::new(Duration::from_millis(200));
-        call(&fixture.provider().await, "add_challenge", "one")
-            .await
-            .unwrap();
+        let provider = fixture.provider().await;
+        call(&provider, "add_challenge", "one").await.unwrap();
         fixture.service.visible_after.store(3, Ordering::SeqCst);
         fixture.factory.wait_propagation(NAME, "one").await.unwrap();
         assert!(fixture.service.checks.load(Ordering::SeqCst) > 3);
@@ -579,5 +602,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not visible"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_delay_starts_after_authoritative_visibility() {
+        let fixture = Fixture::new(Duration::from_millis(200));
+        let params = json!({"credential_path": fixture.credential, "propagation_delay_secs": 630});
+        let provider = fixture
+            .factory
+            .create(Weak::new(), params.clone())
+            .await
+            .unwrap();
+        call(&provider, "add_challenge", "one").await.unwrap();
+        fixture.service.visible_after.store(3, Ordering::SeqCst);
+        let start = tokio::time::Instant::now();
+        fixture
+            .factory
+            .wait_configured_propagation(NAME, "one", &params)
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(630) + Duration::from_millis(15));
+
+        let start = tokio::time::Instant::now();
+        fixture
+            .factory
+            .wait_configured_propagation(NAME, "missing", &params)
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        let without_delay = json!({"credential_path": fixture.credential});
+        let start = tokio::time::Instant::now();
+        fixture
+            .factory
+            .wait_configured_propagation(NAME, "one", &without_delay)
+            .await
+            .unwrap();
+        assert!(start.elapsed().is_zero());
     }
 }

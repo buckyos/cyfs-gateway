@@ -42,6 +42,7 @@
 #       # "fields": {"api_token": "***"}}; read before every write, a replaced token
 #       # needs no restart
 #       credential_path: /opt/buckyos/security/dns_credentials/home-example-com.json
+#       propagation_delay_secs: 0  # extra wait after authoritative TXT visibility, before CA validation
 #     sn-dns:          # writes the challenge at the BuckyOS SN, waits 65 seconds
 #       sn: https://sn.buckyos.ai
 #       key_path: ***

@@ -691,7 +691,7 @@ HTTP S2S provider 场景使用 `app_did` 加载应用身份；不要从字段名
 | 名字 | 参数 | 行为 |
 | --- | --- | --- |
 | `sn-dns` | `sn`、`key_path`、`device_config_path`、`access_token?` | 用设备身份把挑战写到 SN，固定等待 65 秒 |
-| `dns-api` | 只有 `credential_path`，拒绝未知字段 | 用凭据文件里的 token 把挑战写到 DNS 服务商；按值增删，`<域名>` 和 `*.<域名>` 共用挑战名不互相覆盖；轮询权威 NS，最多 5 分钟 |
+| `dns-api` | 必填 `credential_path`，可选 `propagation_delay_secs`（非负整数，默认 0） | 用凭据文件里的 token 按值增删挑战，最多轮询权威 NS 5 分钟。TXT 可见后再等配置的秒数才通知 CA，可用于递归解析器缓存 NXDOMAIN 的域名。 |
 
 `dns-api` 的凭据文件是
 `{"schema": "buckyos.dns_credential.v1", "provider": "<服务商 id>", "fields": {…}, "endpoint"?: "…"}`，`schema` 必填，权限 0600，
