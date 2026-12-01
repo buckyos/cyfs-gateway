@@ -32,8 +32,8 @@
 #     - host: "*.example.org"
 #       challenge_type: dns-01
 #       dns_provider: dns-api
-#     # 同一 group 的条目共用一次订单、一份 CSR 和一张证书（两个域名都在 SAN 中），
-#     # 证书会写入每个 host 自己的身份目录；组内校验方式必须一致
+#     # 同一 group 的 ACME 成员共用一次订单、一份 CSR 和一张 SAN 证书，
+#     # 证书写入各成员的身份目录。组内校验方式必须一致，手工证书不参与续期
 #     - host: elon.web3.example.com
 #       group: elon.web3.example.com
 #       challenge_type: dns-01

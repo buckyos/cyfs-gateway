@@ -42,3 +42,5 @@ src/apps/bns-webui/pnpm-lock.yaml
 src/apps/bns-webui/dist/
 src/apps/bns-webui/node_modules/
 **/*.exe
+.opencode/package-lock.json
+.vscode/launch.json

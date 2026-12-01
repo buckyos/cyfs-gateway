@@ -379,8 +379,7 @@ impl AcmeOrderSession {
         // 2. 处理每个授权
         if let Some(order_info) = &self.order_info {
             for auth_url in &order_info.authorizations {
-                // 获取挑战信息。挑战的 domain 保留授权标识符（通配符授权会是
-                // `*.example.com`），响应方据此在同一组内找到证书。
+                // The responder uses the authorization name to find the group member.
                 let challenges = self
                     .client
                     .get_challenge(auth_url, directory.clone())
@@ -704,12 +703,17 @@ impl AcmeClient {
                     ))
                 })?;
 
+        let domain = if authz.wildcard {
+            format!("*.{}", authz.identifier.value)
+        } else {
+            authz.identifier.value.clone()
+        };
         let mut challengs = vec![];
         for challenge in authz.challenges.iter() {
             match challenge.type_ {
                 ChallengeType::Http01 => {
                     challengs.push(Challenge {
-                        domain: authz.identifier.value.clone(),
+                        domain: domain.clone(),
                         url: challenge.url.clone(),
                         data: ChallengeData::Http01 {
                             token: challenge.token.clone(),
@@ -719,7 +723,7 @@ impl AcmeClient {
                 }
                 ChallengeType::Dns01 => {
                     challengs.push(Challenge {
-                        domain: authz.identifier.value.clone(),
+                        domain: domain.clone(),
                         url: challenge.url.clone(),
                         data: ChallengeData::Dns01 {
                             token: challenge.token.clone(),
@@ -729,7 +733,7 @@ impl AcmeClient {
                 }
                 ChallengeType::TlsAlpn01 => {
                     challengs.push(Challenge {
-                        domain: authz.identifier.value.clone(),
+                        domain: domain.clone(),
                         url: challenge.url.clone(),
                         data: ChallengeData::TlsAlpn01 {
                             cert: Arc::new(self.compute_tls_alpn_01_key(
@@ -1418,6 +1422,8 @@ enum OrderStatus {
 #[derive(Debug, Deserialize)]
 struct AuthzResponse {
     identifier: Identifier,
+    #[serde(default)]
+    wildcard: bool,
     status: String,
     expires: String,
     challenges: Vec<ChallengeResponse>,

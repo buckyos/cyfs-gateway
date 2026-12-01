@@ -688,8 +688,9 @@ host，证书按各条目自己的 `identity`（缺省为 host）分别安装到
 TLS 握手拿到同一张证书。组内 `challenge_type`、`dns_provider`、扁平数据和 `identity_manager`
 必须一致；主域名取组内第一个非 `*.` 的 host（决定 CSR CN 和工作目录）。`<domain>` 与
 `*.<domain>` 的 DNS-01 授权落在同一个 `_acme-challenge.<domain>`，provider 必须按值增删，不能
-用一条 TXT 覆盖另一条。组内任一身份目录里是 `manual` 证书时整组不下单；已有各自有效证书的
-host 在组内任一证书需要续期时合并续期一次。不同条目（组或单域名）出现相同 host 视为配置错误。
+用一条 TXT 覆盖另一条。每个 host 独立检查其证书是否可用、是否需要续期。已有有效证书的 host 可继续使用，
+直到任一 ACME 成员需要签发或续期，再为全部 ACME 成员合并下单。持有 `manual` 证书的成员保持独立。
+不同条目（组或单域名）出现相同 host 视为配置错误。
 
 `check_interval` 和 `renew_before_expiry` 的单位是秒，默认 12 小时、证书有效期（notAfter − notBefore）的三分之一。
 `renew_before_expiry` 不短于证书有效期时按默认处理。续期失败后从 30 秒开始加倍重试：现有证书剩余超过一天时最长
@@ -710,7 +711,7 @@ host 在组内任一证书需要续期时合并续期一次。不同条目（组
 
 证书的归属看身份路径里 `server.meta.json` 的 `renewal.manager`：`acme` 由 ACME 签发和续期；
 `manual` 是用户上传的，ACME 对这个 host 不下单、不覆盖、不重试，状态为 `manual`。只看 host 自己的身份目录，
-父域的手工通配证书不影响它；同一个 `group` 内任一 host 是 `manual` 时，整组都停止下达新订单。
+父域的手工通配证书不影响它。组内 `manual` 成员不参与 ACME 下单和安装，其余成员继续合并签发和续期。
 
 ### `self_cert_report`
 

@@ -289,12 +289,10 @@ fn validate_acme_host(host: &str) -> Result<()> {
         ));
     }
     match host.strip_prefix("*.") {
-        Some(rest) if rest.is_empty() || rest.contains('*') || !rest.contains('.') => {
-            Err(anyhow!(
-                "acme host {} is not a valid wildcard certificate domain",
-                host
-            ))
-        }
+        Some(rest) if rest.trim_end_matches('.').is_empty() || rest.contains('*') => Err(anyhow!(
+            "acme host {} is not a valid wildcard certificate domain",
+            host
+        )),
         None if host.contains('*') => Err(anyhow!(
             "acme host {} is not a valid ACME certificate domain",
             host
@@ -6350,9 +6348,12 @@ mod tests {
 
     #[test]
     fn acme_host_rejects_bare_wildcards() {
-        for host in ["*", "*.com", "api.*.example.com"] {
+        for host in ["*", "*.", "*..", "api.*.example.com"] {
             let result = build_acme_items(&acme_config(json!([{ "host": host }])));
             assert!(result.is_err(), "{host}");
+        }
+        for host in ["*.lan", "*.internal", "*.localhost"] {
+            assert!(build_acme_items(&acme_config(json!([{ "host": host }]))).is_ok());
         }
     }
 }

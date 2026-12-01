@@ -3,7 +3,7 @@ use crate::acme_client::{
 };
 use crate::default_challenge_responder::DefaultChallengeResponder;
 use crate::{Challenge, ChallengeData, ChallengeType};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cyfs_identity_cert::{
     CertManager, InstalledCertificate, certificate_manager, certificate_summary,
     install_acme_certificate, installed_certificate, reissue_requested,
@@ -25,6 +25,7 @@ use boa_engine::{JsString, JsValue};
 use buckyos_js_runtime::{JsPkgManager, JsPkgManagerRef};
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::RwLock;
@@ -53,14 +54,14 @@ struct CertInfo {
 
 enum CertState {
     None,
-    Ready(CertInfo),
-    Renewing(CertInfo),
-    /// Uploaded by the user, usable or not: never ordered or replaced here.
-    Manual(Option<CertInfo>),
+    Ready,
+    Renewing(chrono::DateTime<chrono::Utc>),
+    Manual,
 }
 
 struct CertMutPart {
     state: CertState,
+    certificates: HashMap<String, CertInfo>,
     last_error: Option<AcmeCertError>,
     next_retry_at: Option<u64>,
     /// Orders that failed for another reason than the network or the server's
@@ -82,6 +83,16 @@ struct RefusedOrders {
 }
 
 const REFUSED_ORDERS_FILE: &str = "refused_orders.json";
+const PENDING_GROUP_CERTIFICATE_FILE: &str = "pending_group_certificate.json";
+
+#[derive(Serialize, Deserialize)]
+struct IssuedCertificate {
+    #[serde(default)]
+    group_domains: Vec<String>,
+    domains: Vec<String>,
+    fullchain: Vec<u8>,
+    private_key: Vec<u8>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CertCheck {
@@ -198,16 +209,10 @@ impl Drop for CertStubInner {
         }
     }
 }
+#[derive(Clone)]
 pub struct CertStub {
     inner: Arc<CertStubInner>,
-}
-
-impl Clone for CertStub {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
+    selected_member: String,
 }
 
 impl std::fmt::Display for CertStub {
@@ -229,6 +234,7 @@ impl CertStub {
             .ok()
             .and_then(|content| serde_json::from_slice::<RefusedOrders>(&content).ok())
             .unwrap_or_default();
+        let selected_member = normalize_domain(&acme_item.primary().host);
         Self {
             inner: Arc::new(CertStubInner {
                 order_locks: cert_order_locks(&acme_item.domains()),
@@ -241,12 +247,14 @@ impl CertStub {
                 restart: tokio::sync::Notify::new(),
                 mut_part: Mutex::new(CertMutPart {
                     state: CertState::None,
+                    certificates: HashMap::new(),
                     last_error: refused.last_error,
                     next_retry_at: None,
                     refused_orders: refused.count,
                 }),
                 handle: Mutex::new(None),
             }),
+            selected_member,
         }
     }
 
@@ -303,16 +311,14 @@ impl CertStub {
 
     pub fn get_cert(&self) -> Option<Arc<CertifiedKey>> {
         let mut_part = self.inner.mut_part.lock().unwrap();
-        match &mut_part.state {
-            CertState::Ready(info) | CertState::Renewing(info) | CertState::Manual(Some(info))
-                if chrono::Utc::now() < info.expires =>
-            {
-                Some(info.key.clone())
-            }
-            _ => None,
-        }
+        mut_part
+            .certificates
+            .get(&self.selected_member)
+            .filter(|info| chrono::Utc::now() < info.expires)
+            .map(|info| info.key.clone())
     }
 
+    #[cfg(test)]
     fn status(&self) -> AcmeCertStatus {
         self.status_for(self.inner.acme_item.primary())
     }
@@ -331,21 +337,31 @@ impl CertStub {
                 warn!("read installed certificate failed, stub: {}, {}", self, e);
                 None
             });
+        let manual = self.is_member_manual(member);
         let mut_part = self.inner.mut_part.lock().unwrap();
+        let usable = mut_part
+            .certificates
+            .get(&normalize_domain(&member.host))
+            .is_some_and(|info| chrono::Utc::now() < info.expires);
         AcmeCertStatus {
             host: member.host.clone(),
-            state: match &mut_part.state {
-                // Uploaded since the last check.
-                _ if self.is_manual() => AcmeCertState::Manual,
+            state: match mut_part.state {
+                _ if manual => AcmeCertState::Manual,
+                CertState::Renewing(_) if usable => AcmeCertState::Renewing,
+                CertState::None if usable && working && !mut_part.is_stopped() => {
+                    AcmeCertState::Renewing
+                }
+                _ if usable => AcmeCertState::Ready,
                 _ if mut_part.is_stopped() => AcmeCertState::Stopped,
-                CertState::None if working => AcmeCertState::Ordering,
-                CertState::None => AcmeCertState::None,
-                CertState::Ready(_) => AcmeCertState::Ready,
-                CertState::Renewing(_) => AcmeCertState::Renewing,
-                CertState::Manual(_) => AcmeCertState::Manual,
+                _ if working => AcmeCertState::Ordering,
+                _ => AcmeCertState::None,
             },
-            last_error: mut_part.last_error.clone(),
-            next_retry_at: mut_part.next_retry_at,
+            last_error: if manual {
+                None
+            } else {
+                mut_part.last_error.clone()
+            },
+            next_retry_at: if manual { None } else { mut_part.next_retry_at },
             installed,
         }
     }
@@ -376,52 +392,53 @@ impl CertStub {
     // then the group is issued once and installed under every identity.
     fn refresh_cert(&self) -> Result<CertCheck> {
         let roots = &self.inner.identity_roots;
-        let mut infos = Vec::with_capacity(self.inner.acme_item.members().len());
-        let mut manual = false;
+        let mut certificates = HashMap::new();
+        let mut has_automatic_member = false;
+        let mut missing = false;
         let mut needs_order = false;
+        let mut earliest_expiry = None;
         for member in self.inner.acme_item.members() {
             let identity = self.identity_for(member);
             let info = self.load_identity_cert_info_for(&member.host, identity)?;
-            if certificate_manager(roots, identity) == Some(CertManager::Manual) {
-                manual = true;
+            if !self.is_member_manual(member) {
+                has_automatic_member = true;
+                match &info {
+                    Some(info) => {
+                        needs_order |=
+                            Self::cert_needs_renewal(info) || reissue_requested(roots, identity);
+                        earliest_expiry =
+                            Some(earliest_expiry.map_or(info.expires, |expiry| {
+                                std::cmp::min(expiry, info.expires)
+                            }));
+                    }
+                    None => missing = true,
+                }
             }
-            match &info {
-                Some(info)
-                    if !Self::cert_needs_renewal(info)
-                        && !reissue_requested(roots, identity) => {}
-                _ => needs_order = true,
+            if let Some(info) = info {
+                certificates.insert(normalize_domain(&member.host), info);
             }
-            infos.push(info);
         }
-        let primary_info = infos
-            .get(self.primary_index())
-            .and_then(|info| info.clone());
-        let (state, check) = if manual {
-            (CertState::Manual(primary_info), CertCheck::Manual)
-        } else if !needs_order {
-            let info = primary_info.expect("every member has a certificate");
-            (CertState::Ready(info), CertCheck::Current)
-        } else if let Some(info) = primary_info {
-            // Keep serving the certificate we have while the group is issued.
-            (CertState::Renewing(info), CertCheck::OrderNeeded)
-        } else {
+        let (state, check) = if !has_automatic_member {
+            (CertState::Manual, CertCheck::Manual)
+        } else if missing {
             (CertState::None, CertCheck::OrderNeeded)
+        } else if !needs_order {
+            (CertState::Ready, CertCheck::Current)
+        } else {
+            (
+                CertState::Renewing(
+                    earliest_expiry.expect("every automatic member has a certificate"),
+                ),
+                CertCheck::OrderNeeded,
+            )
         };
         let mut mut_part = self.inner.mut_part.lock().unwrap();
         mut_part.state = state;
+        mut_part.certificates = certificates;
         if check != CertCheck::OrderNeeded {
             self.clear_failures(&mut mut_part);
         }
         Ok(check)
-    }
-
-    fn primary_index(&self) -> usize {
-        self.inner
-            .acme_item
-            .members()
-            .iter()
-            .position(|member| !member.host.starts_with("*."))
-            .unwrap_or(0)
     }
 
     fn clear_failures(&self, mut_part: &mut CertMutPart) {
@@ -448,13 +465,21 @@ impl CertStub {
     }
 
     // Returns false when it is not tried again by itself.
-    fn note_failure(&self, error: &anyhow::Error, retry_delay: Duration) -> bool {
+    fn note_failure(
+        &self,
+        error: &anyhow::Error,
+        retry_delay: Duration,
+        installing_group_certificate: bool,
+    ) -> bool {
         let mut mut_part = self.inner.mut_part.lock().unwrap();
         mut_part.last_error = Some(AcmeCertError {
             message: format!("{error:#}").chars().take(MAX_ERROR_CHARS).collect(),
             at: unix_now(),
         });
-        if matches!(mut_part.state, CertState::None) && Self::counts_as_refused(error) {
+        if !installing_group_certificate
+            && matches!(mut_part.state, CertState::None)
+            && Self::counts_as_refused(error)
+        {
             mut_part.refused_orders += 1;
             let refused = RefusedOrders {
                 count: mut_part.refused_orders,
@@ -468,7 +493,7 @@ impl CertStub {
                 warn!("save {} failed: {}", path.display(), e);
             }
         }
-        let stopped = mut_part.is_stopped();
+        let stopped = !installing_group_certificate && mut_part.is_stopped();
         mut_part.next_retry_at =
             (!stopped).then(|| unix_now().saturating_add(retry_delay.as_secs()));
         !stopped
@@ -481,17 +506,20 @@ impl CertStub {
         self.load_cert();
     }
 
-    // Any uploaded certificate of the group stops the order: replacing one member
-    // while keeping the others would leave the certificate split.
+    fn is_member_manual(&self, member: &AcmeHostMember) -> bool {
+        certificate_manager(&self.inner.identity_roots, self.identity_for(member))
+            == Some(CertManager::Manual)
+    }
+
     fn is_manual(&self) -> bool {
-        let roots = &self.inner.identity_roots;
         self.inner
             .acme_item
             .members()
             .iter()
-            .any(|member| certificate_manager(roots, self.identity_for(member)) == Some(CertManager::Manual))
+            .all(|member| self.is_member_manual(member))
     }
 
+    #[cfg(test)]
     fn load_identity_cert_info(&self) -> Result<Option<CertInfo>> {
         let primary = self.inner.acme_item.primary();
         let identity = self.identity_for(primary);
@@ -620,9 +648,108 @@ impl CertStub {
         chrono::Utc::now() >= info.expires - info.renew_before
     }
 
+    fn pending_group_certificate_path(&self) -> Option<PathBuf> {
+        (self.inner.acme_item.members().len() > 1)
+            .then(|| self.inner.work_dir.join(PENDING_GROUP_CERTIFICATE_FILE))
+    }
+
+    fn certificate_domains(&self) -> Vec<String> {
+        let mut domains: Vec<_> = self
+            .inner
+            .acme_item
+            .members()
+            .iter()
+            .map(|member| normalize_domain(&member.host))
+            .collect();
+        domains.sort_unstable();
+        domains
+    }
+
+    fn automatic_domains(&self) -> Vec<String> {
+        self.inner
+            .acme_item
+            .members()
+            .iter()
+            .filter(|member| !self.is_member_manual(member))
+            .map(|member| normalize_domain(&member.host))
+            .collect()
+    }
+
+    fn load_pending_group_certificate(&self) -> Result<Option<IssuedCertificate>> {
+        let Some(path) = self.pending_group_certificate_path() else {
+            return Ok(None);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {} failed", path.display()));
+            }
+        };
+        let group_domains = self.certificate_domains();
+        if let Ok(certificate) = serde_json::from_slice::<IssuedCertificate>(&bytes)
+            && (certificate.group_domains == group_domains
+                || (certificate.group_domains.is_empty() && certificate.domains == group_domains))
+            && self
+                .automatic_domains()
+                .iter()
+                .all(|domain| certificate.domains.contains(domain))
+            && self
+                .validate_pending_group_certificate(&certificate)
+                .is_ok()
+        {
+            return Ok(Some(certificate));
+        }
+        warn!(
+            "discard unusable pending group certificate: {}",
+            path.display()
+        );
+        std::fs::remove_file(&path).with_context(|| format!("remove {} failed", path.display()))?;
+        Ok(None)
+    }
+
+    fn validate_pending_group_certificate(&self, certificate: &IssuedCertificate) -> Result<()> {
+        let leaf = X509::from_pem(&certificate.fullchain)?;
+        let private_key = PKey::private_key_from_pem(&certificate.private_key)?;
+        for member in self.inner.acme_item.members() {
+            if self.is_member_manual(member) {
+                continue;
+            }
+            validate_identity_certificate(
+                &self.inner.identity_roots,
+                self.identity_for(member),
+                &member.host,
+                &leaf,
+                &private_key,
+            )?;
+        }
+        let info = self.cert_info(&certificate.fullchain, &certificate.private_key)?;
+        anyhow::ensure!(
+            !Self::cert_needs_renewal(&info),
+            "pending certificate needs renewal"
+        );
+        Ok(())
+    }
+
+    fn save_pending_group_certificate(
+        &self,
+        path: &Path,
+        certificate: &IssuedCertificate,
+    ) -> Result<()> {
+        // A private temporary file keeps the key protected and publishes the pair together.
+        let mut staged = tempfile::NamedTempFile::new_in(&self.inner.work_dir)?;
+        serde_json::to_writer(staged.as_file_mut(), certificate)?;
+        staged.as_file().sync_all()?;
+        staged.persist(path)?;
+        #[cfg(unix)]
+        std::fs::File::open(&self.inner.work_dir)?.sync_all()?;
+        Ok(())
+    }
+
     // Returns false when the order was overtaken by an uploaded certificate.
-    async fn order_inner(&self, issued_cert: &mut Option<(Vec<u8>, Vec<u8>)>) -> Result<bool> {
-        if self.is_manual() {
+    async fn order_inner(&self, issued_cert: &mut Option<IssuedCertificate>) -> Result<bool> {
+        let mut domains = self.automatic_domains();
+        if domains.is_empty() {
             info!(
                 "skip acme order, stub: {} has a manual certificate",
                 self
@@ -631,13 +758,20 @@ impl CertStub {
         }
         if issued_cert.is_none() {
             let mut order = AcmeOrderSession::new(
-                self.inner.acme_item.domains(),
+                domains.clone(),
                 self.inner.acme_client.clone(),
                 self.inner.responder.clone(),
             );
-            *issued_cert = Some(order.start().await?);
+            let (fullchain, private_key) = order.start().await?;
+            *issued_cert = Some(IssuedCertificate {
+                group_domains: self.certificate_domains(),
+                domains,
+                fullchain,
+                private_key,
+            });
+            domains = self.automatic_domains();
         }
-        if self.is_manual() {
+        if domains.is_empty() {
             info!(
                 "discard issued cert, stub: {} has a manual certificate",
                 self
@@ -646,18 +780,47 @@ impl CertStub {
         }
         // An installation failure must retry the downloaded certificate, not
         // consume another issuance for the same identifiers.
-        let (cert_data, key_data) = issued_cert.as_ref().unwrap();
-        let info = self.cert_info(cert_data, key_data)?;
+        let certificate = issued_cert.as_ref().unwrap();
+        let pending_path = self.pending_group_certificate_path();
+        if !domains
+            .iter()
+            .all(|domain| certificate.domains.contains(domain))
+        {
+            if let Some(path) = &pending_path {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("remove {} failed", path.display()));
+                    }
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(path) = &pending_path
+            && !path.try_exists()?
+        {
+            self.validate_pending_group_certificate(certificate)?;
+            self.save_pending_group_certificate(path, certificate)
+                .with_context(|| {
+                    format!("persist pending group certificate at {}", path.display())
+                })?;
+        }
+        let info = self.cert_info(&certificate.fullchain, &certificate.private_key)?;
 
         for member in self.inner.acme_item.members() {
+            if !domains.contains(&normalize_domain(&member.host)) || self.is_member_manual(member) {
+                continue;
+            }
             let identity = self.identity_for(member).to_string();
             install_acme_certificate(
                 &self.inner.identity_roots,
                 &identity,
                 &member.host,
                 &self.inner.work_dir,
-                cert_data,
-                key_data,
+                &certificate.fullchain,
+                &certificate.private_key,
                 info.renew_before,
             )?;
 
@@ -667,23 +830,28 @@ impl CertStub {
             );
         }
 
+        if let Some(path) = &pending_path
+            && let Err(error) = std::fs::remove_file(path)
+            && error.kind() != ErrorKind::NotFound
         {
-            let mut mut_part = self.inner.mut_part.lock().unwrap();
-            mut_part.state = CertState::Ready(info);
-            self.clear_failures(&mut mut_part);
+            warn!("remove {} failed: {}", path.display(), error);
         }
 
-        Ok(true)
+        Ok(self.refresh_cert()? == CertCheck::Current)
     }
 
     async fn start_order(&self) -> Result<()> {
         loop {
             // Make an existing certificate available even while another manager is
             // renewing it and holds the order lock.
+            let pending = self
+                .pending_group_certificate_path()
+                .is_some_and(|path| path.exists());
             match self.refresh_cert()? {
-                CertCheck::Current => return Ok(()),
+                CertCheck::Current if !pending => return Ok(()),
+                CertCheck::Current => {}
                 CertCheck::OrderNeeded => {
-                    if self.inner.mut_part.lock().unwrap().is_stopped() {
+                    if !pending && self.inner.mut_part.lock().unwrap().is_stopped() {
                         let _ = tokio::time::timeout(
                             MANUAL_CHECK_INTERVAL,
                             self.inner.restart.notified(),
@@ -714,12 +882,22 @@ impl CertStub {
         }
         let _order_guards = order_guards;
         let mut interval = 15;
+        let pending_path = self.pending_group_certificate_path();
         let mut issued_cert = None;
         loop {
+            if issued_cert.is_none() {
+                issued_cert = self.load_pending_group_certificate()?;
+            }
             match self.refresh_cert()? {
-                CertCheck::Current => return Ok(true),
+                CertCheck::Current if issued_cert.is_none() => return Ok(true),
                 CertCheck::Manual => return Ok(false),
-                CertCheck::OrderNeeded => {}
+                CertCheck::OrderNeeded
+                    if issued_cert.is_none()
+                        && self.inner.mut_part.lock().unwrap().is_stopped() =>
+                {
+                    return Ok(false);
+                }
+                _ => {}
             }
             let result = self.order_inner(&mut issued_cert).await;
 
@@ -736,11 +914,20 @@ impl CertStub {
                         "order cert failed, stub: {}, {:#}; retry in {:?}",
                         self, e, retry_delay
                     );
-                    if !self.note_failure(&e, retry_delay) {
+                    let installing_group_certificate =
+                        issued_cert.is_some() && pending_path.is_some();
+                    if !self.note_failure(&e, retry_delay, installing_group_certificate) {
                         error!("order cert stopped, stub: {}", self);
                         return Ok(false);
                     }
-                    match self.wait_for_retry(retry_delay).await? {
+                    if pending_path.as_ref().is_some_and(|path| path.is_file()) {
+                        // Recheck validity when retrying a staged certificate after a long delay.
+                        issued_cert = None;
+                    }
+                    match self
+                        .wait_for_retry(retry_delay, installing_group_certificate)
+                        .await?
+                    {
                         RetryWait::Elapsed => {}
                         RetryWait::Restarted => interval = 15,
                         RetryWait::Superseded => {
@@ -754,8 +941,8 @@ impl CertStub {
 
     fn max_retry_secs(&self) -> u64 {
         match &self.inner.mut_part.lock().unwrap().state {
-            CertState::Renewing(info)
-                if info.expires - chrono::Utc::now() > chrono::Duration::days(1) =>
+            CertState::Renewing(expires)
+                if *expires - chrono::Utc::now() > chrono::Duration::days(1) =>
             {
                 MAX_EARLY_RETRY_SECS
             }
@@ -763,15 +950,23 @@ impl CertStub {
         }
     }
 
-    async fn wait_for_retry(&self, retry_delay: Duration) -> Result<RetryWait> {
+    async fn wait_for_retry(
+        &self,
+        retry_delay: Duration,
+        installing_group_certificate: bool,
+    ) -> Result<RetryWait> {
         let retry_at = tokio::time::Instant::now() + retry_delay;
         loop {
             let check_at = retry_at.min(tokio::time::Instant::now() + Duration::from_secs(60));
             let restarted = tokio::time::timeout_at(check_at, self.inner.restart.notified())
                 .await
                 .is_ok();
-            if self.refresh_cert()? != CertCheck::OrderNeeded {
-                return Ok(RetryWait::Superseded);
+            match self.refresh_cert()? {
+                CertCheck::Manual => return Ok(RetryWait::Superseded),
+                CertCheck::Current if !installing_group_certificate => {
+                    return Ok(RetryWait::Superseded);
+                }
+                _ => {}
             }
             if restarted {
                 return Ok(RetryWait::Restarted);
@@ -1302,23 +1497,6 @@ impl AcmeCertManager {
     }
 
     pub fn add_acme_item(&self, item: AcmeItem) -> Result<()> {
-        {
-            let certs = self.certs.read().unwrap();
-            for existing in certs.values() {
-                if !existing.inner.acme_item.overlaps(&item) {
-                    continue;
-                }
-                if existing.inner.acme_item.same_group(&item) {
-                    return Ok(());
-                }
-                return Err(anyhow::anyhow!(
-                    "acme host {} is already part of another certificate: {:?}",
-                    item.primary().host,
-                    existing.inner.acme_item.domains()
-                ));
-            }
-        }
-
         let primary = item.primary().host.clone();
         let work_dir = buckyos_kit::path_join(
             &self.config.keystore_path,
@@ -1341,6 +1519,19 @@ impl AcmeCertManager {
         let responder = { self.responder.lock().unwrap().clone().unwrap() };
         let identity_roots = item.identity_roots(&self.config.identity_manager)?;
         let mut certs = self.certs.write().unwrap();
+        for existing in certs.values() {
+            if !existing.inner.acme_item.overlaps(&item) {
+                continue;
+            }
+            if existing.inner.acme_item.same_group(&item) {
+                return Ok(());
+            }
+            return Err(anyhow::anyhow!(
+                "acme host {} is already part of another certificate: {:?}",
+                item.primary().host,
+                existing.inner.acme_item.domains()
+            ));
+        }
         let cert_stub = CertStub::new(
             item,
             work_dir,
@@ -1366,39 +1557,23 @@ impl AcmeCertManager {
 
     pub fn get_cert_by_host(&self, host: &str) -> Option<CertStub> {
         let certs = self.certs.read().unwrap();
-        if let Some(cert) = certs.get(host) {
-            info!("find tls config for host: {}", host);
-            return Some(cert.clone());
-        }
-
-        for (key, stub) in certs.iter() {
-            if key.eq_ignore_ascii_case(host) {
-                info!("find tls config for host: {}", host);
-                return Some(stub.clone());
-            }
-        }
-
-        for stub in certs.values() {
-            if stub.inner.acme_item.contains_host(host) {
-                info!(
-                    "find tls config for host: {} ==> {:?}",
-                    host,
-                    stub.inner.acme_item.domains()
-                );
-                return Some(stub.clone());
-            }
-        }
-
-        for stub in certs.values() {
-            for domain in stub.inner.acme_item.domains() {
-                if wildcard_covers(host, &domain) {
-                    info!("find tls config for host: {} ==> {}", host, domain);
-                    return Some(stub.clone());
-                }
-            }
-        }
-
-        None
+        let host = normalize_domain(host);
+        let members = || {
+            certs.values().flat_map(|stub| {
+                stub.inner
+                    .acme_item
+                    .members()
+                    .iter()
+                    .map(move |member| (stub, member))
+            })
+        };
+        let (stub, member) = members()
+            .find(|(_, member)| normalize_domain(&member.host) == host)
+            .or_else(|| members().find(|(_, member)| wildcard_covers(&host, &member.host)))?;
+        info!("find tls config for host: {} ==> {}", host, member.host);
+        let mut selected = stub.clone();
+        selected.selected_member = normalize_domain(&member.host);
+        Some(selected)
     }
 
     fn check_all_certs(&self) -> Result<()> {
@@ -1607,8 +1782,7 @@ impl AcmeCertManager {
         }
     }
 
-    /// Every managed host, sorted by name. All members of a certificate share its
-    /// state; each reports the certificate installed in its own identity.
+    /// Every managed host, sorted by name, with its own certificate availability.
     pub fn cert_statuses(&self) -> Vec<AcmeCertStatus> {
         let certs = self
             .certs
@@ -2036,9 +2210,8 @@ mod tests {
         wait_until(|| stub.get_cert().is_some()).await;
         {
             let mut state = stub.inner.mut_part.lock().unwrap();
-            let CertState::Renewing(info) = &mut state.state else {
-                panic!("expected renewal")
-            };
+            assert!(matches!(state.state, CertState::Renewing(_)));
+            let info = state.certificates.get_mut("example.com").unwrap();
             info.expires = chrono::Utc::now() - chrono::Duration::seconds(1);
         }
         assert!(stub.get_cert().is_none());
@@ -2081,7 +2254,7 @@ mod tests {
         let stub = test_stub(&manager, "example.com");
         let start = tokio::time::Instant::now();
         assert!(
-            stub.wait_for_retry(Duration::from_secs(3600))
+            stub.wait_for_retry(Duration::from_secs(3600), false)
                 .await
                 .unwrap()
                 == RetryWait::Elapsed
@@ -2089,10 +2262,13 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_secs(3600));
 
         let start = tokio::time::Instant::now();
-        let (loaded, ()) = tokio::join!(stub.wait_for_retry(Duration::from_secs(3600)), async {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            install_test_cert(&stub, 90);
-        });
+        let (loaded, ()) = tokio::join!(
+            stub.wait_for_retry(Duration::from_secs(3600), false),
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                install_test_cert(&stub, 90);
+            }
+        );
         assert_eq!(loaded.unwrap(), RetryWait::Superseded);
         assert!(start.elapsed() < Duration::from_secs(3600));
         assert!(stub.get_cert().is_some());
@@ -2210,9 +2386,8 @@ mod tests {
         // Expired: not served any more, still nobody else's to replace.
         {
             let mut mut_part = stub.inner.mut_part.lock().unwrap();
-            let CertState::Manual(Some(info)) = &mut mut_part.state else {
-                panic!("expected a manual certificate")
-            };
+            assert!(matches!(mut_part.state, CertState::Manual));
+            let info = mut_part.certificates.get_mut("example.com").unwrap();
             info.expires = chrono::Utc::now() - chrono::Duration::seconds(1);
         }
         assert!(stub.get_cert().is_none());
@@ -2623,6 +2798,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_group_resumes_installation_after_restart_without_a_new_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = MockAcme::new().await;
+        let dns = Arc::new(FakeDns::default());
+        dns.propagates.store(true, Ordering::SeqCst);
+        let roots = IdentityRoots::new(temp.path().join("identity"), temp.path().join("security"));
+        let wildcard = roots
+            .x509_paths("*.example.com", IdentityUsage::Server)
+            .unwrap();
+        let blocked_dir = wildcard.private_key.parent().unwrap();
+        std::fs::create_dir_all(blocked_dir.parent().unwrap()).unwrap();
+        std::fs::write(blocked_dir, "block installation of the second member").unwrap();
+
+        let manager = dns_group_manager(temp.path(), &server, "test-group-resume", &dns).await;
+        let stub = manager.get_cert_by_host("example.com").unwrap();
+        wait_until(|| stub.status().last_error.is_some()).await;
+        let first = installed_certificate(&roots, "example.com")
+            .unwrap()
+            .unwrap();
+        assert!(
+            installed_certificate(&roots, "*.example.com")
+                .unwrap()
+                .is_none()
+        );
+        let pending_path = stub.pending_group_certificate_path().unwrap();
+        assert!(pending_path.is_file());
+        assert_eq!(server.orders(), 1);
+        stub.cancel_load();
+        drop(manager);
+
+        std::fs::remove_file(blocked_dir).unwrap();
+        // Even with an independently valid certificate restored for the other
+        // member, the group still has a shared installation to finish.
+        let (old_cert, old_key) = generate_test_cert("*.example.com", 90);
+        install_acme_certificate(
+            &roots,
+            "*.example.com",
+            "*.example.com",
+            pending_path.parent().unwrap(),
+            &old_cert,
+            &old_key,
+            chrono::Duration::days(7),
+        )
+        .unwrap();
+        let manager = dns_group_manager(temp.path(), &server, "test-group-resume", &dns).await;
+        wait_until(|| {
+            !pending_path.exists()
+                && manager
+                    .cert_statuses()
+                    .iter()
+                    .all(|status| status.state == AcmeCertState::Ready)
+        })
+        .await;
+
+        let second = installed_certificate(&roots, "*.example.com")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.fingerprint, first.fingerprint);
+        assert_eq!(server.orders(), 1);
+        assert!(!pending_path.exists());
+    }
+
+    #[tokio::test]
     async fn existing_host_certificates_are_merged_on_the_next_order() {
         let temp = tempfile::tempdir().unwrap();
         let server = MockAcme::new().await;
@@ -2663,12 +2901,35 @@ mod tests {
             before[0].installed.as_ref().unwrap().fingerprint,
             before[1].installed.as_ref().unwrap().fingerprint
         );
+        for (member, host) in [
+            ("example.com", "example.com"),
+            ("*.example.com", "sub.example.com"),
+        ] {
+            let installed = installed_certificate(&roots, member).unwrap().unwrap();
+            let served = manager.get_cert_by_host(host).unwrap().get_cert().unwrap();
+            assert_eq!(
+                certificate_summary(&served.cert[0]).unwrap().fingerprint,
+                installed.fingerprint
+            );
+        }
 
-        // One of the old certificates goes away: renew the whole group once.
-        let paths = roots
-            .x509_paths("*.example.com", IdentityUsage::Server)
-            .unwrap();
-        std::fs::remove_file(&paths.fullchain).unwrap();
+        // The wildcard is still usable, but it alone has entered its renewal window.
+        let now = chrono::Utc::now();
+        let (cert, key) = generate_test_cert_between(
+            "*.example.com",
+            now - chrono::Duration::days(87),
+            now + chrono::Duration::days(3),
+        );
+        install_acme_certificate(
+            &roots,
+            "*.example.com",
+            "*.example.com",
+            &seed_work,
+            &cert,
+            &key,
+            chrono::Duration::days(7),
+        )
+        .unwrap();
         manager.check_all_certs().unwrap();
         wait_until(|| server.orders() == 1).await;
         wait_until(|| {
@@ -2691,6 +2952,102 @@ mod tests {
             after[1].installed.as_ref().unwrap().fingerprint
         );
         assert_eq!(server.orders(), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_member_is_excluded_and_can_rejoin_the_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = MockAcme::new().await;
+        let dns = Arc::new(FakeDns::default());
+        dns.propagates.store(true, Ordering::SeqCst);
+        let roots = IdentityRoots::new(temp.path().join("identity"), temp.path().join("security"));
+        let (fullchain_pem, key_pem) = generate_test_cert("example.com", 90);
+        install_manual_certificates(
+            &roots,
+            &[PreparedCertificate {
+                host: "example.com".into(),
+                fullchain_pem,
+                key_pem,
+            }],
+        )
+        .unwrap();
+        let manual = installed_certificate(&roots, "example.com")
+            .unwrap()
+            .unwrap();
+
+        let manager = dns_group_manager(temp.path(), &server, "test-group-manual", &dns).await;
+        wait_until(|| {
+            manager.cert_statuses().iter().any(|status| {
+                status.host == "*.example.com" && status.state == AcmeCertState::Ready
+            })
+        })
+        .await;
+        let wildcard = installed_certificate(&roots, "*.example.com")
+            .unwrap()
+            .unwrap();
+        assert_eq!(wildcard.dns_names, ["*.example.com"]);
+        assert_eq!(
+            installed_certificate(&roots, "example.com")
+                .unwrap()
+                .unwrap(),
+            manual
+        );
+        assert_eq!(server.orders(), 1);
+
+        clear_manual_mark(&roots, "example.com").unwrap();
+        assert!(manager.restart_cert("example.com"));
+        wait_until(|| {
+            server.orders() == 2
+                && manager.cert_statuses().iter().all(|status| {
+                    status.state == AcmeCertState::Ready
+                        && status.installed.as_ref().is_some_and(|cert| {
+                            cert.dns_names.len() == 2 && cert.manager == Some(CertManager::Acme)
+                        })
+                })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_group_order_counts_when_only_one_member_needs_a_certificate() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = MockAcme::new().await;
+        server.state.refuse_orders.store(true, Ordering::SeqCst);
+        let roots = IdentityRoots::new(temp.path().join("identity"), temp.path().join("security"));
+        let (cert, key) = generate_test_cert("example.com", 90);
+        install_acme_certificate(
+            &roots,
+            "example.com",
+            "example.com",
+            temp.path(),
+            &cert,
+            &key,
+            chrono::Duration::days(7),
+        )
+        .unwrap();
+
+        let manager = dns_group_manager(
+            temp.path(),
+            &server,
+            "test-group-refusal",
+            &Arc::new(FakeDns::default()),
+        )
+        .await;
+        let apex = manager.get_cert_by_host("example.com").unwrap();
+        wait_until(|| apex.status().last_error.is_some()).await;
+        assert_eq!(apex.inner.mut_part.lock().unwrap().refused_orders, 1);
+        assert!(apex.get_cert().is_some());
+        let wildcard = manager.get_cert_by_host("sub.example.com").unwrap();
+        assert!(wildcard.get_cert().is_none());
+        let statuses = manager.cert_statuses();
+        assert_eq!(
+            statuses
+                .iter()
+                .find(|status| status.host == "*.example.com")
+                .unwrap()
+                .state,
+            AcmeCertState::Ordering
+        );
     }
 
     #[tokio::test]

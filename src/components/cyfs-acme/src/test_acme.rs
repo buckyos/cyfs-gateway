@@ -181,13 +181,16 @@ async fn serve(
         }
         _ if path.starts_with("/authz/") => {
             let id = path.trim_start_matches("/authz/");
+            let name = state.identifiers.lock().unwrap()[id].clone();
+            let wildcard_domain = name.strip_prefix("*.");
             let status = if state.validated.lock().unwrap().contains(id) {
                 "valid"
             } else {
                 "pending"
             };
             json!({
-                "identifier": {"type": "dns", "value": state.identifiers.lock().unwrap()[id]},
+                "identifier": {"type": "dns", "value": wildcard_domain.unwrap_or(&name)},
+                "wildcard": wildcard_domain.is_some(),
                 "status": status, "expires": "2099-01-01T00:00:00Z",
                 "challenges": [{
                     "type": "dns-01", "url": format!("{url}/challenge/{id}"),
