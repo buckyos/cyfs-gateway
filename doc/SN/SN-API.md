@@ -71,6 +71,16 @@ Region 探测配置由 `SNServerConfig.region_probe_config_path` 指向的外部
 | `auth.logout` | `refresh_token?` | `code` | 吊销当前 access token 和/或给定 refresh token。 |
 | `auth.me` | `{}` | 同 `user.get_profile` | 返回当前登录用户 profile。 |
 
+#### 用户名规则
+
+`auth.check_username`、`auth.register` 和 `bns.register_name_bootstrap` 用同一套规则：
+
+- 格式：小写字母开头，只含小写字母、数字和 `-`，不以 `-` 结尾，不含 `.`。
+- 长度至少 7 个字符，且不在内置黑名单里（`buckyos-kit::is_valid_name(name, NameType::User)`）。
+- 白名单：名字在白名单文件里时，不受长度下限和内置黑名单限制，格式规则照旧。默认路径 `$BUCKYOS_ROOT/data/var/sn/whitelist_user_names.txt`，设置了环境变量 `BUCKYOS_SN_WHITELIST_NAMES_FILE` 时读该文件。
+- 保留名：名字在保留名单文件里时拒绝注册（`reason` 为 `invalid_username`，message 为 `username is reserved by server`），优先于白名单。默认路径 `$BUCKYOS_ROOT/data/var/sn/reserved_user_names.txt`，环境变量 `BUCKYOS_SN_RESERVED_NAMES_FILE`。
+- 两个文件都是一行一个名字，`#` 开头为注释，按小写比较；每次校验时现读，改文件不用重启 SN。
+
 #### 注册邮箱（已实现）与密码找回 TODO
 
 - `auth.register.email` 必填。服务端应先 trim，再按产品规则统一大小写并校验基本邮箱格式；唯一性判断和存储都必须使用同一个规范化结果。

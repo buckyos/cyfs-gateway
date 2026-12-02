@@ -74,6 +74,10 @@ use std::{
 const CLEAR_STATE_ACTIVE_CODE: &str = "zX6cV7bN8mK9lJ0hG1fD";
 const RESERVED_USER_NAMES_FILE_ENV: &str = "BUCKYOS_SN_RESERVED_NAMES_FILE";
 const RESERVED_USER_NAMES_FILE: &str = "reserved_user_names.txt";
+const WHITELIST_USER_NAMES_FILE_ENV: &str = "BUCKYOS_SN_WHITELIST_NAMES_FILE";
+const WHITELIST_USER_NAMES_FILE: &str = "whitelist_user_names.txt";
+/// DNS label 的长度上限；BNS 自己允许更长，但用户名还要当子域名用。
+const MAX_USER_NAME_LABEL_LEN: usize = 63;
 const INTERNAL_ZONE_RESOLVER_ADDR: &str = "127.0.0.1:3180";
 const REGION_PROBE_HTTP_CACHE_MAX_AGE_SECS: u64 = 300;
 
@@ -498,25 +502,22 @@ impl SNServer {
         }
     }
 
-    fn reserved_user_names_file() -> PathBuf {
-        std::env::var_os(RESERVED_USER_NAMES_FILE_ENV)
+    fn user_names_file(env_key: &str, default_file_name: &str) -> PathBuf {
+        std::env::var_os(env_key)
             .map(PathBuf::from)
-            .unwrap_or_else(|| get_buckyos_service_data_dir("sn").join(RESERVED_USER_NAMES_FILE))
+            .unwrap_or_else(|| get_buckyos_service_data_dir("sn").join(default_file_name))
     }
 
-    fn load_reserved_user_names() -> HashSet<String> {
-        let path = Self::reserved_user_names_file();
+    /// 读一份用户名清单（一行一个，`#` 开头为注释）。每次校验时现读，改文件不用重启。
+    fn load_user_names(env_key: &str, default_file_name: &str) -> HashSet<String> {
+        let path = Self::user_names_file(env_key, default_file_name);
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
             Err(err) => {
                 if path.exists() {
-                    warn!(
-                        "failed to read reserved user names file {}: {}",
-                        path.display(),
-                        err
-                    );
+                    warn!("failed to read user names file {}: {}", path.display(), err);
                 } else {
-                    debug!("reserved user names file not found: {}", path.display());
+                    debug!("user names file not found: {}", path.display());
                 }
                 return HashSet::new();
             }
@@ -530,6 +531,19 @@ impl SNServer {
             .collect()
     }
 
+    /// 白名单里的名字不受长度下限（`is_valid_name` 要求 7 个字符以上）和内置黑名单限制，
+    /// 但仍须是合法的 DNS label：小写字母开头，只含小写字母、数字和 `-`，不以 `-` 结尾。
+    fn is_whitelisted_user_name(username: &str) -> bool {
+        username.len() <= MAX_USER_NAME_LABEL_LEN
+            && username.starts_with(|c: char| c.is_ascii_lowercase())
+            && !username.ends_with('-')
+            && username
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && Self::load_user_names(WHITELIST_USER_NAMES_FILE_ENV, WHITELIST_USER_NAMES_FILE)
+                .contains(username)
+    }
+
     pub(crate) fn validate_registration_username(
         username: &str,
     ) -> std::result::Result<(), String> {
@@ -539,13 +553,16 @@ impl SNServer {
         if username.contains('.') {
             return Err("username does not meet naming rules".to_string());
         }
-        if !is_valid_name(username, NameType::User) {
+        if !is_valid_name(username, NameType::User) && !Self::is_whitelisted_user_name(username) {
             return Err("username does not meet naming rules".to_string());
         }
         if canonical_bns_name(username).is_err() {
             return Err("username does not meet naming rules".to_string());
         }
-        if Self::load_reserved_user_names().contains(username) {
+        // 保留名优先于白名单：两份清单都有同一个名字时，按保留处理。
+        if Self::load_user_names(RESERVED_USER_NAMES_FILE_ENV, RESERVED_USER_NAMES_FILE)
+            .contains(username)
+        {
             return Err("username is reserved by server".to_string());
         }
         Ok(())
@@ -5947,6 +5964,40 @@ users:
         );
         let err = SNServer::validate_registration_username("premiumname").unwrap_err();
         assert_eq!(err, "username is reserved by server");
+
+        // 白名单：放开长度下限和内置黑名单，格式规则照旧，保留名优先。
+        std::fs::write(&reserved_file, "premiumname\nvip\n").unwrap();
+        let whitelist_file = tempdir.path().join(WHITELIST_USER_NAMES_FILE);
+        std::fs::write(
+            &whitelist_file,
+            "# comment\nlzc\n  Joe  \nadmin\nvip\n1abc\nab-\nab_c\nsub.x\n",
+        )
+        .unwrap();
+        std::env::set_var(
+            WHITELIST_USER_NAMES_FILE_ENV,
+            whitelist_file.to_string_lossy().to_string(),
+        );
+        for username in ["lzc", "joe", "admin", "validuser"] {
+            assert!(
+                SNServer::validate_registration_username(username).is_ok(),
+                "expected whitelisted or normal username to pass: {}",
+                username
+            );
+        }
+        for (username, expected_reason) in [
+            ("bob", "username does not meet naming rules"),
+            ("short", "username does not meet naming rules"),
+            ("1abc", "username does not meet naming rules"),
+            ("ab-", "username does not meet naming rules"),
+            ("ab_c", "username does not meet naming rules"),
+            ("sub.x", "username does not meet naming rules"),
+            ("vip", "username is reserved by server"),
+        ] {
+            let err = SNServer::validate_registration_username(username).unwrap_err();
+            assert_eq!(err, expected_reason, "unexpected reason for {}", username);
+        }
+        std::env::remove_var(WHITELIST_USER_NAMES_FILE_ENV);
+        assert!(SNServer::validate_registration_username("lzc").is_err());
         std::env::remove_var(RESERVED_USER_NAMES_FILE_ENV);
     }
 
