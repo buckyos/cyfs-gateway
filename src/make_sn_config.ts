@@ -648,7 +648,7 @@ async function makeSnConfigs(
 //   bns-indexer 读最终状态；SN 本地只保留账号/登录态等无默认值的数据。
 // - cyfs-gateway/doc/SN/SN运行态lazy-init改造TODO.md：A 类（BNS 派生缓存）与
 //   B 类（纯运行态）不由 provision 预置，只有 C 类（sn_user 账号）必须显式创建。
-// - buckyos/doc/CI/基于VM的开发环境构造.md：hosts、DNS 指向、CA 信任、VM 生命
+// - buckyos/design/CI/基于VM的开发环境构造.md：hosts、DNS 指向、CA 信任、VM 生命
 //   周期由 buckyos-devtest 环境脚本负责；本脚本专注 seed config 的构造。
 //
 // 核心模式：本脚本不直写各组件的私有存储，而是为每个组件产出一份

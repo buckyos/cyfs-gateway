@@ -23,7 +23,7 @@
 
 1. 用一个不重要的域名，或单独的子域名。不要用正在收发邮件、跑网站的域名。
 2. 先在服务商后台导出或截图全部记录，出错时能恢复。整份读写的接口（例如さくらのクラウド）写错会影响其它记录。
-3. 按 [doc/user/dns-providers](https://github.com/buckyos/buckyos/tree/main/doc/user/dns-providers) 里那一家的说明申请 token，权限按说明收到最窄。这样能同时验证说明里的权限够不够用。
+3. 按 [sdk/zh_CN/enterprise/dns-providers](https://github.com/buckyos/buckyos/tree/main/sdk/zh_CN/enterprise/dns-providers) 里那一家的说明申请 token，权限按说明收到最窄。这样能同时验证说明里的权限够不够用。
 4. 写凭据文件。`schema` 必填，`provider` 和字段 id 见 `src/table.rs`，`endpoint` 可选：
 
    ```json
@@ -110,7 +110,7 @@ Porkbun、IONOS、Azure、deSEC、阿里云、DNSPod 的接口地址是固定的
    - 服务商和套餐，测试日期；
    - token 的权限是怎么收窄的，与用户文档是否一致；
    - 报告里 `detected_as` 不是这一家的，写出它的 NS 名字。
-3. 用户文档里的步骤与后台不一致的，同时改 `buckyos/doc/user/dns-providers/<id>.md` 和 `buckyos/src/kernel/node_active/res/dns_providers/*.json`（9 种语言），把“没有用真实账号操作”“未核对”改掉。
+3. 用户文档里的步骤与后台不一致的，同时改 `buckyos/sdk/zh_CN/enterprise/dns-providers/<id>.md` 和 `buckyos/src/kernel/node_active/res/dns_providers/*.json`（9 种语言），把“没有用真实账号操作”“未核对”改掉。
 
 不通过的，提 issue，贴报告。能看到服务商返回的错误码的一起贴，先去掉账户标识。
 
