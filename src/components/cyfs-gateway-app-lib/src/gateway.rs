@@ -585,14 +585,19 @@ struct GatewayServerRuntimeInputs {
     control_token_factory: Arc<dyn CyfsTokenFactory>,
 }
 
-async fn build_server_manager(
+/// Builds the servers of `configs` for `target`, the Gateway's one server manager,
+/// where they look other servers up. They come back apart: the caller puts them
+/// into `target` with [`ServerManager::replace_all`] once the configuration is
+/// accepted, so a failed build leaves the running servers untouched.
+async fn build_servers(
     registry: &GatewayServerRegistry,
     configs: &[Arc<dyn ServerConfig>],
     inputs: GatewayServerRuntimeInputs,
-) -> Result<ServerManagerRef> {
-    let server_manager = Arc::new(ServerManager::new());
+    target: &ServerManagerRef,
+) -> Result<ServerManager> {
+    let server_manager = ServerManager::new();
     let runtime = GatewayServerRuntime {
-        server_manager: Arc::downgrade(&server_manager),
+        server_manager: Arc::downgrade(target),
         global_process_chains: inputs.global_process_chains,
         js_externals: inputs.js_externals,
         tunnel_manager: inputs.tunnel_manager,
@@ -773,7 +778,8 @@ impl GatewayFactory {
 
         let tunnel_manager = TunnelManager::new();
         let control_handler: Arc<dyn GatewayControlCmdHandler> = handler.clone();
-        let server_manager = build_server_manager(
+        let server_manager: ServerManagerRef = Arc::new(ServerManager::new());
+        let servers = build_servers(
             self.server_registry.as_ref(),
             &config.servers,
             GatewayServerRuntimeInputs {
@@ -787,8 +793,10 @@ impl GatewayFactory {
                 control_token_verifier: token_manager.clone(),
                 control_token_factory: token_manager.clone(),
             },
+            &server_manager,
         )
         .await?;
+        server_manager.replace_all(servers);
 
         let stack_manager = StackManager::new();
         let stack_runtime = GatewayStackRuntime {
@@ -839,6 +847,7 @@ impl GatewayFactory {
             init_config: Mutex::new(init_config),
             config: Arc::new(Mutex::new(config)),
             stack_manager,
+            server_manager: server_manager.clone(),
             tunnel_manager,
             parser: self.parser.clone(),
             composition: self.composition.clone(),
@@ -924,6 +933,9 @@ pub struct Gateway {
     init_config: Mutex<GatewayConfig>,
     config: Arc<Mutex<GatewayConfig>>,
     stack_manager: StackManagerRef,
+    /// The one server manager of this Gateway: a reload replaces its servers in
+    /// place, so connections accepted before it look up the current servers.
+    server_manager: ServerManagerRef,
     tunnel_manager: TunnelManager,
     parser: GatewayConfigParserRef,
     composition: Arc<GatewayComposition>,
@@ -2869,7 +2881,8 @@ impl Gateway {
             build_global_process_chains_from_config(&config.global_process_chains).await?;
 
         let control_handler: Arc<dyn GatewayControlCmdHandler> = self.control_handler.clone();
-        let server_manager = build_server_manager(
+        let server_manager = self.server_manager.clone();
+        let servers = build_servers(
             self.server_registry.as_ref(),
             &config.servers,
             GatewayServerRuntimeInputs {
@@ -2883,6 +2896,7 @@ impl Gateway {
                 control_token_verifier: self.control_token_manager.clone(),
                 control_token_factory: self.control_token_manager.clone(),
             },
+            &server_manager,
         )
         .await?;
 
@@ -2945,6 +2959,11 @@ impl Gateway {
                 new_stacks.push(new_stack);
             }
         }
+
+        // Every stack accepted the configuration: switch to its servers before
+        // any stack starts or commits. A later failure reloads the old
+        // configuration, which puts the old servers back the same way.
+        server_manager.replace_all(servers);
 
         // Remove obsolete stacks before starting newly-created stacks. This
         // is required when a replacement stack reuses the old bind address.
@@ -6157,7 +6176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_server_manager_skips_dir_server_with_missing_root() {
+    async fn test_build_servers_skips_dir_server_with_missing_root() {
         let mut builder = crate::GatewayServerRegistryBuilder::new();
         crate::server_registry::register_core_gateway_servers(&mut builder).unwrap();
         let registry = builder.build().unwrap();
@@ -6185,7 +6204,8 @@ mod tests {
         let acme_manager = AcmeCertManager::create(acme_config).await.unwrap();
         let control = Arc::new(TestServerControl);
         let control_handler: Arc<dyn GatewayControlCmdHandler> = control.clone();
-        let server_manager = build_server_manager(
+        let server_manager: ServerManagerRef = Arc::new(ServerManager::new());
+        let servers = build_servers(
             &registry,
             &configs,
             GatewayServerRuntimeInputs {
@@ -6199,9 +6219,11 @@ mod tests {
                 control_token_verifier: control.clone(),
                 control_token_factory: control,
             },
+            &server_manager,
         )
         .await
         .unwrap();
+        server_manager.replace_all(servers);
 
         assert!(server_manager.get_server("site-ok").is_some());
         assert!(server_manager.get_server("site-missing").is_none());

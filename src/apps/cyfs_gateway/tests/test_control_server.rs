@@ -286,6 +286,114 @@ mod tests {
         );
     }
 
+    async fn get_on(
+        sender: &mut hyper::client::conn::http1::SendRequest<http_body_util::Empty<bytes::Bytes>>,
+        host: &str,
+    ) -> (u16, String) {
+        use http_body_util::BodyExt;
+        let request = http::Request::get("/")
+            .header("host", host)
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    #[tokio::test]
+    async fn test_reload_adds_a_server_that_connections_opened_before_reach() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        init_logging("cyfs_gateway", false);
+        std::env::set_var(
+            "BUCKYOS_ROOT",
+            temp_dir.path().to_string_lossy().to_string(),
+        );
+        for (site, page) in [("site-a", "page a"), ("site-b", "page b")] {
+            std::fs::create_dir_all(temp_dir.path().join(site)).unwrap();
+            std::fs::write(temp_dir.path().join(site).join("index.html"), page).unwrap();
+        }
+        let control_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let bind = free_bind();
+        let mut raw_config: Value = serde_yaml_ng::from_str(GATEWAY_CONTROL_SERVER_CONFIG).unwrap();
+        raw_config["stacks"]["__control_server__"]["bind"] =
+            json!(format!("127.0.0.1:{control_port}"));
+        let chain = |block: &str| {
+            json!({ "main": { "priority": 1, "blocks": {
+                "default": { "priority": 1, "block": block }
+            }}})
+        };
+        raw_config["stacks"]["web"] = json!({
+            "id": "web",
+            "protocol": "tcp",
+            "bind": bind,
+            "hook_point": chain("return \"server front\";")
+        });
+        // `front` routes by host, like the BuckyOS node gateway routes each App's
+        // host to the dir server of its web package.
+        raw_config["servers"]["front"] = json!({
+            "id": "front",
+            "type": "http",
+            "hook_point": chain("call-server $REQ.host;")
+        });
+        raw_config["servers"]["site-a"] = json!({
+            "id": "site-a",
+            "type": "dir",
+            "root_path": temp_dir.path().join("site-a").to_string_lossy()
+        });
+
+        let parser = Arc::new(GatewayConfigParser::new(Arc::new(
+            build_gateway_composition().unwrap(),
+        )));
+        let config = parser.parse(raw_config.clone()).unwrap();
+        let factory = GatewayFactory::new(ConnectionManager::new(), parser.clone());
+        let gateway = factory
+            .create_gateway(None, config.clone(), config)
+            .await
+            .unwrap();
+        gateway
+            .start(GatewayParams {
+                keep_tunnel: vec![],
+            })
+            .await
+            .unwrap();
+
+        // One keep-alive connection, accepted before the reload.
+        let stream = tokio::net::TcpStream::connect(&bind).await.unwrap();
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
+        let connection = tokio::spawn(connection);
+        assert_eq!(get_on(&mut sender, "site-a").await, (200, "page a".to_string()));
+        assert_eq!(get_on(&mut sender, "site-b").await.0, 502);
+
+        raw_config["servers"]["site-b"] = json!({
+            "id": "site-b",
+            "type": "dir",
+            "root_path": temp_dir.path().join("site-b").to_string_lossy()
+        });
+        reload_raw_config(&gateway, &parser, raw_config.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(get_on(&mut sender, "site-b").await, (200, "page b".to_string()));
+        assert_eq!(get_on(&mut sender, "site-a").await, (200, "page a".to_string()));
+
+        // Removing a server reaches that connection as well.
+        raw_config["servers"].as_object_mut().unwrap().remove("site-a");
+        reload_raw_config(&gateway, &parser, raw_config)
+            .await
+            .unwrap();
+        assert_eq!(get_on(&mut sender, "site-a").await.0, 502);
+        assert_eq!(get_on(&mut sender, "site-b").await, (200, "page b".to_string()));
+        drop(sender);
+        let _ = connection.await;
+    }
+
     #[tokio::test]
     async fn test_rtcp_gateway_reload_keep_tunnel_lifecycle() {
         let temp_dir = tempfile::tempdir().unwrap();

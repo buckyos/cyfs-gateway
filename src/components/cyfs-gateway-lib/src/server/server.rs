@@ -1169,6 +1169,14 @@ impl ServerManager {
         self.servers.lock().unwrap().values().cloned().collect()
     }
 
+    /// Replaces every server with those of `servers` at once. A reload swaps the
+    /// Gateway's one manager this way, so whoever holds it (an open connection's
+    /// server, a timer) finds the servers of the current configuration.
+    pub fn replace_all(&self, servers: ServerManager) {
+        let servers = std::mem::take(&mut *servers.servers.lock().unwrap());
+        *self.servers.lock().unwrap() = servers;
+    }
+
     /// 替换 server（使用 full_key）
     pub fn replace_server(&self, server: Server) {
         let full_key = server.full_key();

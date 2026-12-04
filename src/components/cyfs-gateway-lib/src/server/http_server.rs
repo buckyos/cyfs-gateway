@@ -2899,9 +2899,37 @@ impl ProcessChainHttpServer {
                                         )
                                         .await;
                                 }
+                                log::error!(
+                                    "server={} host={} uri={}: no http server {}",
+                                    self.id,
+                                    req_host,
+                                    req_uri,
+                                    server_id
+                                );
                             } else {
                                 log::error!("server manager is unavailable");
                             }
+                            let response = if dispatch {
+                                dispatch_rejected(
+                                    StatusCode::BAD_GATEWAY,
+                                    &dispatch_target,
+                                    "routing-failed",
+                                )
+                            } else {
+                                let mut response = http::Response::new(
+                                    Full::new(Bytes::new()).map_err(|e| match e {}).boxed(),
+                                );
+                                *response.status_mut() = StatusCode::BAD_GATEWAY;
+                                response
+                            };
+                            return self
+                                .apply_post_chain_result(
+                                    Ok(response),
+                                    &req_info,
+                                    Some(&info),
+                                    Some(&sources),
+                                )
+                                .await;
                         }
                         "forward" => {
                             if list.len() < 2 {
