@@ -28,7 +28,7 @@ name-client.workspace = true
 buckyos-js-runtime.workspace = true
 boa_engine.workspace = true
 callback-trait = "0.1"
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
