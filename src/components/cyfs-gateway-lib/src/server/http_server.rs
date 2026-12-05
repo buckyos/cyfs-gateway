@@ -5947,55 +5947,48 @@ request_body_idle_timeout: 10s
 
     #[tokio::test]
     async fn test_response_deadline_starts_when_upload_finishes() {
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let service = hyper::service::service_fn(
-                |req: http::Request<hyper::body::Incoming>| async move {
-                    let _ = req.into_body().collect().await;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    Ok::<_, ServerError>(http::Response::new(
-                        Full::new(Bytes::from_static(b"late"))
-                            .map_err(|e| match e {})
-                            .boxed(),
-                    ))
-                },
-            );
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
-        });
+        let upstream = spawn_silent_upstream().await;
+        let head_budget = Duration::from_millis(50);
         let server = build_forward_server(
             "test_upload_head_deadline",
-            addr,
+            upstream,
             HttpServerTimeouts {
-                response: Duration::from_millis(50),
-                request_body_idle: Duration::from_secs(2),
+                response: head_budget,
+                request_body_idle: Duration::from_secs(60),
                 ..HttpServerTimeouts::default()
             },
         )
         .await;
-        let body = TimedBody::new(
-            vec![Bytes::from_static(b"payload")],
-            Duration::from_millis(10),
-            false,
-        )
-        .boxed();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let upload = futures::stream::once(async move {
+            started_tx.send(()).unwrap();
+            finish_rx.await.unwrap();
+            Ok(hyper::body::Frame::data(Bytes::from_static(b"payload")))
+        });
         let request = http::Request::builder()
             .method("POST")
             .uri("/upload")
-            .body(body)
+            .body(http_body_util::StreamBody::new(upload).boxed())
             .unwrap();
-        let started = Instant::now();
-        let error = server
-            .serve_request(request, StreamInfo::default())
+        let response = server.serve_request(request, StreamInfo::default());
+        tokio::pin!(response);
+        tokio::select! {
+            result = &mut response => panic!("request ended before the body was polled: {result:?}"),
+            started = started_rx => started.unwrap(),
+        }
+
+        // Hold the body open past the head budget, then let Hyper send its final frame.
+        assert!(tokio::time::timeout(head_budget * 2, &mut response).await.is_err());
+        let released_at = Instant::now();
+        finish_tx.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(10), response)
             .await
+            .expect("the response-head deadline should wake the request after upload")
             .unwrap_err();
         assert_eq!(error.code(), ServerErrorCode::ResponseHeadTimeout, "{error}");
-        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(released_at.elapsed() >= head_budget);
     }
 
     #[tokio::test]

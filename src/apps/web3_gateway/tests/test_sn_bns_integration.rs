@@ -122,6 +122,7 @@ fn seed_bns_registry(db_path: &Path) {
                 inline_json_doc(
                     "zone",
                     json!({
+                        "id": format!("did:bns:{}", BNS_NAME),
                         "gateway_device_name": BNS_GATEWAY_DEVICE,
                         "gateway_ips": [BNS_GATEWAY_IP],
                         "ttl": 120
@@ -335,6 +336,7 @@ servers:
         .await
         .unwrap();
     assert_eq!(gateway["owner_id"], BNS_NAME);
+    assert_eq!(gateway["canonical_device_id"], BNS_GATEWAY_DID);
     assert_eq!(gateway["state"], "active");
 
     let name_server_configs = vec![NameServerConfig::new(
