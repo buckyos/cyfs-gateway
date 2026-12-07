@@ -1,6 +1,6 @@
 # Agent Guide (cyfs-gateway)
 
-Current Version Beta2.2 is breaking change version.
+Beta2.2 (BuckyOS 0.7.0) is the first public release and the compatibility baseline. Formats it shipped — data the gateway persists and protocol formats other systems read — must stay readable by later versions; formats added since the last release and not yet shipped can still change freely.
 
 This file is for autonomous coding agents working in this repository.
 
