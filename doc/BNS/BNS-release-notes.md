@@ -1,5 +1,14 @@
 # BNS 发布说明
 
+## buckyos Issue #823：DID resolver 回答历史版本查询
+
+`/1.0/identifiers` 的 `versionId`（exact）和 `versionTime`（closest，严格早于）不再返回 501，
+改为从当前版本沿 `previous_version` 往回选版本，回答带 `selectedVersion` 和 `boundaryConfirmed`。
+撤销标记和 lineage 起点之前的版本不算已发布。设备槽位的设备文档和父 Zone 文档按同一时间点取，
+父 Owner 取当前版本，owner `valid_iat` 和 `min_document_iat` 盖住的旧设备文档查不到；
+三份文档的版本写在 `slotVersions`。用途是给设备换过密钥后，按签名时间验证旧消息。
+只读查询，不改存储，不需要迁移；旧客户端不发版本查询，不受影响。
+
 ## SN-Business Issue #48：设备类型映射和解析诊断
 
 HTTP resolver 只在显式 `type=device` 时映射父 Zone 的设备槽位。`type=zone` 不再把设备正文当作 Zone 返回，

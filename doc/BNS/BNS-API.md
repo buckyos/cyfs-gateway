@@ -227,7 +227,7 @@ document.resolve 仍按精确 (name, doc_type) 查询，不做父名字回退。
 - Zone membership 确认设备身份；设备当前公钥来自独立设备槽。
   因此设备换钥不要求旧的内嵌设备快照与当前设备文档逐字相同。
 - zone/owner/boot/info/doc/profile 等保留槽名不作设备映射。
-  非 BNS method、非 device 类型和历史查询不使用此规则。
+  非 BNS method、非 device 类型不使用此规则；历史查询的设备槽位见下面 `versionId` / `versionTime` 一条。
 - 父名字迁移不会隐式迁移设备。父名字的 alias target 是 Zone 的目标，
   设备查询因此返回 Missing、无正文、无 migrationTarget；独立注册的子名字仍按自身状态解析。
 - Owner valid_iat（含阈值）和 min_document_iat（不含阈值）作废的设备/Zone 返回
@@ -244,9 +244,25 @@ document.resolve 仍按精确 (name, doc_type) 查询，不做父名字回退。
   JSON 对规范化重序列化结果取 SHA-256。`sourceContentHash` 保留登记时原始字节的 hash，
   两者不能混用。`documentVersion` / `versionId` / `latestIat` 使用文档 `iat`；
   `registryVersion` 仅为存储登记号。
-- `versionId`（exact）和 `versionTime`（closest）当前未实现，明确返回 501 和
-  `historicalQuerySupported=false`，不能忽略参数后返回 current；旧 `iat` 参数同样返回 501。
-  两种新版参数与旧 `iat` 互斥，重复参数或非法时间值返回 400。
+- `versionId=T`（exact）选 iat 等于 T 的版本，`versionTime=T`（closest）选 iat 严格小于 T 的最高版本
+  （buckyos-base `doc/http_did_resolver_api.md` §7）。两者互斥，重复参数或非法时间值返回 400；
+  `iat` 不是查询参数，带它的请求按 current 回答。
+  - 类型级状态和 current 查询一样：当前不是 active（或带正文的 expired）时，回答与 current 相同，
+    不带 `selectedVersion`。`documentStatus`、`documentVersion`、`docHash`、`latestIat` 描述当前版本，
+    `didDocument` 是选中的版本。
+  - 选中版本写在 `selectedVersion = { iat, docHash, published: true, registryVersion }`；
+    versionTime 另带 `boundaryConfirmed: true`。没有可选的版本时，versionTime 回
+    `selectedVersion: null`，versionId 回 `{ iat, published: false }`。
+  - 历史版本从当前版本沿 `previous_version` 往回找，不加 iat 列，也不做迁移。遇到撤销标记或
+    lineage 起点（`previous_version = 0`，名字释放后重新注册）就停：之前的版本不再算已发布。
+  - 选中版本要过和 current 相同的校验（hash、结构、DID、owner 一致性）。没通过的不算已发布，
+    按“没有可选的版本”回答，原因写在 `didResolutionMetadata.warnings`；不回 `invalid`，因为
+    `documentStatus` 是类型级的。
+  - 设备槽位：设备文档按查询选版本，父 Zone 文档取 `closest`（versionTime 用 T，versionId 用 T+1），
+    父 Owner 文档取当前版本（它的 `valid_iat` 是撤销线），三份按上面的设备槽位规则校验；
+    owner `valid_iat` 或 `min_document_iat` 盖住的旧设备文档因此查不到。三份各自的版本写在
+    `slotVersions = { device, zone, owner }`（`registryVersion`、`documentVersion`）。
+    查询前后重读三份当前投影和 checkpoint，有变化回 5xx。
 
 直查的 Owner/Zone/Device 正文同样必须通过 hash、结构解析、请求 DID 和文档类型检查。
 校验失败不会被忽略，也不能只省略 `docHash` 后继续返回 active。自定义内容槽不强制解析成内置身份类型，

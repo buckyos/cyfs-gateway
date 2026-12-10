@@ -1003,7 +1003,7 @@ async fn serve_did_resolver_request<T: BnsIndexerApi>(
         }
     };
 
-    let (doc_type, iat) = match parse_did_resolver_query(query) {
+    let (doc_type, version) = match parse_did_resolver_query(query) {
         Ok(parsed) => parsed,
         Err(reason) => {
             return did_resolution_error_response(
@@ -1020,26 +1020,6 @@ async fn serve_did_resolver_request<T: BnsIndexerApi>(
             StatusCode::BAD_REQUEST, "invalidDocType", &error.to_string(),
         ),
     };
-
-    // Historical versionId/versionTime queries need the
-    // full event-log index which the read projection does not keep yet.
-    // Protocol §7: report 501 + historicalQuerySupported=false; current
-    // state must never stand in for an unsupported historical query.
-    if iat.is_some() {
-        return did_resolution_json_response(
-            StatusCode::NOT_IMPLEMENTED,
-            &json!({
-                "didResolutionMetadata": {
-                    "contentType": Value::Null,
-                    "error": "historicalQueryNotSupported",
-                },
-                "didDocument": Value::Null,
-                "didDocumentMetadata": {
-                    "buckyos": { "historicalQuerySupported": false },
-                },
-            }),
-        );
-    }
 
     let (doc_type, warning) = match doc_type {
         Some(doc_type) => (doc_type, None),
@@ -1091,6 +1071,17 @@ async fn serve_did_resolver_request<T: BnsIndexerApi>(
                 && !result.document_state.document.inline_document.is_empty()) {
                 if let Err(reason) = validate_resolver_document(&name, &doc_type, &result) {
                     return did_resolution_invalid_response(&doc_type, &reason);
+                }
+                // A version query is answered against a readable current state;
+                // any other type-level state answers it the same way as a current
+                // query (protocol §4: documentStatus covers the whole type).
+                if let Some(version) = version {
+                    return match resolve_document_version(api, &name, &doc_type, &result, version).await {
+                        Ok(selection) => did_resolution_version_response(
+                            &doc_type, status, &result, version, &selection, warning.as_deref(),
+                        ),
+                        Err(error) => did_resolution_failure_response(did, &doc_type, &error),
+                    };
                 }
             }
             did_resolution_state_response_with_warning(&doc_type, status, Some(&result), warning.as_deref())
@@ -1222,13 +1213,185 @@ fn denied_device_resolution(source: &ResolveResult, status: DocumentStatus) -> R
     result
 }
 
-fn projected_document(result: &ResolveResult) -> Result<EncodedDocument, String> {
-    if bns_client::sha256_hex(&result.document_state.document.inline_document)
-        != result.document_state.document.content_hash
+/// Version query of the resolver binding (protocol §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionQuery {
+    /// `versionId`: the published version whose iat is exactly this.
+    Exact(u64),
+    /// `versionTime`: the published version with the highest iat strictly before this.
+    Closest(u64),
+}
+
+impl VersionQuery {
+    /// The instant the answer describes: the documents a device slot depends on are
+    /// taken as they were published just before it.
+    fn boundary(self) -> u64 {
+        match self {
+            Self::Exact(iat) => iat.saturating_add(1),
+            Self::Closest(before) => before,
+        }
+    }
+}
+
+struct SelectedVersion {
+    /// The current resolution with the selected version as its document.
+    result: ResolveResult,
+    iat: u64,
+    document: EncodedDocument,
+}
+
+/// A version query's answer. A version that would be selected but does not validate
+/// (revoked by the owner's cut-off or the name's `min_document_iat`, or inconsistent)
+/// is not counted as published; `rejected` says why.
+#[derive(Default)]
+struct VersionSelection {
+    selected: Option<SelectedVersion>,
+    /// Device slots: the parent's documents the selected device document was checked with.
+    slot_versions: Option<Value>,
+    rejected: Option<String>,
+}
+
+impl VersionSelection {
+    fn checked(selected: SelectedVersion, verdict: Result<(), String>) -> Self {
+        match verdict {
+            Ok(()) => Self { selected: Some(selected), ..Self::default() },
+            Err(reason) => Self {
+                rejected: Some(format!(
+                    "version {} (iat {}) is not counted as published: {reason}",
+                    selected.result.document_state.version, selected.iat
+                )),
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// Walks back from the current version along `previous_version`. A revocation marker
+/// ends the walk, and so does the first version of a lineage: versions before either
+/// are no longer published.
+async fn select_document_version<T: BnsIndexerApi>(
+    api: &T,
+    current: &ResolveResult,
+    query: VersionQuery,
+) -> BnsClientResult<Option<SelectedVersion>> {
+    let mut selected: Option<SelectedVersion> = None;
+    let mut next = Some(current.document_state.clone());
+    while let Some(state) = next.take() {
+        if state.status == DocumentStatus::Revoked {
+            break;
+        }
+        let candidate = (state.status == DocumentStatus::Active)
+            .then(|| state_document(&state).ok())
+            .flatten()
+            .and_then(|document| document_iat(&document).map(|iat| (iat, document)));
+        if let Some((iat, document)) = candidate {
+            let wanted = match query {
+                VersionQuery::Exact(target) => iat == target,
+                VersionQuery::Closest(before) => {
+                    iat < before && selected.as_ref().map_or(true, |found| iat > found.iat)
+                }
+            };
+            if wanted {
+                let mut result = current.clone();
+                result.document_state = state.clone();
+                selected = Some(SelectedVersion { result, iat, document });
+                if matches!(query, VersionQuery::Exact(_)) {
+                    break;
+                }
+            }
+        }
+        if state.previous_version == 0 || state.previous_version >= state.version {
+            break;
+        }
+        next = api
+            .get_document_version(&state.name, &state.doc_type, state.previous_version)
+            .await?;
+    }
+    Ok(selected)
+}
+
+async fn resolve_document_version<T: BnsIndexerApi>(
+    api: &T,
+    name: &str,
+    doc_type: &str,
+    current: &ResolveResult,
+    query: VersionQuery,
+) -> BnsClientResult<VersionSelection> {
+    // A device slot is projected from its parent's document of the device's name.
+    if doc_type == DID_RESOLVER_DEVICE_DOC_TYPE && current.document_state.name != name {
+        return resolve_device_slot_version(api, name, current, query).await;
+    }
+    Ok(match select_document_version(api, current, query).await? {
+        Some(selected) => {
+            let verdict = validate_resolver_document(name, doc_type, &selected.result);
+            VersionSelection::checked(selected, verdict)
+        }
+        None => VersionSelection::default(),
+    })
+}
+
+/// The device document is taken at the queried version and the Zone document as it
+/// was published before the same instant; the owner document is the current one, as
+/// its `valid_iat` is the revocation cut-off.
+async fn resolve_device_slot_version<T: BnsIndexerApi>(
+    api: &T,
+    name: &str,
+    device: &ResolveResult,
+    query: VersionQuery,
+) -> BnsClientResult<VersionSelection> {
+    let parent = device.document_state.name.clone();
+    let device_name = device.document_state.doc_type.clone();
+    let checkpoint = api.latest_checkpoint().await?;
+    let zone_current = api.resolve_document(&parent, "zone").await?;
+    let owner = api.resolve_document(&parent, "owner").await?;
+    let mut selection = VersionSelection::default();
+    if let Some(selected) = select_document_version(api, device, query).await? {
+        let zone = select_document_version(api, &zone_current, VersionQuery::Closest(query.boundary())).await?;
+        let version_of = |result: &ResolveResult, iat: Option<u64>| {
+            json!({"registryVersion": result.document_state.version, "documentVersion": iat})
+        };
+        let slot_versions = json!({
+            "device": version_of(&selected.result, Some(selected.iat)),
+            "zone": zone.as_ref().map(|zone| version_of(&zone.result, Some(zone.iat))),
+            "owner": version_of(&owner, projected_document(&owner).ok().and_then(|doc| document_iat(&doc))),
+        });
+        let verdict = match zone.as_ref() {
+            None => Err("no Zone document was published before it".to_string()),
+            Some(zone) => validate_resolver_document(name, DID_RESOLVER_DEVICE_DOC_TYPE, &selected.result)
+                .and_then(|()| validate_device_slot(name, &device_name, &parent, &selected.result, &zone.result, &owner))
+                .and_then(|denied| match denied {
+                    None => Ok(()),
+                    Some((status, source)) => Err(format!(
+                        "{} by the {} document",
+                        status.as_str(),
+                        source.document_state.doc_type
+                    )),
+                }),
+        };
+        selection = VersionSelection::checked(selected, verdict);
+        selection.slot_versions = Some(slot_versions);
+    }
+    if api.resolve_document(&parent, &device_name).await? != *device
+        || api.resolve_document(&parent, "zone").await? != zone_current
+        || api.resolve_document(&parent, "owner").await? != owner
+        || api.latest_checkpoint().await? != checkpoint
     {
+        return Err(BnsClientError::Transport(
+            "BNS projection changed during device resolution".into(),
+        ));
+    }
+    Ok(selection)
+}
+
+fn projected_document(result: &ResolveResult) -> Result<EncodedDocument, String> {
+    state_document(&result.document_state)
+}
+
+fn state_document(state: &DocumentState) -> Result<EncodedDocument, String> {
+    if bns_client::sha256_hex(&state.document.inline_document) != state.document.content_hash {
         return Err("BNS inline content does not match its published hash".into());
     }
-    match decode_inline_document(&result.document_state.document.inline_document).0 {
+    match decode_inline_document(&state.document.inline_document).0 {
         Some(Value::String(jwt)) => Ok(EncodedDocument::Jwt(jwt)),
         Some(value) => Ok(EncodedDocument::JsonLd(value)),
         None => Err("BNS document has no inline content".into()),
@@ -1364,9 +1527,9 @@ fn did_resolution_failure_response(
     did_resolution_error_response(status, "internalError", &error.to_string())
 }
 
-fn parse_did_resolver_query(query: Option<&str>) -> Result<(Option<String>, Option<u64>), String> {
+fn parse_did_resolver_query(query: Option<&str>) -> Result<(Option<String>, Option<VersionQuery>), String> {
     let mut doc_type = None;
-    let mut iat = None;
+    let mut version = None;
     for pair in query
         .unwrap_or("")
         .split('&')
@@ -1379,17 +1542,22 @@ fn parse_did_resolver_query(query: Option<&str>) -> Result<(Option<String>, Opti
                 doc_type = Some(value.to_string());
             }
             "versionId" | "versionTime" => {
-                if iat.is_some() {
+                if version.is_some() {
                     return Err("versionId and versionTime are mutually exclusive and must occur once".into());
                 }
-                iat = Some(value.parse::<u64>().map_err(|_| {
+                let iat = value.parse::<u64>().map_err(|_| {
                     format!("query parameter `{key}` must be a unix timestamp, got `{value}`")
-                })?);
+                })?;
+                version = Some(if key == "versionId" {
+                    VersionQuery::Exact(iat)
+                } else {
+                    VersionQuery::Closest(iat)
+                });
             }
             _ => {}
         }
     }
-    Ok((doc_type, iat))
+    Ok((doc_type, version))
 }
 
 /// Map the projection result onto the protocol's `documentStatus` state
@@ -1445,6 +1613,61 @@ fn did_resolution_state_response_with_warning(
     result: Option<&ResolveResult>,
     warning: Option<&str>,
 ) -> ServerResult<Response<BoxBody<Bytes, ServerError>>> {
+    let (http_status, envelope) = did_resolution_envelope(doc_type, status, result, warning);
+    did_resolution_json_response(http_status, &envelope)
+}
+
+/// Protocol §7.1/§7.2: the type-level state and the current version as for a current
+/// query, plus `selectedVersion`; `didDocument` is the selected version.
+fn did_resolution_version_response(
+    doc_type: &str,
+    status: DocumentStatus,
+    current: &ResolveResult,
+    query: VersionQuery,
+    selection: &VersionSelection,
+    warning: Option<&str>,
+) -> ServerResult<Response<BoxBody<Bytes, ServerError>>> {
+    let (http_status, mut envelope) = did_resolution_envelope(doc_type, status, Some(current), warning);
+    let (document, content_type) = selection
+        .selected
+        .as_ref()
+        .map(|selected| decode_inline_document(&selected.result.document_state.document.inline_document))
+        .unwrap_or((None, None));
+    envelope["didDocument"] = document.unwrap_or(Value::Null);
+    envelope["didResolutionMetadata"]["contentType"] = json!(content_type);
+    let selected_version = match (selection.selected.as_ref(), query) {
+        (Some(selected), _) => json!({
+            "iat": selected.iat,
+            "docHash": document_content_hash(&selected.document),
+            "published": true,
+            "registryVersion": selected.result.document_state.version,
+        }),
+        (None, VersionQuery::Exact(iat)) => json!({"iat": iat, "published": false}),
+        (None, VersionQuery::Closest(_)) => Value::Null,
+    };
+    let buckyos = &mut envelope["didDocumentMetadata"]["buckyos"];
+    buckyos["selectedVersion"] = selected_version;
+    if matches!(query, VersionQuery::Closest(_)) {
+        buckyos["boundaryConfirmed"] = json!(true);
+    }
+    if let Some(slot_versions) = selection.slot_versions.as_ref() {
+        buckyos["slotVersions"] = slot_versions.clone();
+    }
+    if let Some(rejected) = selection.rejected.as_ref() {
+        let warnings = envelope["didResolutionMetadata"]["warnings"].take();
+        let mut warnings = warnings.as_array().cloned().unwrap_or_default();
+        warnings.push(json!(rejected));
+        envelope["didResolutionMetadata"]["warnings"] = Value::Array(warnings);
+    }
+    did_resolution_json_response(http_status, &envelope)
+}
+
+fn did_resolution_envelope(
+    doc_type: &str,
+    status: DocumentStatus,
+    result: Option<&ResolveResult>,
+    warning: Option<&str>,
+) -> (StatusCode, Value) {
     let http_status = match status {
         DocumentStatus::Active | DocumentStatus::Expired | DocumentStatus::Migrated => {
             StatusCode::OK
@@ -1537,7 +1760,7 @@ fn did_resolution_state_response_with_warning(
     if let Some(warning) = warning {
         envelope["didResolutionMetadata"]["warnings"] = json!([warning]);
     }
-    did_resolution_json_response(http_status, &envelope)
+    (http_status, envelope)
 }
 
 /// `DocumentRef.inline_document` is raw bytes: JSON documents come out as a

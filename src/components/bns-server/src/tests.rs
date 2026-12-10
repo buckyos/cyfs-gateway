@@ -1328,27 +1328,244 @@ async fn did_resolver_non_bns_did_is_not_applicable() {
     assert!(body["didDocumentMetadata"].get("buckyos").is_none());
 }
 
+/// `(version, previous_version, status, iat)` rows of one `(name, doc_type)`; an iat of 0
+/// is a revocation marker without a document.
+fn put_document_chain(store: &SqliteBnsRegistryStore, name: &str, doc_type: &str, rows: &[(u64, u64, DocumentStatus, u64)]) {
+    store.transact(|tx| {
+        for &(version, previous, status, iat) in rows {
+            let content = if iat == 0 {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&resolver_identity_json(name, doc_type, iat)).unwrap()
+            };
+            let mut state = resolver_document_state(name, doc_type, version, status, &content);
+            if iat == 0 {
+                state.document = DocumentRef::new(ZERO_HASH, "", ZERO_HASH);
+            }
+            state.previous_version = previous;
+            tx.put_document(&state)?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
+async fn version_query(server: &SqliteBnsServerHttpServer, did: &str, query: &str) -> (StatusCode, Value) {
+    let (status, body, _) = resolver_request(server, Method::GET, &format!("/1.0/identifiers/{did}?{query}")).await;
+    (status, body)
+}
+
 #[tokio::test]
-async fn did_resolver_historical_owner_query_returns_501() {
-    let server = resolver_contract_server();
-    for query in ["versionId=1750000000", "versionTime=1750000000"] {
-        let (status, body, _) = resolver_request(
-            &server, Method::GET,
-            &format!("/1.0/identifiers/did:bns:alice?type=owner&{query}"),
-        ).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{query}");
-        let metadata = &body["didDocumentMetadata"]["buckyos"];
-        assert_eq!(metadata["historicalQuerySupported"], false);
-        assert!(metadata.get("documentStatus").is_none());
-        assert!(body["didDocument"].is_null());
+async fn did_resolver_answers_version_queries_from_document_history() {
+    let store = resolver_seeded_store();
+    store.transact(|tx| {
+        for name in ["carol", "dave", "erin"] {
+            tx.put_name(&resolver_name_state(name, NameStatus::Active))?;
+        }
+        Ok(())
+    }).unwrap();
+    put_document_chain(&store, "carol", "owner", &[
+        (1, 0, DocumentStatus::Active, 1000),
+        (2, 1, DocumentStatus::Active, 2000),
+    ]);
+    // dave was released and registered again: the new lineage starts over.
+    put_document_chain(&store, "dave", "owner", &[
+        (1, 0, DocumentStatus::Active, 1000),
+        (2, 0, DocumentStatus::Active, 3000),
+    ]);
+    // erin's first document was revoked before a new one was published.
+    put_document_chain(&store, "erin", "owner", &[
+        (1, 0, DocumentStatus::Active, 1000),
+        (2, 1, DocumentStatus::Revoked, 0),
+        (3, 2, DocumentStatus::Active, 3000),
+    ]);
+    let server = BnsContractHttpServer::from_contract_store(store, "http://127.0.0.1:1");
+
+    for (time, selected) in [(1500, Some(1000)), (2000, Some(1000)), (2001, Some(2000)), (1000, None), (500, None)] {
+        let (status, body) = version_query(&server, "did:bns:carol", &format!("type=owner&versionTime={time}")).await;
+        assert_eq!(status, StatusCode::OK, "{time}");
+        let buckyos = &body["didDocumentMetadata"]["buckyos"];
+        assert_eq!(buckyos["documentStatus"], "active", "{time}");
+        assert_eq!(buckyos["latestIat"], 2000, "{time}");
+        assert_eq!(buckyos["documentVersion"], 2000, "{time}");
+        assert_eq!(buckyos["boundaryConfirmed"], true, "{time}");
+        match selected {
+            Some(iat) => {
+                assert_eq!(buckyos["selectedVersion"]["iat"], iat, "{time}");
+                assert_eq!(buckyos["selectedVersion"]["published"], true, "{time}");
+                assert_eq!(body["didDocument"]["iat"], iat, "{time}");
+            }
+            None => {
+                assert!(buckyos["selectedVersion"].is_null(), "{time}");
+                assert!(body["didDocument"].is_null(), "{time}");
+            }
+        }
+    }
+    let (_, body) = version_query(&server, "did:bns:carol", "type=owner&versionTime=1500").await;
+    let v1 = EncodedDocument::JsonLd(body["didDocument"].clone());
+    assert_eq!(body["didDocumentMetadata"]["buckyos"]["selectedVersion"]["docHash"], document_content_hash(&v1));
+    assert_eq!(body["didDocumentMetadata"]["buckyos"]["selectedVersion"]["registryVersion"], 1);
+
+    let (_, body) = version_query(&server, "did:bns:carol", "type=owner&versionId=1000").await;
+    let selected = &body["didDocumentMetadata"]["buckyos"]["selectedVersion"];
+    assert_eq!((selected["iat"].clone(), selected["published"].clone()), (json!(1000), json!(true)));
+    assert_eq!(selected["docHash"], document_content_hash(&v1));
+    assert!(body["didDocumentMetadata"]["buckyos"].get("boundaryConfirmed").is_none());
+    let (_, body) = version_query(&server, "did:bns:carol", "type=owner&versionId=1500").await;
+    assert_eq!(body["didDocumentMetadata"]["buckyos"]["selectedVersion"], json!({"iat": 1500, "published": false}));
+    assert!(body["didDocument"].is_null());
+
+    for (name, time, selected) in [("dave", 2000, None), ("dave", 4000, Some(3000)), ("erin", 2000, None), ("erin", 4000, Some(3000))] {
+        let (_, body) = version_query(&server, &format!("did:bns:{name}"), &format!("type=owner&versionTime={time}")).await;
+        assert_eq!(body["didDocumentMetadata"]["buckyos"]["selectedVersion"]["iat"], json!(selected), "{name} {time}");
+    }
+
+    // A type-level negative state answers version queries the same way as current ones.
+    for (doc_type, expected) in [("profile", StatusCode::GONE), ("nothing", StatusCode::NOT_FOUND)] {
+        let (status, body) = version_query(&server, "did:bns:alice", &format!("type={doc_type}&versionTime=1750000000")).await;
+        assert_eq!(status, expected, "{doc_type}");
+        assert!(body["didDocumentMetadata"]["buckyos"].get("selectedVersion").is_none(), "{doc_type}");
     }
     // `iat` is not a query parameter of the resolver API: the query is a current one.
-    let (status, body, _) = resolver_request(
-        &server, Method::GET,
-        "/1.0/identifiers/did:bns:alice?type=owner&iat=1750000000",
-    ).await;
+    let (status, body) = version_query(&server, "did:bns:alice", "type=owner&iat=1750000000").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["didDocumentMetadata"]["buckyos"]["documentStatus"], "active");
+    assert!(body["didDocumentMetadata"]["buckyos"].get("selectedVersion").is_none());
+}
+
+/// A device slot whose OOD was reinstalled (#823): the device key changed, the owner did not.
+/// `slots[i]` is the `i`-th (device, Zone) JWT pair.
+struct ReinstalledOod {
+    owner: name_lib::OwnerDocument,
+    iats: Vec<u64>,
+    slots: Vec<(String, String)>,
+}
+
+impl ReinstalledOod {
+    fn new(iats: &[u64]) -> Self {
+        use name_lib::*;
+        let (pem, public) = generate_ed25519_key_pair();
+        let keyfile = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(keyfile.path(), pem).unwrap();
+        let key = load_private_key(keyfile.path()).unwrap();
+        let parent = DID::new("bns", "alice");
+        let owner = OwnerDocument::new(parent.clone(), "alice".into(), "Alice".into(), serde_json::from_value(public).unwrap());
+        let slots = iats.iter().map(|&iat| {
+            let (_, device_key) = generate_ed25519_key_pair();
+            let mut value = serde_json::to_value(DeviceDocument::new_by_jwk("ood1", serde_json::from_value(device_key).unwrap())).unwrap();
+            value["id"] = json!("did:bns:ood1.alice");
+            value["owner"] = json!("did:bns:alice");
+            value["zone_did"] = json!("did:bns:alice");
+            value["verificationMethod"][0]["controller"] = json!("did:bns:ood1.alice");
+            let mut device: DeviceDocument = serde_json::from_value(value).unwrap();
+            device.iat = iat;
+            let mut zone = ZoneDocument::new(parent.clone(), parent.clone(), owner.get_default_key().unwrap());
+            zone.iat = iat;
+            zone.devices.insert("ood1".into(), device.clone());
+            (
+                device.encode(Some(&key)).unwrap().to_string(),
+                zone.encode(Some(&key)).unwrap().to_string(),
+            )
+        }).collect();
+        Self { owner, iats: iats.to_vec(), slots }
+    }
+
+    fn device_jwt(&self, index: usize) -> String {
+        self.slots[index].0.clone()
+    }
+
+    fn publish(&self, store: &SqliteBnsRegistryStore) {
+        store.transact(|tx| {
+            tx.put_document(&resolver_document_state("alice", "owner", 4, DocumentStatus::Active, &serde_json::to_vec(&self.owner).unwrap()))?;
+            // The seeded alice already has a Zone document at version 7, from an earlier lineage.
+            for (index, (device, zone)) in self.slots.iter().enumerate() {
+                for (slot, first, content) in [("ood1", 1, device), ("zone", 8, zone)] {
+                    let version = first + index as u64;
+                    let mut state = resolver_document_state("alice", slot, version, DocumentStatus::Active, content.as_bytes());
+                    state.previous_version = if index == 0 { 0 } else { version - 1 };
+                    tx.put_document(&state)?;
+                }
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn did_resolver_device_slot_versions_follow_key_rotation() {
+    use name_lib::*;
+    let now = now_timestamp();
+    let (t1, t2) = (now - 1000, now - 500);
+    let ood = ReinstalledOod::new(&[t1, t2]);
+    let store = resolver_seeded_store();
+    ood.publish(&store);
+    let registry = Arc::new(CentralizedBnsRegistry::new(store));
+    let server = Arc::new(SqliteBnsIndexerHttpServer::from_registry(registry.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let handle = spawn_listener(listener, server.clone()).unwrap();
+    let did = DID::new("bns", "ood1.alice");
+
+    for (time, selected) in [(t1 + 10, Some(0)), (t2, Some(0)), (t2 + 1, Some(1)), (t1, None)] {
+        let (status, body, _) = resolver_request(server.as_ref(), Method::GET,
+            &format!("/1.0/identifiers/did:bns:ood1.alice?type=device&versionTime={time}")).await;
+        assert_eq!(status, StatusCode::OK, "{time}");
+        let buckyos = &body["didDocumentMetadata"]["buckyos"];
+        assert_eq!(buckyos["documentStatus"], "active", "{time} {body}");
+        assert_eq!(buckyos["latestIat"], t2, "{time}");
+        assert_eq!(buckyos["docType"], "device", "{time}");
+        match selected {
+            Some(index) => {
+                assert_eq!(body["didDocument"], ood.device_jwt(index), "{time}");
+                assert_eq!(buckyos["selectedVersion"]["iat"], ood.iats[index], "{time}");
+                assert_eq!(buckyos["slotVersions"]["device"]["registryVersion"], index + 1, "{time}");
+                assert_eq!(buckyos["slotVersions"]["zone"]["registryVersion"], index + 8, "{time}");
+                assert_eq!(buckyos["slotVersions"]["owner"]["registryVersion"], 4, "{time}");
+            }
+            None => assert!(buckyos["selectedVersion"].is_null() && body["didDocument"].is_null(), "{time}"),
+        }
+    }
+    let (_, body, _) = resolver_request(server.as_ref(), Method::GET,
+        &format!("/1.0/identifiers/did:bns:ood1.alice?type=device&versionId={t1}")).await;
+    assert_eq!(body["didDocument"], ood.device_jwt(0));
+
+    // name-client: a key signed before the reinstall resolves to the old device document,
+    // a later one to the current document.
+    let client = resolver_test_client(handle.local_addr());
+    for (time, index) in [(t1 + 10, 0), (t2 + 1, 1)] {
+        let revision = name_client::Revision::closest(time);
+        let result = client.resolve_did_ex(&did, Some(DidDocType::Device), revision.clone(), remote_authority_opts()).await.unwrap();
+        assert_eq!(name_client::select_or_error(&result, &revision).unwrap(), EncodedDocument::Jwt(ood.device_jwt(index)), "{time}");
+    }
+
+    // The owner's cut-off and the name's iat floor revoke the old device document.
+    for cause in ["owner_cutoff", "iat_floor"] {
+        registry.store().transact(|tx| {
+            if cause == "owner_cutoff" {
+                let mut owner = ood.owner.clone();
+                owner.valid_iat = Some(t1);
+                tx.put_document(&resolver_document_state("alice", "owner", 5, DocumentStatus::Active, &serde_json::to_vec(&owner).unwrap()))?;
+            } else {
+                tx.put_document(&resolver_document_state("alice", "owner", 6, DocumentStatus::Active, &serde_json::to_vec(&ood.owner).unwrap()))?;
+                let mut state = tx.get_name("alice")?.unwrap();
+                state.min_document_iat = t1 + 1;
+                tx.put_name(&state)?;
+            }
+            Ok(())
+        }).unwrap();
+        let (status, body, _) = resolver_request(server.as_ref(), Method::GET,
+            &format!("/1.0/identifiers/did:bns:ood1.alice?type=device&versionTime={}", t1 + 10)).await;
+        assert_eq!(status, StatusCode::OK, "{cause}");
+        assert!(body["didDocumentMetadata"]["buckyos"]["selectedVersion"].is_null(), "{cause}");
+        assert!(body["didDocument"].is_null(), "{cause}");
+        assert!(body["didResolutionMetadata"]["warnings"][0].as_str().unwrap().contains("revoked"), "{cause}");
+        let (_, current, _) = resolver_request(server.as_ref(), Method::GET,
+            &format!("/1.0/identifiers/did:bns:ood1.alice?type=device&versionTime={}", t2 + 1)).await;
+        assert_eq!(current["didDocument"], ood.device_jwt(1), "{cause}");
+        let client = resolver_test_client(handle.local_addr());
+        let revision = name_client::Revision::closest(t1 + 10);
+        let result = client.resolve_did_ex(&did, Some(DidDocType::Device), revision.clone(), remote_authority_opts()).await.unwrap();
+        assert!(name_client::select_or_error(&result, &revision).is_err(), "{cause}");
+    }
+    handle.shutdown().await;
 }
 
 #[tokio::test]
