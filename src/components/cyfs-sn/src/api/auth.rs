@@ -1,7 +1,7 @@
 use super::common::{
     build_profile_response, normalize_evm_address, normalize_username, now_secs, ok_response,
     parse_params, require_account_username, ActiveCodeReq, IntoRpcResult, LoginReq, NameReq,
-    RefreshReq, RegisterReq, RpcCallResult,
+    OwnerLoginReq, RefreshReq, RegisterReq, RpcCallResult,
 };
 use super::errors::{bns_proxy_error, parse_error, reason_error, SnApiErrorCode};
 use crate::sn_auth_manager::{hash_password, verify_password, PASSWORD_ALGO};
@@ -14,6 +14,7 @@ use cyfs_gateway_api::{
 };
 use log::{info, warn};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 
 async fn build_auth_success_response(
@@ -334,6 +335,84 @@ pub(crate) async fn handle_auth(
                 .into_rpc()?;
             build_auth_success_response(server, &req, username.as_str(), false, None).await
         }
+        "owner_login" => {
+            let params: OwnerLoginReq = parse_params(&req)?;
+            let username = normalize_username(params.name.as_str())?;
+            let proxy = server.bns_proxy().ok_or_else(|| {
+                reason_error(
+                    SnApiErrorCode::BnsProxyUnavailable,
+                    "BNS proxy is not configured",
+                )
+            })?;
+            let claims = proxy
+                .verify_owner_login(username.as_str(), params.owner_authorization.as_str())
+                .await
+                .map_err(bns_proxy_error)?;
+            let new_pwd_hash =
+                owner_login_new_pwd_hash(claims.pwd_hash_sha256.as_deref(), params.pwd_hash)?;
+            let now = now_secs();
+            if !server.consume_owner_login_jti(claims.jti.as_str(), claims.exp, now) {
+                return Err(reason_error(
+                    SnApiErrorCode::OwnerAuthorizationFailed,
+                    "owner authorization has already been used",
+                ));
+            }
+            let _credential_locker =
+                async_named_locker::Locker::get_locker(format!("sn_auth_credential_{}", username))
+                    .await;
+            let auth = server
+                .auth_db()
+                .get_auth(username.as_str())
+                .await
+                .into_rpc()?
+                .ok_or_else(|| {
+                    parse_error(SnApiErrorCode::UserAuthNotFound, "user auth not found")
+                })?;
+            let user = server
+                .auth_db()
+                .get_user_info(username.as_str())
+                .await
+                .into_rpc()?
+                .ok_or_else(|| {
+                    parse_error(SnApiErrorCode::UserNotActivated, "user not activated")
+                })?;
+            if !matches!(user.state, crate::UserState::Active) {
+                return Err(parse_error(
+                    SnApiErrorCode::UserNotActivated,
+                    "user is not active",
+                ));
+            }
+            if let Some(pwd_hash) = new_pwd_hash {
+                if !verify_password(pwd_hash.as_str(), &auth).unwrap_or(false) {
+                    let (password_hash, password_salt) = hash_password(pwd_hash.as_str())?;
+                    server
+                        .auth_db()
+                        .update_password_credential(
+                            username.as_str(),
+                            password_hash.as_str(),
+                            password_salt.as_str(),
+                            PASSWORD_ALGO,
+                        )
+                        .await
+                        .into_rpc()?;
+                    let revoked = server
+                        .auth_db()
+                        .revoke_user_sessions(username.as_str(), now)
+                        .await
+                        .into_rpc()?;
+                    info!(
+                        "sn auth owner_login reset password: username={} revoked_sessions={}",
+                        username, revoked
+                    );
+                }
+            }
+            server
+                .auth_db()
+                .update_last_login(username.as_str(), now)
+                .await
+                .into_rpc()?;
+            build_auth_success_response(server, &req, username.as_str(), false, None).await
+        }
         "refresh" => {
             let params: RefreshReq = parse_params(&req)?;
             let refresh_session = server
@@ -410,6 +489,33 @@ pub(crate) async fn handle_auth(
             ok_response(&req, build_profile_response(username.as_str(), &user))
         }
         _ => Err(RPCErrors::UnknownMethod(req.method)),
+    }
+}
+
+fn owner_login_new_pwd_hash(
+    signed_digest: Option<&str>,
+    pwd_hash: Option<String>,
+) -> RpcCallResult<Option<String>> {
+    match (signed_digest, pwd_hash) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(parse_error(
+            SnApiErrorCode::InvalidParams,
+            "pwd_hash is not covered by the owner authorization",
+        )),
+        (Some(_), None) => Err(parse_error(
+            SnApiErrorCode::InvalidParams,
+            "pwd_hash is required by the owner authorization",
+        )),
+        (Some(signed_digest), Some(pwd_hash)) => {
+            let digest = hex::encode(Sha256::digest(pwd_hash.as_bytes()));
+            if !digest.eq_ignore_ascii_case(signed_digest.trim()) {
+                return Err(reason_error(
+                    SnApiErrorCode::OwnerAuthorizationFailed,
+                    "pwd_hash does not match the owner authorization",
+                ));
+            }
+            Ok(Some(pwd_hash))
+        }
     }
 }
 

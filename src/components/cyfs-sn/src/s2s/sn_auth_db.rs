@@ -48,6 +48,7 @@ pub const METHOD_UPDATE_USER_DOMAIN: &str = "sn_auth_db.update_user_domain";
 pub const METHOD_GET_USER_SN_IPS: &str = "sn_auth_db.get_user_sn_ips";
 pub const METHOD_GET_AUTH: &str = "sn_auth_db.get_auth";
 pub const METHOD_UPDATE_LAST_LOGIN: &str = "sn_auth_db.update_last_login";
+pub const METHOD_UPDATE_PASSWORD_CREDENTIAL: &str = "sn_auth_db.update_password_credential";
 pub const METHOD_ACTIVATE_USER_DOMAIN_BINDING: &str = "sn_auth_db.activate_user_domain_binding";
 pub const METHOD_UNBIND_USER_DOMAIN: &str = "sn_auth_db.unbind_user_domain";
 pub const METHOD_PUT_USER_DNS_VALUE: &str = "sn_auth_db.put_user_dns_value";
@@ -464,6 +465,32 @@ impl SnAuthDbUpdateLastLoginReq {
     }
 
     impl_req_from_json!(SnAuthDbUpdateLastLoginReq);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnAuthDbUpdatePasswordCredentialReq {
+    pub username: String,
+    pub password_hash: String,
+    pub password_salt: String,
+    pub password_algo: String,
+}
+
+impl SnAuthDbUpdatePasswordCredentialReq {
+    pub fn new(
+        username: &str,
+        password_hash: &str,
+        password_salt: &str,
+        password_algo: &str,
+    ) -> Self {
+        Self {
+            username: username.to_string(),
+            password_hash: password_hash.to_string(),
+            password_salt: password_salt.to_string(),
+            password_algo: password_algo.to_string(),
+        }
+    }
+
+    impl_req_from_json!(SnAuthDbUpdatePasswordCredentialReq);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -922,6 +949,7 @@ fn auth_db_method_invalidates_read_cache(method: &str) -> bool {
             | METHOD_UPDATE_USER_ZONE_CONFIG
             | METHOD_UPDATE_USER_SELF_CERT
             | METHOD_UPDATE_USER_DOMAIN
+            | METHOD_UPDATE_PASSWORD_CREDENTIAL
             | METHOD_ACTIVATE_USER_DOMAIN_BINDING
             | METHOD_UNBIND_USER_DOMAIN
             | METHOD_UPDATE_ZONE_INFO
@@ -1234,6 +1262,39 @@ impl SnAuthDB for SnAuthDbClient {
                 self.call(
                     METHOD_UPDATE_LAST_LOGIN,
                     &SnAuthDbUpdateLastLoginReq::new(username, last_login_at),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn update_password_credential(
+        &self,
+        username: &str,
+        password_hash: &str,
+        password_salt: &str,
+        password_algo: &str,
+    ) -> SnResult<()> {
+        match self {
+            Self::InProcess(handler) => {
+                handler
+                    .update_password_credential(
+                        username,
+                        password_hash,
+                        password_salt,
+                        password_algo,
+                    )
+                    .await
+            }
+            Self::KRPC(_) => {
+                self.call(
+                    METHOD_UPDATE_PASSWORD_CREDENTIAL,
+                    &SnAuthDbUpdatePasswordCredentialReq::new(
+                        username,
+                        password_hash,
+                        password_salt,
+                        password_algo,
+                    ),
                 )
                 .await
             }
@@ -1791,6 +1852,20 @@ where
                 rpc_envelope_response(
                     self.0
                         .update_last_login(&parsed.username, parsed.last_login_at)
+                        .await,
+                    &req,
+                )
+            }
+            METHOD_UPDATE_PASSWORD_CREDENTIAL | "update_password_credential" => {
+                let parsed = SnAuthDbUpdatePasswordCredentialReq::from_json(req.params.clone())?;
+                rpc_envelope_response(
+                    self.0
+                        .update_password_credential(
+                            &parsed.username,
+                            &parsed.password_hash,
+                            &parsed.password_salt,
+                            &parsed.password_algo,
+                        )
                         .await,
                     &req,
                 )

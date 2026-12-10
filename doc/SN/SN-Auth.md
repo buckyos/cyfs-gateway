@@ -300,6 +300,24 @@ PKX 是 `user_domain` 唯一的证明方法。它不是一次性随机挑战，�
 
 TODO（本版本）：定义密码找回 RPC、重置凭证 schema/过期与单次消费规则、邮件投递接口、限流与审计，并完成端到端测试。本版本注册流程不要求邮箱验证码或注册时邮箱所有权验证；在重置凭证交付机制完成前，禁止仅凭 `username + email` 直接重置密码。
 
+### owner 签名登录与改密码（已实现）
+
+和按邮箱找回是两条路：这一条不靠邮箱，靠 owner 私钥（也就是助记词）。忘了密码、但还有助记词或钱包的用户，用 owner 签名登录 SN，并顺带把密码改成新的。设计见 buckyos 仓库 `notepads/forgot-password-owner-key-reset-todo.md`（§4.1、§5.1）。
+
+`auth.owner_login`（`/kapi/sn/auth`）：
+
+- 参数：`{name, owner_authorization, pwd_hash?}`。
+- `owner_authorization` 是 EdDSA JWT：header `kid` 取 OwnerDocument 的认证 key id（不带 `kid` 时试 `authentication` 里的每一把）；claims 为 `sub = did:bns:<name>`、`aud = "sn"`、`operation = "auth.owner_login"`、`name`（规范化后的用户名）、`iat` / `exp`（`exp - iat <= 300`，`iat` 不能超前当前时间加容差）、随机 `jti`，可选 `pwd_hash_sha256`（`pwd_hash` 字符串 UTF-8 字节的 SHA-256，小写 hex）。
+- 校验：经 BNS proxy 读 OwnerDocument，验签和时间窗与 `owner.remove_bound_zone` 用同一个函数（`verify_owner_authorization`）；再核对 `operation`、`name`。`jti` 记进进程内缓存直到 `exp`，重复的拒绝；多副本 SN 下同一 `jti` 可能被另一副本再接受一次，这是已知、接受的缺口（改密码幂等，登录重放先要截获 HTTPS 请求）。
+- 账号必须是 `active`；按用户名加锁（`sn_auth_credential_<username>`）。
+- 改密码：claims 带 `pwd_hash_sha256` 时，参数里必须有 `pwd_hash` 且摘要相符；`pwd_hash` 与现有凭证不同才用 `hash_password` 生成新凭证、经 AuthDB `update_password_credential` 写入，并 `revoke_user_sessions`。相同就不写、不吊销：每次钱包激活都会带上它，不能因此把用户的其他 SN 会话踢掉。没有 `pwd_hash_sha256` 时只登录，不碰密码。
+- 返回和 `auth.login` 一样（access + refresh），并 `update_last_login`。
+- 签名或 claims 不对、`jti` 用过：错误码 1031 `owner_authorization_failed`（不复用 1005 `invalid_password`，激活页要分开说明）。
+
+调用方：钱包激活设备时（激活页先签两份：ZoneDocument 和这份带 `pwd_hash_sha256` 的声明，SN 密码随之跟上钱包密码）；网页激活“我已注册”用户名 + 助记词 + 新密码（node_daemon `sign_sn_owner_login` 用助记词签名）；自定义域名设置拿 SN 会话（不带 `pwd_hash_sha256`）。
+
+和按邮箱找回一样，它只恢复 SN 登录能力，不修改或轮换 BNS owner key、controller key 或 controller policy。
+
 ## owner key 绑定
 
 `user.bind_owner_key` 当前把 JWK public key 写入 `users.public_key`。
@@ -494,15 +512,15 @@ Beta2.2 已删除 compat store。user DNS 直接由 `SnAuthDB` 保存为
 
 属于 `sn_auth` 的传统账号安全能力包括：
 
-- change password。
-- password reset（本版本要求，使用注册时唯一绑定的邮箱定位账号）。
+- change password（已实现 owner 签名的一条：`auth.owner_login` 带新的 `pwd_hash`，见“owner 签名登录与改密码”）。
+- password reset（本版本要求，使用注册时唯一绑定的邮箱定位账号；有助记词的用户另可走 `auth.owner_login`）。
 - 账号冻结/解冻。
 - 登录失败次数、限流和风险控制。
 - session 撤销。
 
 这些能力只影响 SN 登录能力，不影响 BNS owner 权限。
 
-当前实现状态：账号冻结/解冻已实现（`set_user_state`，sn_auth.rs:1662-1675，置非 active 时撤销该用户全部 session），session 撤销已接线并在校验路径即时生效（见 account_session 小节）。注册邮箱唯一绑定已实现；TODO（本版本）：password reset 尚未实现，change password、登录失败次数/限流/风控也仍缺失。验证码逻辑不在本轮要求内。
+当前实现状态：账号冻结/解冻已实现（`set_user_state`，置非 active 时撤销该用户全部 session），session 撤销已接线并在校验路径即时生效（见 account_session 小节）。注册邮箱唯一绑定已实现。owner 签名改密码已实现（`auth.owner_login`，改了密码就撤销该用户全部 session；AuthDB contract 4 的 `update_password_credential`，SQLite 与 sn-business 两种 provider 都有）。TODO（本版本）：按邮箱的 password reset 尚未实现，凭旧密码改密码、登录失败次数/限流/风控也仍缺失。验证码逻辑不在本轮要求内。
 
 ## 对外查询
 
@@ -550,7 +568,8 @@ RPC 层可以使用 breaking API，不要求保留旧 method alias。内部不�
 - `auth.refresh`
 - `auth.logout`
 - `auth.me`
-- TODO：密码找回申请和重置 RPC（具体 method 名及参数在实现前定稿）
+- `auth.owner_login`（owner 签名登录，可顺带改密码）
+- TODO：按邮箱的密码找回申请和重置 RPC（具体 method 名及参数在实现前定稿）
 - `user.bind_owner_key`
 - `user.get_owner_key`
 - `user.get_profile`
@@ -621,7 +640,7 @@ serde schema）。本地 AuthDB 启动时执行 orphan-user 校验（`users` LEF
 - owner 权限仍是“本地 `public_key` = owner”，不是 BNS authority；`owner_key_ref` 列从不写入。
 - ~~`auth.logout` 与 session 撤销表已建但未接线~~ 已接线：签发/刷新写 `account_sessions`、校验查撤销、logout 撤销 access+refresh session（见 account_session 小节）；剩余待办：token 无 `kid`、key rotation 未实现。
 - 注册邮箱已完成：`users`/`SNUserInfo`/注册 DTO 已有 email，并实现规范化、格式校验、唯一索引、按邮箱查询、存量数据兼容迁移和并发测试；TODO（本版本）：密码找回 RPC、重置凭证和邮件投递仍未实现。
-- 传统账号安全仍缺失：change password、登录失败限流/风控未实现。
+- 传统账号安全仍缺失：凭旧密码 change password、登录失败限流/风控未实现（owner 签名改密码已由 `auth.owner_login` 提供）。
 - `zone.bind_config` 还没有发布 BNS `zone` / `boot` 文档。
 
 ## 迁移步骤

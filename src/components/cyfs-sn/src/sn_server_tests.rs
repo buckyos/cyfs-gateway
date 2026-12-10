@@ -90,7 +90,7 @@ fn write_s2s_identity(
 }
 
 /// AuthDB provider 准入是严格同版比较：旧 contract/schema（如 v2）在流量
-/// 进入前被拒绝，当前版本（contract 3 / schema 3）可启动。
+/// 进入前被拒绝，当前版本（contract 4 / schema 3）可启动。
 #[test]
 fn test_auth_db_capability_gate_rejects_stale_contract() {
     let current = crate::SnAuthDbCapabilities {
@@ -99,13 +99,13 @@ fn test_auth_db_capability_gate_rejects_stale_contract() {
         user_dns_rrsets: true,
         user_dns_change_feed: true,
     };
-    assert_eq!(crate::SN_AUTH_DB_CONTRACT_VERSION, 3);
+    assert_eq!(crate::SN_AUTH_DB_CONTRACT_VERSION, 4);
     assert_eq!(crate::SN_AUTH_DB_SCHEMA_VERSION, 3);
     assert!(SnServerFactory::ensure_auth_db_capabilities(&current).is_ok());
 
     for stale in [
         crate::SnAuthDbCapabilities {
-            contract_version: 2,
+            contract_version: 3,
             ..current.clone()
         },
         crate::SnAuthDbCapabilities {
@@ -1603,6 +1603,260 @@ async fn owner_remove_bound_zone_rpc_verifies_jwt_cas_and_replay() {
             .version,
         result.document_state.version
     );
+}
+
+fn sha256_hex(value: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(value.as_bytes()))
+}
+
+#[tokio::test]
+async fn owner_login_rpc_resets_password_with_owner_signature() {
+    init_logging("sn", false);
+    const USER: &str = "ownerloginrpcuser";
+
+    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+    let auth_dir = tempfile::tempdir().unwrap();
+    let (sn, _registry) =
+        build_sn_with_bns_proxy(db.path().to_str().unwrap(), auth_dir.path(), true, false).await;
+    let auth_db = sn.auth_db().clone();
+    let http_server: Arc<dyn HttpServer> = sn;
+    let http_addr = spawn_test_http_server(http_server).await;
+    let auth_url = format!("http://{http_addr}/kapi/sn/auth");
+    let bns_proxy_url = format!("http://{http_addr}/kapi/sn/bns-proxy");
+    let auth = kRPC::new(auth_url.as_str(), None);
+
+    let registration = auth
+        .call(
+            "auth.register",
+            json!({
+                "name": USER,
+                "email": "owner-login-rpc@example.com",
+                "pwd_hash": "old-pwd-hash",
+                "active_code": CLEAR_STATE_ACTIVE_CODE,
+                "asset_owner": PROXY_USER_OWNER
+            }),
+        )
+        .await
+        .unwrap();
+    let access_token = registration["access_token"].as_str().unwrap().to_string();
+    let old_refresh_token = registration["refresh_token"].as_str().unwrap().to_string();
+
+    let (owner_signing_key, owner_pkcs8) = generate_ed25519_key();
+    let owner_jwk = encode_ed25519_sk_to_pk_jwk(&owner_signing_key);
+    kRPC::new(bns_proxy_url.as_str(), Some(access_token))
+        .call(
+            "bns.publish_document",
+            json!({
+                "request_id": "publish-owner-before-owner-login",
+                "name": USER,
+                "doc_type": "owner",
+                "document": {
+                    "id": format!("did:bns:{USER}"),
+                    "iat": buckyos_kit::buckyos_get_unix_timestamp() + 60,
+                    "verificationMethod": [{
+                        "id": format!("did:bns:{USER}#owner-key"),
+                        "type": "JsonWebKey2020",
+                        "controller": format!("did:bns:{USER}"),
+                        "publicKeyJwk": owner_jwk
+                    }],
+                    "authentication": ["#owner-key"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let owner_key = jsonwebtoken::EncodingKey::from_ed_der(owner_pkcs8.as_slice());
+    let (_, other_pkcs8) = generate_ed25519_key();
+    let other_key = jsonwebtoken::EncodingKey::from_ed_der(other_pkcs8.as_slice());
+    let jti_seq = std::sync::atomic::AtomicU64::new(0);
+    let sign = |key: &jsonwebtoken::EncodingKey,
+                pwd_hash: Option<&str>,
+                mutate: &dyn Fn(&mut Value)| {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({
+            "sub": format!("did:bns:{USER}"),
+            "aud": "sn",
+            "operation": "auth.owner_login",
+            "name": USER,
+            "jti": format!("owner-login-{}", jti_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst)),
+            "iat": now,
+            "exp": now + 300
+        });
+        if let Some(pwd_hash) = pwd_hash {
+            claims["pwd_hash_sha256"] = json!(sha256_hex(pwd_hash));
+        }
+        mutate(&mut claims);
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some("#owner-key".to_string());
+        jsonwebtoken::encode(&header, &claims, key).unwrap()
+    };
+    let owner_login = |authorization: String, pwd_hash: Option<&str>| {
+        let mut params = json!({ "name": USER, "owner_authorization": authorization });
+        if let Some(pwd_hash) = pwd_hash {
+            params["pwd_hash"] = json!(pwd_hash);
+        }
+        let auth = &auth;
+        async move { auth.call("auth.owner_login", params).await }
+    };
+    let expect_owner_auth_error = |result: Result<Value, RPCErrors>, case: &str| {
+        let error = result.expect_err(case).to_string();
+        assert!(
+            error.contains("[SN:1031:owner_authorization_failed]"),
+            "{case}: {error}"
+        );
+    };
+
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expired: &dyn Fn(&mut Value) = &|c| {
+        c["iat"] = json!(now - 900);
+        c["exp"] = json!(now - 700);
+    };
+    let long_ttl: &dyn Fn(&mut Value) = &|c| c["exp"] = json!(now + 301);
+    let wrong_aud: &dyn Fn(&mut Value) = &|c| c["aud"] = json!("sn-bns-proxy");
+    let wrong_operation: &dyn Fn(&mut Value) = &|c| c["operation"] = json!("auth.login");
+    for (case, mutate) in [
+        ("expired", expired),
+        ("ttl over 300", long_ttl),
+        ("wrong aud", wrong_aud),
+        ("wrong operation", wrong_operation),
+    ] {
+        expect_owner_auth_error(
+            owner_login(
+                sign(&owner_key, Some("new-pwd-hash"), mutate),
+                Some("new-pwd-hash"),
+            )
+            .await,
+            case,
+        );
+    }
+    expect_owner_auth_error(
+        owner_login(
+            sign(&other_key, Some("new-pwd-hash"), &|_| {}),
+            Some("new-pwd-hash"),
+        )
+        .await,
+        "another key",
+    );
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    header.kid = Some("#another-key".to_string());
+    let mismatched_kid = {
+        let token = sign(&owner_key, None, &|_| {});
+        let payload = token.split('.').nth(1).unwrap().to_string();
+        let payload: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .unwrap(),
+        )
+        .unwrap();
+        jsonwebtoken::encode(&header, &payload, &owner_key).unwrap()
+    };
+    expect_owner_auth_error(owner_login(mismatched_kid, None).await, "kid mismatch");
+    expect_owner_auth_error(
+        owner_login(
+            sign(&owner_key, Some("new-pwd-hash"), &|_| {}),
+            Some("other-pwd-hash"),
+        )
+        .await,
+        "pwd_hash digest mismatch",
+    );
+    assert!(
+        owner_login(sign(&owner_key, Some("new-pwd-hash"), &|_| {}), None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("[SN:1000:invalid_params]")
+    );
+    assert!(
+        owner_login(sign(&owner_key, None, &|_| {}), Some("new-pwd-hash"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("[SN:1000:invalid_params]")
+    );
+    auth.call(
+        "auth.login",
+        json!({ "name": USER, "pwd_hash": "old-pwd-hash" }),
+    )
+    .await
+    .expect("failed claims must not change the password");
+
+    // 密码没变：不吊销已有会话。
+    let unchanged = owner_login(
+        sign(&owner_key, Some("old-pwd-hash"), &|_| {}),
+        Some("old-pwd-hash"),
+    )
+    .await
+    .unwrap();
+    assert!(!unchanged["access_token"].as_str().unwrap().is_empty());
+    auth.call(
+        "auth.refresh",
+        json!({ "refresh_token": old_refresh_token }),
+    )
+    .await
+    .expect("unchanged password keeps other sessions");
+
+    // 改密码：旧密码失效、新密码可用、其他会话被吊销。
+    let authorization = sign(&owner_key, Some("new-pwd-hash"), &|_| {});
+    let reset = owner_login(authorization.clone(), Some("new-pwd-hash"))
+        .await
+        .unwrap();
+    assert_eq!(reset["code"], 0);
+    let reset_refresh = reset["refresh_token"].as_str().unwrap().to_string();
+    assert!(auth
+        .call(
+            "auth.login",
+            json!({ "name": USER, "pwd_hash": "old-pwd-hash" })
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("[SN:1005:invalid_password]"));
+    auth.call(
+        "auth.login",
+        json!({ "name": USER, "pwd_hash": "new-pwd-hash" }),
+    )
+    .await
+    .unwrap();
+    assert!(auth
+        .call(
+            "auth.refresh",
+            json!({ "refresh_token": old_refresh_token })
+        )
+        .await
+        .is_err());
+    auth.call("auth.refresh", json!({ "refresh_token": reset_refresh }))
+        .await
+        .expect("session issued by owner_login survives its own reset");
+
+    // 同一份声明不能用第二次。
+    expect_owner_auth_error(
+        owner_login(authorization, Some("new-pwd-hash")).await,
+        "replay",
+    );
+
+    // 只登录不改密码。
+    let login_only = owner_login(sign(&owner_key, None, &|_| {}), None)
+        .await
+        .unwrap();
+    assert!(!login_only["access_token"].as_str().unwrap().is_empty());
+
+    auth_db
+        .set_user_state(USER, crate::UserState::Suspended)
+        .await
+        .unwrap();
+    assert!(owner_login(sign(&owner_key, None, &|_| {}), None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("[SN:1022:user_not_activated]"));
 }
 
 fn test_region_probe_config(version: &str, include_eu: bool) -> Value {

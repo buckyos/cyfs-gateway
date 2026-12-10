@@ -267,6 +267,20 @@ async fn test_activation_code_and_auth_flow() -> SnResult<()> {
     assert_eq!(auth.last_login_at, Some(12345));
     assert_eq!(auth.updated_at, 12345);
 
+    db.update_password_credential("alice", "hash-2", "salt-2", "pbkdf2")
+        .await?;
+    let auth = db.get_auth("alice").await?.unwrap();
+    assert_eq!(auth.password_hash, "hash-2");
+    assert_eq!(auth.password_salt, "salt-2");
+    assert_eq!(auth.password_algo, "pbkdf2");
+    assert_eq!(auth.last_login_at, Some(12345));
+    assert!(auth.updated_at > 12345);
+    let missing = db
+        .update_password_credential("nobody", "hash", "salt", "pbkdf2")
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), SnErrorCode::UserNotFound);
+
     let zone = db.get_zone_info("alice").await?.unwrap();
     assert_eq!(zone.username, "alice");
     assert_eq!(zone.bns_name, "alice");
@@ -1578,7 +1592,7 @@ async fn test_wrong_schema_version_is_rejected() -> SnResult<()> {
 
 /// fresh schema 写入 version 3，capabilities 报告 contract/schema 同版。
 #[tokio::test]
-async fn test_fresh_schema_and_capabilities_report_version_3() -> SnResult<()> {
+async fn test_fresh_schema_and_capabilities_report_current_versions() -> SnResult<()> {
     let (_tmp_dir, db) = new_test_db().await?;
     let stored: i64 =
         sqlx::query_scalar("SELECT version FROM sn_auth_schema WHERE singleton_id = 1")
@@ -1590,7 +1604,7 @@ async fn test_fresh_schema_and_capabilities_report_version_3() -> SnResult<()> {
     let capabilities = db.capabilities().await?;
     assert_eq!(capabilities.contract_version, SN_AUTH_DB_CONTRACT_VERSION);
     assert_eq!(capabilities.schema_version, SN_AUTH_DB_SCHEMA_VERSION);
-    assert_eq!(capabilities.contract_version, 3);
+    assert_eq!(capabilities.contract_version, 4);
     assert_eq!(capabilities.schema_version, 3);
     Ok(())
 }

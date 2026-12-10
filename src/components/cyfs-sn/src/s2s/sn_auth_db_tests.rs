@@ -34,6 +34,7 @@ fn test_hot_path_reads_are_cached_and_mutations_invalidate() {
 
     for method in [
         METHOD_UPDATE_USER_SELF_CERT,
+        METHOD_UPDATE_PASSWORD_CREDENTIAL,
         METHOD_ACTIVATE_USER_DOMAIN_BINDING,
         METHOD_UNBIND_USER_DOMAIN,
         METHOD_UPDATE_ZONE_INFO,
@@ -317,6 +318,27 @@ async fn test_owner_key_registration_roundtrip_and_create_auth_routes_removed() 
     assert_eq!(auth.password_hash, "wire-hash");
     assert_eq!(auth.password_salt, "wire-salt");
     assert_eq!(auth.password_algo, "pbkdf2");
+
+    dispatch::<()>(
+        &handler,
+        METHOD_UPDATE_PASSWORD_CREDENTIAL,
+        serde_json::to_value(SnAuthDbUpdatePasswordCredentialReq::new(
+            "alice", "new-hash", "new-salt", "pbkdf2",
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let auth: Option<SnAuthInfo> = dispatch(
+        &handler,
+        METHOD_GET_AUTH,
+        serde_json::to_value(SnAuthDbUsernameReq::new("alice")).unwrap(),
+    )
+    .await
+    .unwrap();
+    let auth = auth.expect("auth row must exist");
+    assert_eq!(auth.password_hash, "new-hash");
+    assert_eq!(auth.password_salt, "new-salt");
 
     // 缺 credential 字段的旧版 wire request 解析失败（schema 强制同步升级）。
     let mut legacy = serde_json::to_value(&req).unwrap();

@@ -25,7 +25,7 @@ const DOMAIN_BINDING_SUPERSEDED: &str = "superseded";
 const SESSION_ACTIVE: &str = "active";
 const SESSION_REVOKED: &str = "revoked";
 pub const SN_AUTH_DB_SCHEMA_VERSION: u32 = 3;
-pub const SN_AUTH_DB_CONTRACT_VERSION: u32 = 3;
+pub const SN_AUTH_DB_CONTRACT_VERSION: u32 = 4;
 pub const USER_DNS_DEFAULT_TTL: u32 = 600;
 pub const USER_DNS_MIN_TTL: u32 = 30;
 pub const USER_DNS_MAX_TTL: u32 = 86_400;
@@ -708,6 +708,13 @@ pub trait SnAuthDB: Send + Sync + 'static {
     }
     async fn get_auth(&self, username: &str) -> SnResult<Option<SnAuthInfo>>;
     async fn update_last_login(&self, username: &str, last_login_at: u64) -> SnResult<()>;
+    async fn update_password_credential(
+        &self,
+        username: &str,
+        password_hash: &str,
+        password_salt: &str,
+        password_algo: &str,
+    ) -> SnResult<()>;
 
     /// 外部 DNS PKX proof 成功后的激活入口。信任边界：调用方（SN 服务端
     /// `domain.bind`）必须已完成服务端侧 DNS TXT 校验，本方法不做 proof。
@@ -963,6 +970,18 @@ impl SnAuthDB for RemoteSnAuthDB {
 
     async fn update_last_login(&self, username: &str, last_login_at: u64) -> SnResult<()> {
         self.client.update_last_login(username, last_login_at).await
+    }
+
+    async fn update_password_credential(
+        &self,
+        username: &str,
+        password_hash: &str,
+        password_salt: &str,
+        password_algo: &str,
+    ) -> SnResult<()> {
+        self.client
+            .update_password_credential(username, password_hash, password_salt, password_algo)
+            .await
     }
 
     async fn activate_user_domain_binding(
@@ -2782,6 +2801,36 @@ impl SnAuthDB for SqliteSnAuthDB {
         tx.commit()
             .await
             .map_err(|e| Self::db_err("commit transaction failed", e))?;
+        Ok(())
+    }
+
+    async fn update_password_credential(
+        &self,
+        username: &str,
+        password_hash: &str,
+        password_salt: &str,
+        password_algo: &str,
+    ) -> SnResult<()> {
+        let updated = sqlx::query(
+            "UPDATE user_auth
+             SET password_hash = ?1, password_salt = ?2, password_algo = ?3, updated_at = ?4
+             WHERE username = ?5",
+        )
+        .bind(password_hash)
+        .bind(password_salt)
+        .bind(password_algo)
+        .bind(Self::now_secs() as i64)
+        .bind(username)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Self::db_err("update password credential failed", e))?;
+        if updated.rows_affected() == 0 {
+            return Err(sn_err!(
+                SnErrorCode::UserNotFound,
+                "user auth not found: {}",
+                username
+            ));
+        }
         Ok(())
     }
 

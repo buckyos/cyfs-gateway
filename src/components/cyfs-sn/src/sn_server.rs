@@ -447,6 +447,8 @@ pub struct SNServer {
     bns_owner_reader: Arc<BnsRpcDocumentReader>,
     region_probe_config: Arc<RegionProbeConfigPublisher>,
     region_probe_diagnosed_etag: Arc<RwLock<Option<String>>>,
+    /// `auth.owner_login` 声明的 jti → exp；只在本进程内防重放。
+    owner_login_jti: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 impl SNServer {
@@ -652,6 +654,7 @@ impl SNServer {
             bns_owner_reader,
             region_probe_config,
             region_probe_diagnosed_etag: Arc::new(RwLock::new(None)),
+            owner_login_jti: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         server.diagnose_region_probe_relay_namespaces().await;
         Ok(server)
@@ -859,6 +862,20 @@ impl SNServer {
 
     pub(crate) fn bns_proxy(&self) -> Option<Arc<SnBnsProxy>> {
         self.bns_proxy.clone()
+    }
+
+    /// 记下一次性 owner 声明的 jti，保留到 exp；已见过的返回 false。
+    pub(crate) fn consume_owner_login_jti(&self, jti: &str, exp: u64, now: u64) -> bool {
+        let mut seen = self
+            .owner_login_jti
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        seen.retain(|_, expires_at| *expires_at >= now);
+        if seen.contains_key(jti) {
+            return false;
+        }
+        seen.insert(jti.to_string(), exp);
+        true
     }
 
     pub(crate) fn pkx_txt_resolver(&self) -> &DnsTxtResolverRef {
@@ -1259,7 +1276,8 @@ impl SNServer {
                 )
                 .await
             }
-            "auth.register" | "auth.login" | "auth.refresh" | "auth.logout" | "auth.me" => {
+            "auth.register" | "auth.login" | "auth.owner_login" | "auth.refresh"
+            | "auth.logout" | "auth.me" => {
                 let bare_method = req
                     .method
                     .strip_prefix("auth.")
