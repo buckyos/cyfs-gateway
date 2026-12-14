@@ -297,6 +297,7 @@ async fn test_register_with_relay_reports_pending_then_provider_compensates() ->
         .register_user_with_relay_allocation(RegisterUserWithRelayAllocationReq {
             active_code: "relay-register-code".to_string(),
             username: "alice".to_string(),
+            owner_did: Some("did:bns:alice".to_string()),
             email: "alice@example.com".to_string(),
             password_hash: "hash".to_string(),
             password_salt: "salt".to_string(),
@@ -359,6 +360,7 @@ async fn test_register_with_relay_rolls_back_user_when_pending_cannot_commit() -
         .register_user_with_relay_allocation(RegisterUserWithRelayAllocationReq {
             active_code: "relay-atomic-code".to_string(),
             username: "alice".to_string(),
+            owner_did: None,
             email: "alice@example.com".to_string(),
             password_hash: "hash".to_string(),
             password_salt: "salt".to_string(),

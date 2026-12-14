@@ -69,6 +69,11 @@ pub(crate) fn default_owner_config(username: &str) -> Value {
     })
 }
 
+fn owner_did_from_config(owner_config: Option<&Value>) -> Option<String> {
+    let id = owner_config?.get("id")?.as_str()?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 pub(crate) async fn handle_auth(
     server: &SNServer,
     req: RPCRequest,
@@ -246,6 +251,7 @@ pub(crate) async fn handle_auth(
                 .register_user_with_relay_allocation(RegisterUserWithRelayAllocationReq {
                     active_code: params.active_code,
                     username: username.clone(),
+                    owner_did: owner_did_from_config(params.owner_config.as_ref()),
                     email,
                     password_hash,
                     password_salt,
@@ -573,6 +579,20 @@ mod tests {
             assert!(message.starts_with("[SN:"), "{message}");
             assert_no_source_location(&message);
         }
+    }
+
+    #[test]
+    fn test_register_with_relay_uses_owner_config_id() {
+        let config = json!({"name": "alice", "id": "did:web:alice.example"});
+        assert_eq!(
+            owner_did_from_config(Some(&config)).as_deref(),
+            Some("did:web:alice.example")
+        );
+        assert_eq!(owner_did_from_config(None), None);
+        let default_config = default_owner_config("alice");
+        assert_eq!(owner_did_from_config(Some(&default_config)), None);
+        assert_eq!(owner_did_from_config(Some(&json!({"id": 42}))), None);
+        assert_eq!(owner_did_from_config(Some(&json!({"id": "  "}))), None);
     }
 
     #[test]

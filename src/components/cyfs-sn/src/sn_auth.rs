@@ -500,6 +500,9 @@ pub struct UserRelayInfo {
 pub struct RegisterUserWithRelayAllocationReq {
     pub active_code: String,
     pub username: String,
+    /// BNS owner DID。旧版 S2S 注册请求未携带此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_did: Option<String>,
     pub email: String,
     pub password_hash: String,
     pub password_salt: String,

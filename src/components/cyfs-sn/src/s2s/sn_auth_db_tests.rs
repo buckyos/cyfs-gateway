@@ -21,6 +21,26 @@ fn test_normalize_sn_auth_db_url() {
 }
 
 #[test]
+fn test_register_with_relay_owner_did_wire_compatibility() {
+    let legacy = serde_json::json!({
+        "active_code": "test-code",
+        "username": "alice",
+        "email": "alice@example.com",
+        "password_hash": "hash",
+        "password_salt": "salt",
+        "password_algo": "pbkdf2"
+    });
+    let mut req: RegisterUserWithRelayAllocationReq = parse_request(legacy).unwrap();
+    assert_eq!(req.owner_did, None);
+
+    req.owner_did = Some("did:bns:alice".to_string());
+    let params = serde_json::to_value(&req).unwrap();
+    assert_eq!(params["owner_did"], "did:bns:alice");
+    let parsed: RegisterUserWithRelayAllocationReq = parse_request(params).unwrap();
+    assert_eq!(parsed, req);
+}
+
+#[test]
 fn test_hot_path_reads_are_cached_and_mutations_invalidate() {
     for method in [
         METHOD_GET_USER_INFO,
