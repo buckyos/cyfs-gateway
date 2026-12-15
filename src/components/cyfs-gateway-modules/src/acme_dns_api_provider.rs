@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -34,7 +34,10 @@ trait DnsApi: Send + Sync + 'static {
     ) -> DnsLookupResult<bool>;
 }
 
-struct SystemDnsApi;
+/// One lookup for all challenges: it remembers which public resolver answers.
+struct SystemDnsApi {
+    lookup: LazyLock<Arc<SystemDnsLookup>>,
+}
 
 #[async_trait::async_trait]
 impl DnsApi for SystemDnsApi {
@@ -57,7 +60,7 @@ impl DnsApi for SystemDnsApi {
     }
 
     async fn find_zone_apex(&self, name: &str) -> DnsLookupResult<ZoneApex> {
-        find_zone_apex(SystemDnsLookup::new().as_ref(), name).await
+        find_zone_apex(self.lookup.as_ref(), name).await
     }
 
     async fn wait_txt_visible(
@@ -66,7 +69,7 @@ impl DnsApi for SystemDnsApi {
         value: &str,
         timeout: Duration,
     ) -> DnsLookupResult<bool> {
-        wait_txt_visible(SystemDnsLookup::new().as_ref(), name, value, timeout).await
+        wait_txt_visible(self.lookup.as_ref(), name, value, timeout).await
     }
 }
 
@@ -81,7 +84,10 @@ pub struct AcmeDnsApiProviderFactory {
 
 impl AcmeDnsApiProviderFactory {
     pub fn new() -> Arc<Self> {
-        Self::with_api(Arc::new(SystemDnsApi), PROPAGATION_TIMEOUT)
+        let api = SystemDnsApi {
+            lookup: LazyLock::new(SystemDnsLookup::new),
+        };
+        Self::with_api(Arc::new(api), PROPAGATION_TIMEOUT)
     }
 
     fn with_api(api: Arc<dyn DnsApi>, propagation_timeout: Duration) -> Arc<Self> {
