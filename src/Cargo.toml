@@ -27,7 +27,7 @@ members = [
 [workspace.package]
 license-file = "../LICENSE"
 license = "Apache-2.0"
-version = "0.7.0"
+version = "0.7.1"
 
 [workspace.dependencies]
 # 基础异步运行时
