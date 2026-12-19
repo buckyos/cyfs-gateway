@@ -6801,11 +6801,15 @@ async fn reconnect_falls_back_as_soon_as_last_addr_is_refused() {
 
     assert_eq!(remote_addr, fallback_addr);
     assert_eq!(resolved.load(Ordering::SeqCst), 1);
-    assert!(
-        elapsed < DIRECT_CONNECT_ATTEMPT_DELAY,
-        "fallback took {:?}",
-        elapsed
-    );
+    // Windows keeps retrying a refused connect for a second or two before it
+    // reports the failure, so "at once" can only be observed elsewhere.
+    if cfg!(not(windows)) {
+        assert!(
+            elapsed < DIRECT_CONNECT_ATTEMPT_DELAY,
+            "fallback took {:?}",
+            elapsed
+        );
+    }
 }
 
 #[tokio::test]
