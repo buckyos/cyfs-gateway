@@ -1,6 +1,7 @@
 //! Transport settings shared by every TCP leg and TLS server of the gateway.
 
 use rustls::crypto::CryptoProvider;
+use tokio::net::TcpStream;
 
 /// Crypto provider for every TLS / QUIC server the gateway runs.
 ///
@@ -23,4 +24,19 @@ pub fn tls_server_crypto_provider() -> CryptoProvider {
         rustls::crypto::ring::kx_group::SECP256R1,
     ];
     provider
+}
+
+/// Disable Nagle's algorithm on a gateway TCP leg.
+///
+/// Everything the gateway carries is already batched by its writer: TLS
+/// flights, HTTP/2 frames, RTCP AEAD records. With Nagle on, a small write
+/// that follows another small write is held until the peer ACKs the first
+/// one, and a peer with nothing to send back delays that ACK (40 ms on
+/// Linux, up to 200 ms on Windows). On a relayed path this turned a request
+/// that arrived in two packets into an extra 50-65 ms, and added about one
+/// round trip to the tail of every TLS handshake.
+pub fn enable_tcp_nodelay(stream: &TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        debug!("cannot set TCP_NODELAY: {}", e);
+    }
 }

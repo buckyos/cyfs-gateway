@@ -650,6 +650,7 @@ impl TcpStack {
                         continue;
                     }
                 };
+                crate::enable_tcp_nodelay(&stream);
 
                 let dest_addr = match get_dest_addr(&stream) {
                     Ok(addr) => addr,

@@ -1702,6 +1702,7 @@ impl RTcpInner {
         if let Err(e) = Self::configure_tcp_keepalive(&tunnel_stream) {
             debug!("cannot configure TCP keepalive for {}: {}", remote_addr, e);
         }
+        crate::enable_tcp_nodelay(&tunnel_stream);
 
         let local_addr = tunnel_stream.local_addr().ok();
         let peer_addr = tunnel_stream.peer_addr().ok();
@@ -2806,6 +2807,7 @@ impl RTcpInner {
                 if let Err(e) = Self::configure_tcp_keepalive(&stream) {
                     debug!("cannot configure TCP keepalive for {}: {}", addr, e);
                 }
+                crate::enable_tcp_nodelay(&stream);
                 let this = this.clone();
                 let task_owner = this.clone();
                 this.spawn_runtime_task(async move {
@@ -5515,6 +5517,7 @@ impl RTcpTunnel {
                 addr, e
             );
         }
+        crate::enable_tcp_nodelay(&tcp_stream);
         let remote_addr = tcp_stream.peer_addr().unwrap_or(addr);
         let local_addr = match tcp_stream.local_addr() {
             Ok(addr) => addr,

@@ -784,7 +784,10 @@ impl ProcessChainHttpServer {
         let mut errors: Vec<(String, String, bool)> = Vec::new();
         for addr in candidates {
             match HttpServerTimeouts::guard(connect_timeout, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => return Ok((stream, addr)),
+                Ok(Ok(stream)) => {
+                    crate::enable_tcp_nodelay(&stream);
+                    return Ok((stream, addr));
+                }
                 Ok(Err(err)) => errors.push((
                     addr.to_string(),
                     err.to_string(),

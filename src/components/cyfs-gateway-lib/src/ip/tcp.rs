@@ -36,6 +36,7 @@ impl StreamListener for TcpStreamListener {
     async fn accept(&self) -> Result<(Box<dyn AsyncStream>, TunnelEndpoint), std::io::Error> {
         let listener = self.listener.as_ref().unwrap();
         let (stream, addr) = listener.accept().await?;
+        crate::enable_tcp_nodelay(&stream);
         Ok((
             Box::new(stream),
             TunnelEndpoint {

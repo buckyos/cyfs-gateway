@@ -768,6 +768,7 @@ impl TlsStack {
                         continue;
                     }
                 };
+                crate::enable_tcp_nodelay(&stream);
 
                 let local_addr = match stream.local_addr() {
                     Ok(addr) => addr,

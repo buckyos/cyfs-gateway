@@ -54,6 +54,7 @@ impl ProxyTcpTunnel {
                 ),
             )
         })??;
+        crate::enable_tcp_nodelay(&tcp);
         let dest_addr = tcp.peer_addr()?;
         let header = build_proxy_v1_header(self.source_addr, dest_addr);
         tcp.write_all(header.as_bytes()).await?;
