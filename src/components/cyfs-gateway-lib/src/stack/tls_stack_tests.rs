@@ -1010,6 +1010,102 @@ async fn test_tls_connection_handler_resumes_tls13_sessions() {
     upstream_handle.await.unwrap();
 }
 
+// A browser lists secp384r1 among its supported groups but only sends an
+// X25519 key share. The server must take that share instead of asking for a
+// secp384r1 one with a HelloRetryRequest.
+#[tokio::test]
+async fn test_tls_handshake_takes_the_offered_x25519_share() {
+    let subject_alt_names = vec!["www.buckyos.com".to_string(), "127.0.0.1".to_string()];
+    let cert_key = generate_simple_self_signed(subject_alt_names).unwrap();
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_handle = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        stream.write_all(b"pong").await.unwrap();
+    });
+
+    let chains = format!(
+        r#"
+- id: main
+  priority: 1
+  blocks:
+    - id: main
+      block: |
+        return "forward tcp:///{upstream_addr}";
+        "#
+    );
+    let chains: ProcessChainConfigs = serde_yaml_ng::from_str(&chains).unwrap();
+    let stack_context = build_stack_context(
+        Arc::new(ServerManager::new()),
+        TunnelManager::new(),
+        Arc::new(DefaultLimiterManager::new()),
+        StatManager::new(),
+        SelfCertMgr::create(SelfCertConfig::default())
+            .await
+            .unwrap(),
+        Some(Arc::new(GlobalProcessChains::new())),
+    );
+    let handler = TlsConnectionHandler::create(
+        "test-tls-kx".to_string(),
+        chains,
+        vec![TlsDomainConfig {
+            domain: "www.buckyos.com".to_string(),
+            certs: Some(vec![cert_key.cert.der().clone()]),
+            key: Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                cert_key.signing_key.serialize_der(),
+            ))),
+        }],
+        None,
+        vec![b"http/1.1".to_vec()],
+        stack_context,
+        None,
+        None,
+        Vec::new(),
+        stream_idle_timeout_from_secs(None),
+    )
+    .await
+    .unwrap();
+
+    let handler = Arc::new(handler);
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let (stream, _) = tls_listener.accept().await.unwrap();
+        let local_addr = stream.local_addr().unwrap();
+        let compose_stat = MutComposedSpeedStat::new();
+        let stat_stream = StatStream::new_with_tracker(stream, compose_stat.clone());
+        handler
+            .handle_connect(stat_stream, local_addr, compose_stat)
+            .await
+            .unwrap();
+    });
+
+    // rustls clients send a key share for the first group only, and list the rest.
+    let mut client_provider = rustls::crypto::ring::default_provider();
+    client_provider.kx_groups = vec![
+        rustls::crypto::ring::kx_group::X25519,
+        rustls::crypto::ring::kx_group::SECP256R1,
+        rustls::crypto::ring::kx_group::SECP384R1,
+    ];
+    let client_config = ClientConfig::builder_with_provider(Arc::new(client_provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerifier))
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_config));
+
+    let kind = connect_tls_and_exchange(&connector, tls_addr).await;
+    assert_eq!(kind, HandshakeKind::Full);
+
+    server_handle.await.unwrap();
+    upstream_handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn test_tls_stack_server() {
     let subject_alt_names = vec!["www.buckyos.com".to_string(), "127.0.0.1".to_string()];

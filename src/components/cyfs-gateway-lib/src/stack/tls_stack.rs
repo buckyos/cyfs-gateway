@@ -292,7 +292,7 @@ impl TlsConnectionHandler {
         alpn_protocols: &[Vec<u8>],
     ) -> StackResult<Arc<ServerConfig>> {
         let mut server_config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ServerConfig::builder_with_provider(Arc::new(crate::tls_server_crypto_provider()))
                 .with_protocol_versions(rustls::DEFAULT_VERSIONS)
                 .unwrap()
                 .with_no_client_auth()
