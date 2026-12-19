@@ -2945,6 +2945,7 @@ async fn test_rtcp_bootstrap_url_requires_tunnel_manager() {
         None,
         Arc::new(MockRTcpListener::new()),
     );
+    let inner = Arc::new(inner);
 
     let err = match inner.create_tunnel(Some(&stack_id)).await {
         Ok(_) => panic!("bootstrap tunnel creation should fail without tunnel_manager"),
@@ -3001,6 +3002,7 @@ async fn test_rtcp_bootstrap_stream_open_failure_does_not_register_tunnel() {
         Arc::new(MockRTcpListener::new()),
     );
     inner.tunnel_manager = Some(tunnel_manager);
+    let inner = Arc::new(inner);
 
     let err = match inner.create_tunnel(Some(&stack_id)).await {
         Ok(_) => panic!("bootstrap tunnel creation should fail when bootstrap stream fails"),
@@ -3109,6 +3111,7 @@ async fn test_rtcp_tunnel_key_uses_resolved_dev_did_for_name_reset() {
     );
     enable_txt_bootstrap(&mut rtcp_local);
     allow_anonymous(&mut rtcp_local);
+    set_peer_identity_fresh_for(&mut rtcp_local, Duration::ZERO);
     rtcp_local.start().await.unwrap();
 
     let mut rtcp_a = RTcp::new(
@@ -3150,6 +3153,15 @@ async fn test_rtcp_tunnel_key_uses_resolved_dev_did_for_name_reset() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let stack_id_b = format!("{}:{}", alias, port_b);
+    // A's tunnel is still up, so the call that notices the reset is still
+    // served by it while the name is revalidated; the next one follows the
+    // name to B.
+    rtcp_local
+        .create_tunnel(Some(stack_id_b.as_str()))
+        .await
+        .unwrap();
+    let alias_did = parse_rtcp_stack_id(&stack_id_b).unwrap().did.to_string();
+    wait_for_peer_identity(&rtcp_local, &alias_did, Some(&dev_b_config.id)).await;
     let tunnel_b = rtcp_local
         .create_tunnel(Some(stack_id_b.as_str()))
         .await
@@ -5083,6 +5095,7 @@ async fn relay_bootstrap_without_target_uses_remote_rtcp_port() {
         Arc::new(MockRTcpListener::new()),
     );
     inner.tunnel_manager = Some(tunnel_manager);
+    let inner = Arc::new(inner);
     let relay = Url::parse("rtcp://relay.zone.example/").unwrap();
     let remote_host = remote_did.to_host_name();
 
@@ -6810,4 +6823,225 @@ async fn reconnect_reports_every_refused_candidate() {
     assert_eq!(errors.len(), 2);
     assert!(errors[0].starts_with(&last_addr.to_string()));
     assert!(errors[1].starts_with(&fallback_addr.to_string()));
+}
+
+// --- create_tunnel: reuse a live tunnel from the recent resolution ----------
+
+// Overrides PEER_IDENTITY_FRESH_FOR so a test can make a cached resolution
+// stale without waiting for it.
+fn set_peer_identity_fresh_for(rtcp: &mut RTcp, fresh_for: Duration) {
+    Arc::get_mut(&mut rtcp.inner).unwrap().peer_identities = crate::RevalidatingCache::new(
+        fresh_for,
+        PEER_IDENTITY_USABLE_FOR,
+        PEER_IDENTITY_CACHE_CAPACITY,
+    );
+}
+
+fn cached_peer_dev_did(rtcp: &RTcp, target_did: &str) -> Option<DID> {
+    rtcp.inner
+        .peer_identities
+        .get(target_did)
+        .map(|cached| cached.value.canonical_dev_did)
+}
+
+// Waits until the resolution cached for `target_did` names `expected`
+// (None: until nothing is cached for it).
+async fn wait_for_peer_identity(rtcp: &RTcp, target_did: &str, expected: Option<&DID>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cached_peer_dev_did(rtcp, target_did).as_ref() != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "cached identity of {} stayed {:?}, expected {:?}",
+            target_did,
+            cached_peer_dev_did(rtcp, target_did).map(|did| did.to_string()),
+            expected.map(|did| did.to_string())
+        )
+    });
+}
+
+struct NamedTunnelFixture {
+    _server: RTcp,
+    client: RTcp,
+    alias: String,
+    stack_id: String,
+    tunnel_key: String,
+    tunnel_instance: u64,
+}
+
+impl NamedTunnelFixture {
+    async fn new(alias: &str, fresh_for: Duration) -> Self {
+        let _ = init_name_lib_for_test(&HashMap::new()).await;
+        let (server_config, server_key) = test_device_config("recent-identity-server");
+        let (client_config, client_key) = test_device_config("recent-identity-client");
+        cache_test_device(&server_config).await;
+        cache_test_device(&client_config).await;
+        add_rtcp_alias(alias, &server_config.id).await;
+
+        let server_port = unused_tcp_port();
+        let mut server = RTcp::new(
+            server_config.id.clone(),
+            format!("127.0.0.1:{}", server_port),
+            Some(server_key),
+            None,
+            Arc::new(MockRTcpListener::new()),
+        );
+        allow_named_key_fallback(&mut server);
+        server.start().await.unwrap();
+        let mut client = RTcp::new(
+            client_config.id.clone(),
+            format!("127.0.0.1:{}", unused_tcp_port()),
+            Some(client_key),
+            None,
+            Arc::new(MockRTcpListener::new()),
+        );
+        enable_txt_bootstrap(&mut client);
+        set_peer_identity_fresh_for(&mut client, fresh_for);
+        client.start().await.unwrap();
+
+        let stack_id = format!("{}:{}", alias, server_port);
+        let tunnel = client.create_tunnel(Some(&stack_id)).await.unwrap();
+        tunnel.ping().await.unwrap();
+        let tunnel_key = format!(
+            "{}_{}",
+            client_config.id.to_string(),
+            server_config.id.to_string()
+        );
+        let tunnel_instance = wait_for_current_tunnel(&client.inner.tunnel_map, &tunnel_key, None)
+            .await
+            .instance_id();
+        Self {
+            _server: server,
+            client,
+            alias: alias.to_string(),
+            stack_id,
+            tunnel_key,
+            tunnel_instance,
+        }
+    }
+
+    fn cache_key(&self) -> String {
+        parse_rtcp_stack_id_checked(&self.stack_id)
+            .unwrap()
+            .did
+            .to_string()
+    }
+
+    fn cached_dev_did(&self) -> Option<DID> {
+        cached_peer_dev_did(&self.client, &self.cache_key())
+    }
+
+    // Point the alias at a device that has no tunnel and is not listening.
+    async fn rebind_alias_to_another_device(&self) -> DID {
+        let (other_config, _) = test_device_config("recent-identity-other");
+        add_rtcp_alias(&self.alias, &other_config.id).await;
+        other_config.id
+    }
+
+    async fn assert_reuses_the_first_tunnel(&self) {
+        let tunnel = self
+            .client
+            .create_tunnel(Some(&self.stack_id))
+            .await
+            .unwrap();
+        tunnel.ping().await.unwrap();
+        assert_eq!(
+            self.client
+                .inner
+                .tunnel_map
+                .get_tunnel(&self.tunnel_key)
+                .await
+                .unwrap()
+                .instance_id(),
+            self.tunnel_instance
+        );
+    }
+
+    async fn wait_for_cached_dev_did(&self, expected: Option<&DID>) {
+        wait_for_peer_identity(&self.client, &self.cache_key(), expected).await;
+    }
+}
+
+#[tokio::test]
+async fn named_target_reuses_live_tunnel_without_resolving_again() {
+    let fixture = NamedTunnelFixture::new(
+        "rtcp-recent-fresh.devtests.org",
+        PEER_IDENTITY_FRESH_FOR,
+    )
+    .await;
+    let other = fixture.rebind_alias_to_another_device().await;
+    // A resolution made now would name the other device...
+    let alias_did = parse_rtcp_stack_id_checked(&fixture.stack_id).unwrap().did;
+    assert_eq!(
+        fixture
+            .client
+            .inner
+            .resolve_remote_tunnel_dev_did(&alias_did)
+            .await
+            .unwrap(),
+        other
+    );
+
+    // ...so getting the first tunnel back means none was made.
+    fixture.assert_reuses_the_first_tunnel().await;
+    assert_ne!(fixture.cached_dev_did(), Some(other));
+}
+
+#[tokio::test]
+async fn stale_named_target_is_revalidated_off_the_open_path() {
+    let fixture =
+        NamedTunnelFixture::new("rtcp-recent-stale.devtests.org", Duration::ZERO).await;
+    let other = fixture.rebind_alias_to_another_device().await;
+
+    // The stale resolution still serves this call; the re-bound name is picked
+    // up behind it.
+    fixture.assert_reuses_the_first_tunnel().await;
+    fixture.wait_for_cached_dev_did(Some(&other)).await;
+
+    // From here on the name no longer selects the old device's tunnel.
+    let remote_stack = parse_rtcp_stack_id_checked(&fixture.stack_id).unwrap();
+    assert!(
+        fixture
+            .client
+            .inner
+            .reuse_tunnel_by_recent_identity(&remote_stack)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn failed_revalidation_stops_reuse_without_resolving() {
+    let fixture =
+        NamedTunnelFixture::new("rtcp-recent-revoked.devtests.org", Duration::ZERO).await;
+    // The name stops publishing a device key.
+    add_nameinfo_cache(
+        &fixture.alias,
+        NameInfo::from_address(&fixture.alias, "127.0.0.1".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+
+    fixture.assert_reuses_the_first_tunnel().await;
+    fixture.wait_for_cached_dev_did(None).await;
+
+    // With nothing cached the call resolves first, and fails like it did
+    // before the fast path existed, even though the tunnel is still up.
+    match fixture.client.create_tunnel(Some(&fixture.stack_id)).await {
+        Ok(_) => panic!("a name without a device key must not reuse the old tunnel"),
+        Err(TunnelError::DocumentError(_)) => {}
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+    assert!(
+        fixture
+            .client
+            .inner
+            .tunnel_map
+            .get_tunnel(&fixture.tunnel_key)
+            .await
+            .is_some()
+    );
 }

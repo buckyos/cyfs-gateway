@@ -5452,3 +5452,92 @@ async fn test_sn_phase_two_security_regressions() {
         "frozen user token should be rejected, got: {me_err}"
     );
 }
+
+fn cached_ood_info() -> OODInfo {
+    OODInfo {
+        did_hostname: "ood1.cacheduser.bns.did".to_string(),
+        canonical_device_id: None,
+        owner_id: "cacheduser".to_string(),
+        self_cert: true,
+        state: SnOodState::Active,
+    }
+}
+
+async fn sn_with_hostname_ood_cache(
+    db: &tempfile::NamedTempFile,
+    auth_dir: &tempfile::TempDir,
+    fresh_for: Duration,
+) -> SNServer {
+    let (sn, _) =
+        build_sn_with_bns_proxy(db.path().to_str().unwrap(), auth_dir.path(), true, false).await;
+    (*sn).clone().with_hostname_ood_cache(RevalidatingCache::new(
+        fresh_for,
+        HOSTNAME_OOD_USABLE_FOR,
+        16,
+    ))
+}
+
+#[tokio::test]
+async fn hostname_ood_answer_is_served_from_the_cache_while_fresh() {
+    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+    let auth_dir = tempfile::tempdir().unwrap();
+    let sn = sn_with_hostname_ood_cache(&db, &auth_dir, HOSTNAME_OOD_FRESH_FOR).await;
+    let cache = sn.hostname_ood_cache.clone().unwrap();
+
+    // Nothing is registered, so an answer can only come from the cache.
+    assert!(sn
+        .query_device_by_hostname("cacheduser.web3.buckyos.ai")
+        .await
+        .is_none());
+    cache.store("cacheduser.web3.buckyos.ai", cached_ood_info());
+
+    let answer = sn
+        .query_device_by_hostname("CachedUser.Web3.BuckyOS.ai.")
+        .await
+        .unwrap();
+    assert_eq!(answer.did_hostname, cached_ood_info().did_hostname);
+    assert!(answer.self_cert);
+    // A hostname that does not resolve left no entry behind.
+    assert!(cache.get("nobody.web3.buckyos.ai").is_none());
+    assert!(sn
+        .query_device_by_hostname("nobody.web3.buckyos.ai")
+        .await
+        .is_none());
+    assert!(cache.get("nobody.web3.buckyos.ai").is_none());
+}
+
+#[tokio::test]
+async fn stale_hostname_ood_answer_is_rechecked_against_the_resolver() {
+    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+    let auth_dir = tempfile::tempdir().unwrap();
+    let sn = sn_with_hostname_ood_cache(&db, &auth_dir, Duration::ZERO).await;
+    let cache = sn.hostname_ood_cache.clone().unwrap();
+    cache.store("cacheduser.web3.buckyos.ai", cached_ood_info());
+
+    // The stale answer still serves this lookup...
+    assert!(sn
+        .query_device_by_hostname("cacheduser.web3.buckyos.ai")
+        .await
+        .is_some());
+    // ...while the resolver, which knows no such user, takes it back.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cache.get("cacheduser.web3.buckyos.ai").is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stale answer was never rechecked");
+    assert!(sn
+        .query_device_by_hostname("cacheduser.web3.buckyos.ai")
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn hostname_ood_cache_is_off_unless_enabled() {
+    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+    let auth_dir = tempfile::tempdir().unwrap();
+    let (sn, _) =
+        build_sn_with_bns_proxy(db.path().to_str().unwrap(), auth_dir.path(), true, false).await;
+    assert!(sn.hostname_ood_cache.is_none());
+}

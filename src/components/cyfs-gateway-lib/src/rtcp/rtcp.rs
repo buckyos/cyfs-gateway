@@ -532,6 +532,16 @@ const RTCP_TUNNEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_CONNECT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const DIRECT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+// How long create_tunnel keeps handing out a live tunnel from the last
+// resolution of a named target (see `reuse_tunnel_by_recent_identity`).
+// Within FRESH_FOR nothing is queried. After that the next call still gets the
+// tunnel at once and revalidates the name off the stream path. A resolution
+// older than USABLE_FOR is not used at all: that call waits for the authority,
+// as every call did before.
+const PEER_IDENTITY_FRESH_FOR: Duration = Duration::from_secs(5);
+const PEER_IDENTITY_USABLE_FOR: Duration = Duration::from_secs(10 * 60);
+const PEER_IDENTITY_CACHE_CAPACITY: usize = 4096;
+
 // Stable process-local identity for compare-and-remove in RTcpTunnelMap.
 // Tunnel keys identify a peer/path and are intentionally reused across
 // reconnects; they cannot distinguish a superseded instance from its
@@ -824,6 +834,10 @@ struct RTcpInner {
     // Coalesces concurrent create_tunnel calls after canonical target
     // resolution. Waiters re-check tunnel_map after the active creator exits.
     create_flights: RTcpCreateFlights,
+    // Last successful resolution of each named outbound target, keyed by the
+    // target DID. It only ever selects a tunnel that is already established;
+    // a new handshake always uses an identity resolved for that handshake.
+    peer_identities: crate::RevalidatingCache<ResolvedHandshakeIdentity>,
     // RTcp owns the task set. Keeping only a weak reference here avoids a
     // task-set -> task -> RTcpInner ownership cycle for long-lived tunnels.
     runtime_tasks: std::sync::RwLock<std::sync::Weak<RTcpRuntimeTasks>>,
@@ -1862,6 +1876,11 @@ impl RTcpInner {
             tunnel_manager: None,
             nonce_cache: NonceCache::new(),
             create_flights: RTcpCreateFlights::default(),
+            peer_identities: crate::RevalidatingCache::new(
+                PEER_IDENTITY_FRESH_FOR,
+                PEER_IDENTITY_USABLE_FOR,
+                PEER_IDENTITY_CACHE_CAPACITY,
+            ),
             runtime_tasks: std::sync::RwLock::new(std::sync::Weak::new()),
             cleanup_tasks: Arc::new(RTcpCleanupTasks::new()),
         };
@@ -3674,8 +3693,68 @@ impl RTcpInner {
         });
     }
 
+    // Fast path of create_tunnel: the target was resolved recently and the
+    // device it resolved to still has a live tunnel, so hand that tunnel out
+    // without waiting for the authority again. The name is revalidated off the
+    // stream path once the resolution is older than PEER_IDENTITY_FRESH_FOR;
+    // if that finds the name re-bound, the next call no longer lands here.
+    //
+    // Anything other than a live tunnel (none, a binding conflict, an
+    // authority Negative, shutdown) is left to the resolving path, which
+    // reports it the way it always has.
+    async fn reuse_tunnel_by_recent_identity(
+        self: &Arc<Self>,
+        remote_stack: &RTcpTargetStackEP,
+    ) -> Option<RTcpTunnel> {
+        let cache_key = remote_stack.did.to_string();
+        let cached = self.peer_identities.get(&cache_key)?;
+        let tunnel_key = self.format_tunnel_key(
+            &cached.value.canonical_dev_did,
+            remote_stack.bootstrap_stream_url.as_deref(),
+        );
+        let name_binding = cached.value.logical_name_binding();
+        let tunnel = self
+            .tunnel_map
+            .acquire_outbound(tunnel_key.as_str(), name_binding.as_ref())
+            .await
+            .ok()
+            .flatten()?;
+        if cached.stale && self.peer_identities.begin_refresh(&cache_key) {
+            self.spawn_peer_identity_refresh(remote_stack.did.clone(), cache_key);
+        }
+        debug!(
+            "Reuse tunnel {} by the recent resolution of {}",
+            tunnel_key.as_str(),
+            remote_stack.did.to_string()
+        );
+        tunnel.mark_use();
+        Some(tunnel)
+    }
+
+    fn spawn_peer_identity_refresh(self: &Arc<Self>, remote_did: DID, cache_key: String) {
+        let this = self.clone();
+        let task_key = cache_key.clone();
+        let spawned = self.spawn_runtime_task(async move {
+            match this.resolve_remote_tunnel_identity(&remote_did).await {
+                Ok(identity) => this.peer_identities.store(task_key, identity),
+                Err(e) => {
+                    // Stop vouching for a name the authority did not confirm
+                    // this time: the next call resolves before it reuses.
+                    warn!(
+                        "revalidating RTCP peer {} failed, its tunnel is no longer reused without resolving: {}",
+                        task_key, e
+                    );
+                    this.peer_identities.remove(&task_key);
+                }
+            }
+        });
+        if !spawned {
+            self.peer_identities.remove(&cache_key);
+        }
+    }
+
     pub async fn create_tunnel(
-        &self,
+        self: &Arc<Self>,
         tunnel_stack_id: Option<&str>,
     ) -> TunnelResult<Box<dyn TunnelBox>> {
         self.tunnel_map.ensure_running().await?;
@@ -3693,13 +3772,29 @@ impl RTcpInner {
             ))
         })?;
         let target_device_id = remote_stack.did.to_string();
+        if let Some(tunnel) = self.reuse_tunnel_by_recent_identity(&remote_stack).await {
+            return Ok(Box::new(tunnel));
+        }
         // Resolve once and carry the exact identity snapshot through the
         // tunnel key and every connection attempt. Re-resolving while
         // constructing Hello could otherwise register a handshake completed
         // with a newly-rotated key under a key derived from the old one.
-        let responder_identity = self
+        let responder_identity = match self
             .resolve_remote_tunnel_identity(&remote_stack.did)
-            .await?;
+            .await
+        {
+            Ok(identity) => identity,
+            Err(e) => {
+                self.peer_identities.remove(&target_device_id);
+                return Err(e);
+            }
+        };
+        // A did:dev target is its own key: resolving it costs nothing, so
+        // there is nothing to remember.
+        if responder_identity.trust != RtcpIdentityTrust::KeyDid {
+            self.peer_identities
+                .store(target_device_id.clone(), responder_identity.clone());
+        }
         if !remote_stack.explicit_port {
             if let Some(port) = responder_identity.rtcp_port {
                 remote_stack.stack_port = port;
@@ -4141,7 +4236,7 @@ impl RTcpInner {
     }
 
     pub async fn probe_url(
-        &self,
+        self: &Arc<Self>,
         url: &Url,
         options: &TunnelProbeOptions,
     ) -> TunnelResult<TunnelUrlStatus> {
@@ -4215,7 +4310,12 @@ impl RTcpInner {
             }
         }
 
-        // 2. No existing tunnel: try to build one and ping it.
+        // 2. No existing tunnel: try to build one and ping it. The key above
+        //    comes from a resolution made for this probe, so a tunnel that an
+        //    earlier resolution of the name still points at is not the one
+        //    being probed: make create_tunnel resolve again instead of
+        //    handing that one out.
+        self.peer_identities.remove(&remote_stack.did.to_string());
         match self.create_tunnel(Some(stack_id)).await {
             Ok(_tunnel_box) => {
                 // Tunnel-instance presence alone is not proof of reachability:

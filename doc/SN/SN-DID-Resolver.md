@@ -255,7 +255,10 @@ AuthDB / BNS 数据回答，不访问公网 HTTPS：
 - **范围外**：`404` 且无 `documentStatus`，name-client 继续问 method authority。
 - **AuthDB / BNS 不可用**：`500`，name-client 同样当作未覆盖、继续问 method authority。SN 的
   hostname 转发 QA 读同一个控制面（AuthDB 读经 S2S 有 5 秒读缓存），此时已经拒绝转发，所以对
-  托管域的公网 HTTPS 请求不会再经 RTCP 回到这里。
+  托管域的公网 HTTPS 请求不会再经 RTCP 回到这里。数据库走远端 provider 的实例（relay）另外
+  缓存 `resolve_ood_by_hostname` 的肯定答案：5 秒内直接使用，10 分钟内先用旧答案放行这一次、
+  同时在后台重查，重查不到或重查失败就清除（查不到的主机名不缓存）。所以控制面不可用后，
+  一个近期访问过的主机名最多还会被放行一批连接，之后同样拒绝转发。
 
 Zone resolver 的回答没有"缓存 / 最终"字段：协议（`http_did_resolver_api.md` §9）规定 Zone locker
 的明确状态都是强制回答，Unknown / 未覆盖才继续向后查；它回答的是 SN 自己的权威数据，不是被动缓存的

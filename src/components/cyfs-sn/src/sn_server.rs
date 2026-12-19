@@ -46,8 +46,9 @@ use cyfs_gateway_api::{
 use cyfs_gateway_lib::server_err;
 use cyfs_gateway_lib::{
     get_gateway_main_config_dir, qa_json_to_rpc_request, DnsQueryResult,
-    HttpRequestProcessChainVars, HttpServer, NameServer, QAServer, Server, ServerConfig,
-    ServerContextRef, ServerError, ServerErrorCode, ServerFactory, ServerResult, StreamInfo,
+    HttpRequestProcessChainVars, HttpServer, NameServer, QAServer, RevalidatingCache, Server,
+    ServerConfig, ServerContextRef, ServerError, ServerErrorCode, ServerFactory, ServerResult,
+    StreamInfo,
 };
 use http::{Method, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -429,6 +430,20 @@ struct BnsDnsCacheQueryState {
     bypassed: bool,
 }
 
+// A relay asks "which OOD serves this hostname" once for every connection it
+// forwards. With remote AuthDB / DeviceInfoDB providers the answer takes several
+// S2S reads, and their own read caches (5 s and 1 s) are too short to cover a
+// person opening a page now and then, so most new connections waited for them.
+// The last answer is used as is for FRESH_FOR; after that it still answers the
+// connection at hand while it is recomputed behind it, until it is older than
+// USABLE_FOR. A change made on the SN (ban, self_cert, another gateway device)
+// therefore reaches a hostname that is in use within FRESH_FOR plus one
+// connection, and a hostname left idle for less than USABLE_FOR gets one
+// connection routed by the previous answer.
+const HOSTNAME_OOD_FRESH_FOR: Duration = Duration::from_secs(5);
+const HOSTNAME_OOD_USABLE_FOR: Duration = Duration::from_secs(10 * 60);
+const HOSTNAME_OOD_CACHE_CAPACITY: usize = 32 * 1024;
+
 #[derive(Clone)]
 pub struct SNServer {
     id: String,
@@ -449,6 +464,9 @@ pub struct SNServer {
     region_probe_diagnosed_etag: Arc<RwLock<Option<String>>>,
     /// `auth.owner_login` 声明的 jti → exp；只在本进程内防重放。
     owner_login_jti: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Last `resolve_ood_by_hostname` answers; only set when the databases are
+    /// read through a remote provider (see `HOSTNAME_OOD_FRESH_FOR`).
+    hostname_ood_cache: Option<Arc<RevalidatingCache<OODInfo>>>,
 }
 
 impl SNServer {
@@ -655,9 +673,18 @@ impl SNServer {
             region_probe_config,
             region_probe_diagnosed_etag: Arc::new(RwLock::new(None)),
             owner_login_jti: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            hostname_ood_cache: None,
         };
         server.diagnose_region_probe_relay_namespaces().await;
         Ok(server)
+    }
+
+    /// Answer `resolve_ood_by_hostname` from the previous answer while it is
+    /// recomputed in the background. Only positive answers are kept: a hostname
+    /// that does not resolve is looked up every time.
+    pub fn with_hostname_ood_cache(mut self, cache: RevalidatingCache<OODInfo>) -> Self {
+        self.hostname_ood_cache = Some(Arc::new(cache));
+        self
     }
 
     async fn diagnose_region_probe_relay_namespaces(&self) {
@@ -1588,6 +1615,22 @@ impl SNServer {
     }
 
     pub(crate) async fn query_device_by_hostname(&self, req_host: &str) -> Option<OODInfo> {
+        let Some(cache) = self.hostname_ood_cache.as_ref() else {
+            return self.resolve_device_by_hostname(req_host).await;
+        };
+        let Ok(key) = SnResolver::normalize_hostname(req_host) else {
+            return self.resolve_device_by_hostname(req_host).await;
+        };
+        cache
+            .get_or_resolve(key.as_str(), || {
+                let this = self.clone();
+                let host = key.clone();
+                async move { this.resolve_device_by_hostname(&host).await }
+            })
+            .await
+    }
+
+    async fn resolve_device_by_hostname(&self, req_host: &str) -> Option<OODInfo> {
         match self.resolver.resolve_gateway_by_hostname(req_host).await {
             Ok(gateway) => {
                 let did_hostname = Self::did_hostname(&gateway.gateway_scoped_did);
@@ -3249,16 +3292,22 @@ impl ServerFactory for SnServerFactory {
             Self::build_bns_proxy(config, db_path.as_str(), bns_client.clone(), &system_info)
                 .await?;
 
-        let sn = Arc::new(
-            SNServer::new(
-                config.clone(),
-                auth_db,
-                device_info_db,
-                bns_client,
-                bns_proxy,
-            )
-            .await?,
-        );
+        let mut sn = SNServer::new(
+            config.clone(),
+            auth_db,
+            device_info_db,
+            bns_client,
+            bns_proxy,
+        )
+        .await?;
+        if config.auth_db.is_some() || config.device_info_db.is_some() {
+            sn = sn.with_hostname_ood_cache(RevalidatingCache::new(
+                HOSTNAME_OOD_FRESH_FOR,
+                HOSTNAME_OOD_USABLE_FOR,
+                HOSTNAME_OOD_CACHE_CAPACITY,
+            ));
+        }
+        let sn = Arc::new(sn);
         Ok(vec![
             Server::NameServer(sn.clone()),
             Server::Http(sn.clone()),

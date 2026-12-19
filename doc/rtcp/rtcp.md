@@ -209,6 +209,16 @@ peer_identity:
   proof 的 Host/Zone 快照；
 - 普通 DNS TXT 永远不先于 DID method authority。
 
+具名目标的解析结果会留作复用既有 tunnel 的依据（`did:dev` 不需要）：`create_tunnel` 先按上一次
+解析出的 canonical `did:dev` 查 tunnel 表，对应 tunnel 还活着就直接返回，不再等这一轮解析。
+解析结果 5 秒内直接使用；超过 5 秒时这一次仍然立即返回 tunnel，同时在后台按同一 requirement
+重新解析（懒触发，没有定时器，同一目标同时只有一个）；超过 10 分钟不再使用，回到先解析再查表。
+后台解析失败（含 revoked / missing 等否定）就清掉这条记录，下一次调用先解析、按原有方式报错；
+解析出另一把 key 时，下一次调用不会再命中旧 tunnel。这条路径只选择已经完成握手的 tunnel，
+one-to-one 名字绑定仲裁和 authority Negative 照常在 `acquire_outbound` 里检查；新建 tunnel
+的握手始终使用为这次握手解析出的身份。代价是名字换绑或被否定后，仍在使用中的目标最多再有
+5 秒加一次调用沿用旧 tunnel。
+
 只有显式开启 `dns_txt_bootstrap`，并且 authority 真正不可达时，`did:web` 才会解析旧
 `DEV=` / `PKX=` hint。该路径不会把 DEV JWT 的 parse-only 解码称作文档验证，trust 固定为
 `DnsTxtBootstrap`，日志明确标注 non-authoritative。authority 的 missing、schema
