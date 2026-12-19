@@ -6730,3 +6730,84 @@ async fn test_rtcp_datagram() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     log::info!("test_rtcp_datagram2 end");
 }
+
+const RECONNECT_TEST_STREAM_ID: &str = "0123456789abcdef0123456789abcdef";
+
+// An address nothing listens on, so a connect to it is refused.
+async fn refused_local_addr() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+// The address that carried the previous stream is dialed without looking the
+// peer's address list up again.
+#[tokio::test]
+async fn reconnect_dials_last_addr_without_resolving() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let last_addr = listener.local_addr().unwrap();
+    let resolved = Arc::new(AtomicUsize::new(0));
+    let counter = resolved.clone();
+
+    let (_stream, remote_addr, _local_addr, _rtt) =
+        RTcpTunnel::race_reconnect_addrs(last_addr, RECONNECT_TEST_STREAM_ID, || async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(remote_addr, last_addr);
+    assert_eq!(resolved.load(Ordering::SeqCst), 0);
+
+    let (mut accepted, _) = listener.accept().await.unwrap();
+    let mut hello = [0u8; 34];
+    accepted.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello[..2], &[0, 0]);
+    assert_eq!(&hello[2..], RECONNECT_TEST_STREAM_ID.as_bytes());
+}
+
+// A refused last address moves on to the resolved list at once, instead of
+// sitting out the stagger delay first.
+#[tokio::test]
+async fn reconnect_falls_back_as_soon_as_last_addr_is_refused() {
+    let last_addr = refused_local_addr().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fallback_addr = listener.local_addr().unwrap();
+    let resolved = Arc::new(AtomicUsize::new(0));
+    let counter = resolved.clone();
+
+    let started = std::time::Instant::now();
+    let (_stream, remote_addr, _local_addr, _rtt) =
+        RTcpTunnel::race_reconnect_addrs(last_addr, RECONNECT_TEST_STREAM_ID, || async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            vec![fallback_addr]
+        })
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(remote_addr, fallback_addr);
+    assert_eq!(resolved.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed < DIRECT_CONNECT_ATTEMPT_DELAY,
+        "fallback took {:?}",
+        elapsed
+    );
+}
+
+#[tokio::test]
+async fn reconnect_reports_every_refused_candidate() {
+    let last_addr = refused_local_addr().await;
+    let fallback_addr = refused_local_addr().await;
+
+    let errors =
+        RTcpTunnel::race_reconnect_addrs(last_addr, RECONNECT_TEST_STREAM_ID, || async move {
+            vec![fallback_addr]
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].starts_with(&last_addr.to_string()));
+    assert!(errors[1].starts_with(&fallback_addr.to_string()));
+}

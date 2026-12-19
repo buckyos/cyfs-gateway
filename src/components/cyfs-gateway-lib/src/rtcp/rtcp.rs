@@ -5341,139 +5341,165 @@ impl RTcpTunnel {
         })?;
 
         // §6.5 of doc/arch/gateway/服务的多链路选择.md: every OpenStream is a
-        // chance to re-select among the device's currently advertised IPs.
-        // Re-resolve here so newly published permitted addresses become
-        // reachable without tearing down the control tunnel, and reorder so
-        // the previously-winning IP is tried first. The exact scope/evidence
-        // from the verified handshake is reused; notably, cross-zone and
-        // non-device targets remain no-Info for the tunnel's whole lifetime.
+        // chance to re-select among the device's currently advertised IPs,
+        // and the previously-winning IP is tried first. That IP is dialed
+        // right away: looking the address list up again costs a document
+        // resolution per stream (4-38 ms measured on a relayed OOD), so it
+        // only happens once the previous IP has failed or stalled. The exact
+        // scope/evidence from the verified handshake is reused; notably,
+        // cross-zone and non-device targets remain no-Info for the tunnel's
+        // whole lifetime.
         let last_addr = *peer_addr_handle.lock().unwrap();
-        let candidates = self.collect_reconnect_candidates(last_addr).await;
 
         let stream = self
-            .race_reconnect_candidates(peer_addr_handle, candidates, stream_id)
+            .race_reconnect_candidates(peer_addr_handle, last_addr, stream_id)
             .await?;
         self.ensure_active()?;
         Ok(stream)
     }
 
-    // Build the ordered candidate list used by build_reconnect_stream.
-    // Always returns at least the cached `last_addr` so that a DNS hiccup
-    // can never strip the only known good path.
-    async fn collect_reconnect_candidates(&self, last_addr: SocketAddr) -> Vec<SocketAddr> {
+    // The peer's currently advertised addresses other than `last_addr`, for
+    // when `last_addr` no longer answers. Newly published permitted addresses
+    // become reachable here without tearing down the control tunnel. A failed
+    // lookup yields no fallback instead of an error: `last_addr` has already
+    // been tried by the caller.
+    async fn collect_fallback_candidates(&self, last_addr: SocketAddr) -> Vec<SocketAddr> {
         let port = self.remote_stack.stack_port;
         let resolve_name = self.address_resolution.target_did.to_string();
         let resolved = match self.address_resolution.resolve_ips().await {
             Ok(ips) => ips,
             Err(e) => {
                 debug!(
-                    "rtcp reconnect scoped resolve_ips({}) failed: {} -- falling back to cached peer addr {}",
+                    "rtcp reconnect scoped resolve_ips({}) failed: {} -- no fallback beyond cached peer addr {}",
                     resolve_name, e, last_addr
                 );
                 Vec::new()
             }
         };
 
-        let mut candidates: Vec<SocketAddr> = resolved
+        resolved
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
-            .collect();
-
-        // Last-successful IP must be tried first (§6.5: "后续 OpenStream
-        // 优先尝试上一次成功 IP").
-        if let Some(pos) = candidates.iter().position(|a| *a == last_addr) {
-            if pos != 0 {
-                candidates.remove(pos);
-                candidates.insert(0, last_addr);
-            }
-        } else {
-            candidates.insert(0, last_addr);
-        }
-
-        candidates
+            .filter(|addr| *addr != last_addr)
+            .collect()
     }
 
-    // Happy-Eyeballs across the candidate IP list with `DIRECT_CONNECT_ATTEMPT_DELAY`
-    // (250ms) stagger. Updates the tunnel's tracked peer_addr to whichever
-    // candidate wins, so the next OpenStream prefers it. Records per-IP
-    // outcomes into the addr-rtt history so resolve_ips can rank future
-    // candidates.
+    // Dial `last_addr`, then Happy-Eyeballs across the fallback list. Updates
+    // the tunnel's tracked peer_addr to whichever candidate wins, so the next
+    // OpenStream prefers it. Records per-IP outcomes into the addr-rtt
+    // history so resolve_ips can rank future candidates.
     async fn race_reconnect_candidates(
         &self,
         peer_addr_handle: &Arc<std::sync::Mutex<SocketAddr>>,
-        candidates: Vec<SocketAddr>,
+        last_addr: SocketAddr,
         stream_id: &str,
     ) -> Result<(Box<dyn AsyncStream>, SocketAddr, SocketAddr), std::io::Error> {
-        if candidates.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                "rtcp tunnel has no reconnect candidates",
-            ));
+        let raced = Self::race_reconnect_addrs(last_addr, stream_id, || {
+            self.collect_fallback_candidates(last_addr)
+        })
+        .await;
+
+        match raced {
+            Ok((tcp_stream, remote_addr, local_addr, rtt)) => {
+                Self::record_reconnect_outcome(
+                    local_addr,
+                    remote_addr,
+                    ConnectionOutcome::Success {
+                        rtt,
+                        layer: MeasurementLayer::Application,
+                    },
+                );
+                if let Ok(mut slot) = peer_addr_handle.lock() {
+                    *slot = remote_addr;
+                }
+                Ok((
+                    Box::new(tcp_stream) as Box<dyn AsyncStream>,
+                    remote_addr,
+                    local_addr,
+                ))
+            }
+            Err(errors) => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                format!(
+                    "rtcp reconnect to {} failed after trying all candidates: {}",
+                    self.remote_stack.did.to_string(),
+                    errors.join("; ")
+                ),
+            )),
         }
+    }
 
+    // Races stream legs to the peer's RTCP listener and returns the first
+    // one that connected and sent its HelloStream.
+    //
+    // `last_addr` goes first and alone. `resolve_fallback` is called at most
+    // once, and only after `last_addr` has failed or has not answered within
+    // `DIRECT_CONNECT_ATTEMPT_DELAY`; a slow attempt keeps racing while the
+    // fallback list is resolved and dialed. A failed attempt moves on to the
+    // next candidate at once, the stagger delay only applies to attempts
+    // that are still in flight.
+    async fn race_reconnect_addrs<F, Fut>(
+        last_addr: SocketAddr,
+        stream_id: &str,
+        resolve_fallback: F,
+    ) -> Result<(TcpStream, SocketAddr, SocketAddr, Duration), Vec<String>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<SocketAddr>>,
+    {
         let mut attempts = FuturesUnordered::new();
-        let mut next_index = 0usize;
         let mut errors: Vec<String> = Vec::new();
+        let mut resolve_fallback = Some(resolve_fallback);
+        // None until the fallback list has been resolved.
+        let mut fallback: Option<std::collections::VecDeque<SocketAddr>> = None;
 
-        attempts.push(Self::connect_reconnect_addr(
-            candidates[next_index],
-            stream_id,
-        ));
-        next_index += 1;
+        attempts.push(Self::connect_reconnect_addr(last_addr, stream_id));
 
         loop {
-            let attempt_result = if next_index < candidates.len() {
-                tokio::select! {
-                    result = attempts.next(), if !attempts.is_empty() => result,
-                    _ = tokio::time::sleep(DIRECT_CONNECT_ATTEMPT_DELAY) => {
-                        attempts.push(Self::connect_reconnect_addr(
-                            candidates[next_index],
-                            stream_id,
-                        ));
-                        next_index += 1;
-                        continue;
+            if !attempts.is_empty() {
+                let nothing_left_to_start =
+                    fallback.as_ref().is_some_and(|queue| queue.is_empty());
+                let result = if nothing_left_to_start {
+                    attempts.next().await
+                } else {
+                    tokio::select! {
+                        result = attempts.next() => result,
+                        // Still in flight after the stagger delay: bring in
+                        // the next candidate alongside it.
+                        _ = tokio::time::sleep(DIRECT_CONNECT_ATTEMPT_DELAY) => None,
                     }
+                };
+                match result {
+                    Some(Ok(winner)) => return Ok(winner),
+                    Some(Err((addr, err))) => errors.push(format!("{} => {}", addr, err)),
+                    None => {}
                 }
-            } else if !attempts.is_empty() {
-                attempts.next().await
-            } else {
-                None
-            };
+            }
 
-            match attempt_result {
-                Some(Ok((tcp_stream, remote_addr, local_addr, rtt))) => {
-                    Self::record_reconnect_outcome(
-                        local_addr,
-                        remote_addr,
-                        ConnectionOutcome::Success {
-                            rtt,
-                            layer: MeasurementLayer::Application,
+            if let Some(resolve) = resolve_fallback.take() {
+                let resolving = resolve();
+                tokio::pin!(resolving);
+                let resolved = loop {
+                    tokio::select! {
+                        result = attempts.next(), if !attempts.is_empty() => match result {
+                            Some(Ok(winner)) => return Ok(winner),
+                            Some(Err((addr, err))) => {
+                                errors.push(format!("{} => {}", addr, err))
+                            }
+                            None => {}
                         },
-                    );
-                    if let Ok(mut slot) = peer_addr_handle.lock() {
-                        *slot = remote_addr;
+                        resolved = &mut resolving => break resolved,
                     }
-                    return Ok((
-                        Box::new(tcp_stream) as Box<dyn AsyncStream>,
-                        remote_addr,
-                        local_addr,
-                    ));
-                }
-                Some(Err((addr, err))) => {
-                    errors.push(format!("{} => {}", addr, err));
-                }
-                None => break,
+                };
+                fallback = Some(resolved.into_iter().collect());
+            }
+
+            match fallback.as_mut().and_then(|queue| queue.pop_front()) {
+                Some(addr) => attempts.push(Self::connect_reconnect_addr(addr, stream_id)),
+                None if attempts.is_empty() => return Err(errors),
+                None => {}
             }
         }
-
-        Err(std::io::Error::new(
-            std::io::ErrorKind::ConnectionRefused,
-            format!(
-                "rtcp reconnect to {} failed after trying all candidates: {}",
-                self.remote_stack.did.to_string(),
-                errors.join("; ")
-            ),
-        ))
     }
 
     async fn connect_reconnect_addr(
