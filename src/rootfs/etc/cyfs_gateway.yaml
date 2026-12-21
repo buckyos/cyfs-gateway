@@ -306,6 +306,8 @@ stacks:
     #    fallback_file: 404.html
     #    autoindex: false             # default false, list dir when no index_file
     #    etag: true                   # default true
+    #    etag_namespace: package-a    # optional ID for an immutable root, changed with every new package
+    #    immutable_assets: false      # opt in to public caching of verified SHA-256 filenames under assets/
     #    if_modified_since: "exact"   # optional; exact | before | off
     #    cache_policy: html-revalidate  # optional; html-revalidate (HTML gets no-cache) | none
     #    html_cache_control: "no-cache" # optional; overrides the preset for HTML

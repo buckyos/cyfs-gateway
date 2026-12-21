@@ -455,6 +455,8 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 - `fallback_file?`
 - `autoindex`
 - `etag`
+- `etag_namespace?`
+- `immutable_assets`
 - `if_modified_since?`
 - `cache_policy?`
 - `html_cache_control?`
@@ -463,6 +465,8 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 默认：
 
 - `base_url = /`、`index_file = index.html`、`autoindex = false`、`etag = true`、`if_modified_since = exact`
+- `etag_namespace` 默认省略，仅用于不可变目录。配置后用包标识和文件相对路径生成弱 ETag，停用日期验证。切换目录时同步更新包标识
+- `immutable_assets = false`。仅对公开目录开启，允许 `assets/` 下经完整 SHA-256 文件名校验的资源缓存一年
 - `cache_policy = html-revalidate`：HTML 响应带 `Cache-Control: no-cache`，其它文件不带；`none` 表示都不带
 - `html_cache_control` / `cache_control` 分别覆盖预设里 HTML / 非 HTML 文件的 `Cache-Control`
 
