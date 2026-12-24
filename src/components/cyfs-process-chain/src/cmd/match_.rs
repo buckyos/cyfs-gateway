@@ -1,4 +1,4 @@
-use super::template::TemplateMatcher;
+use super::template::{TemplateArg, TemplateMatcher};
 use super::types::*;
 use crate::block::{CommandArg, CommandArgs};
 use crate::chain::{Context, ParserContext};
@@ -667,12 +667,10 @@ fn parse_template_match_command(
 }
 
 pub struct TemplateMatchCommandExecutor {
-    command_name: String,
+    matcher: TemplateMatcher,
     capture_targets: MatchCaptureTargets,
     value: CommandArg,
-    pattern: CommandArg,
-    separator: char,
-    ignore_case: bool,
+    pattern: TemplateArg,
 }
 
 impl TemplateMatchCommandExecutor {
@@ -684,13 +682,12 @@ impl TemplateMatchCommandExecutor {
         separator: char,
         ignore_case: bool,
     ) -> Self {
+        let matcher = TemplateMatcher::new(command_name, separator, ignore_case);
         Self {
-            command_name,
-            capture_targets,
+            pattern: matcher.prepare_pattern(pattern),
             value,
-            pattern,
-            separator,
-            ignore_case,
+            capture_targets,
+            matcher,
         }
     }
 
@@ -725,10 +722,9 @@ impl TemplateMatchCommandExecutor {
 impl CommandExecutor for TemplateMatchCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
         let value = self.value.evaluate_string(context).await?;
-        let pattern = self.pattern.evaluate_string(context).await?;
-        let matcher = TemplateMatcher::new(&self.command_name, self.separator, self.ignore_case);
+        let pattern = self.pattern.evaluate(context).await?;
 
-        if let Some(result) = matcher.match_template(&value, &pattern)? {
+        if let Some(result) = self.matcher.match_template(&value, &pattern)? {
             if let Some(name) = &self.capture_targets.positional {
                 let capture_list =
                     Self::build_capture_list(&value, result.positional_captures()).await?;

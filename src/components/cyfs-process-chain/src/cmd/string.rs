@@ -1,4 +1,4 @@
-use super::template::TemplateMatcher;
+use super::template::{TemplateArg, TemplateMatcher};
 use super::types::*;
 use crate::block::{CommandArg, CommandArgEvaluator, CommandArgs};
 use crate::chain::{Context, ParserContext};
@@ -655,12 +655,10 @@ fn parse_template_rewrite_command(
 }
 
 pub struct TemplateRewriteCommand {
-    command_name: String,
+    matcher: TemplateMatcher,
     key: CommandArg,
-    pattern: CommandArg,
-    template: CommandArg,
-    separator: char,
-    ignore_case: bool,
+    pattern: TemplateArg,
+    template: TemplateArg,
 }
 
 impl TemplateRewriteCommand {
@@ -672,13 +670,12 @@ impl TemplateRewriteCommand {
         separator: char,
         ignore_case: bool,
     ) -> Self {
+        let matcher = TemplateMatcher::new(command_name, separator, ignore_case);
         Self {
-            command_name,
+            pattern: matcher.prepare_pattern(pattern),
+            template: matcher.prepare_replacement(template),
             key,
-            pattern,
-            template,
-            separator,
-            ignore_case,
+            matcher,
         }
     }
 }
@@ -687,11 +684,10 @@ impl TemplateRewriteCommand {
 impl CommandExecutor for TemplateRewriteCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         let key_value = self.key.evaluate_string(context).await?;
-        let pattern = self.pattern.evaluate_string(context).await?;
-        let template = self.template.evaluate_string(context).await?;
-        let matcher = TemplateMatcher::new(&self.command_name, self.separator, self.ignore_case);
+        let pattern = self.pattern.evaluate(context).await?;
+        let template = self.template.evaluate(context).await?;
 
-        if let Some(rewritten) = matcher.rewrite(&key_value, &pattern, &template)? {
+        if let Some(rewritten) = self.matcher.rewrite(&key_value, &pattern, &template)? {
             context
                 .env()
                 .set(
@@ -703,7 +699,7 @@ impl CommandExecutor for TemplateRewriteCommand {
             info!(
                 "Rewritten value for {} via {}: {} -> {}",
                 self.key.as_str(),
-                self.command_name,
+                self.matcher.command_name(),
                 key_value,
                 rewritten
             );
@@ -712,7 +708,9 @@ impl CommandExecutor for TemplateRewriteCommand {
         } else {
             info!(
                 "{} pattern '{}' did not match '{}'",
-                self.command_name, pattern, key_value
+                self.matcher.command_name(),
+                pattern.text,
+                key_value
             );
             Ok(CommandResult::error())
         }

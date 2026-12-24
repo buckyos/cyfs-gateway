@@ -1,4 +1,10 @@
+use super::helper::{EvaluatedString, PreparedString};
+use crate::block::CommandArg;
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone)]
+pub(super) struct TemplateSegments(Vec<TemplatePatternSegment>);
+pub(super) type TemplateArg = PreparedString<TemplateSegments>;
 
 #[derive(Clone, Debug)]
 enum TemplatePatternSegment {
@@ -59,18 +65,50 @@ impl TemplateMatcher {
         }
     }
 
-    pub(crate) fn match_template(
+    pub(super) fn command_name(&self) -> &str {
+        &self.command_name
+    }
+
+    pub(super) fn prepare_pattern(&self, arg: CommandArg) -> TemplateArg {
+        PreparedString::new(arg, |text| self.parse_pattern(text))
+    }
+
+    pub(super) fn prepare_replacement(&self, arg: CommandArg) -> TemplateArg {
+        PreparedString::new(arg, |text| {
+            text.split(self.separator)
+                .map(|part| self.parse_replacement_segment(text, part))
+                .collect::<Result<_, _>>()
+                .map(TemplateSegments)
+        })
+    }
+
+    fn parse_replacement_segment(
+        &self,
+        text: &str,
+        part: &str,
+    ) -> Result<TemplatePatternSegment, String> {
+        if part == "**" {
+            Ok(TemplatePatternSegment::WildcardRest)
+        } else {
+            self.parse_segment_template(text, part)
+                .map(TemplatePatternSegment::Template)
+        }
+    }
+
+    pub(super) fn match_template(
         &self,
         value: &str,
-        pattern: &str,
+        pattern: &EvaluatedString<'_, TemplateSegments>,
     ) -> Result<Option<TemplateMatchResult>, String> {
-        let pattern_segments = self.parse_pattern(pattern)?;
+        let pattern_segments = pattern
+            .parse_or_borrow(|text| self.parse_pattern(text))
+            .inspect_err(|e| error!("{}", e))?;
         let value_segments: Vec<&str> = value.split(self.separator).collect();
         let mut positional_captures = Vec::new();
         let mut named_captures = HashMap::new();
         let mut value_index = 0usize;
 
-        for segment in pattern_segments.iter() {
+        for segment in pattern_segments.0.iter() {
             match segment {
                 TemplatePatternSegment::WildcardRest => {
                     let rest_segments = value_segments[value_index..]
@@ -116,43 +154,58 @@ impl TemplateMatcher {
         }
     }
 
-    pub(crate) fn rewrite(
+    pub(super) fn rewrite(
         &self,
         value: &str,
-        pattern: &str,
-        template: &str,
+        pattern: &EvaluatedString<'_, TemplateSegments>,
+        template: &EvaluatedString<'_, TemplateSegments>,
     ) -> Result<Option<String>, String> {
         let Some(result) = self.match_template(value, pattern)? else {
             return Ok(None);
         };
 
         let mut rewritten_segments = Vec::new();
-        for segment in template.split(self.separator) {
-            if segment == "**" {
-                if !result.has_wildcard_rest() {
-                    let msg = format!(
-                        "{} template '{}' uses '**' but pattern '{}' does not capture remaining segments",
-                        self.command_name, template, pattern
-                    );
-                    error!("{}", msg);
-                    return Err(msg);
+        let mut render = |segment: &TemplatePatternSegment| -> Result<(), String> {
+            match segment {
+                TemplatePatternSegment::WildcardRest => {
+                    if !result.has_wildcard_rest() {
+                        let msg = format!(
+                            "{} template '{}' uses '**' but pattern '{}' does not capture remaining segments",
+                            self.command_name, template.text, pattern.text
+                        );
+                        error!("{}", msg);
+                        return Err(msg);
+                    }
+                    rewritten_segments.extend(result.rest_segments().iter().cloned());
                 }
-
-                rewritten_segments.extend(result.rest_segments().iter().cloned());
-                continue;
+                TemplatePatternSegment::Template(fragments) => {
+                    rewritten_segments.push(render_template_fragments(
+                        fragments,
+                        result.named_captures(),
+                        &template.text,
+                    )?);
+                }
             }
-
-            let fragments = self.parse_segment_template(template, segment)?;
-            let rewritten_segment =
-                render_template_fragments(&fragments, result.named_captures(), template)?;
-            rewritten_segments.push(rewritten_segment);
+            Ok(())
+        };
+        if let Some(segments) = template.parsed {
+            for segment in &segments.0 {
+                render(segment)?;
+            }
+        } else {
+            // Parse and render in order. An unknown name can fail before a
+            // syntax error in a later segment, and a miss skips both.
+            for part in template.text.split(self.separator) {
+                let segment = self
+                    .parse_replacement_segment(&template.text, part)
+                    .inspect_err(|e| error!("{}", e))?;
+                render(&segment)?;
+            }
         }
-
-        let separator = self.separator.to_string();
-        Ok(Some(rewritten_segments.join(&separator)))
+        Ok(Some(rewritten_segments.join(&self.separator.to_string())))
     }
 
-    fn parse_pattern(&self, pattern: &str) -> Result<Vec<TemplatePatternSegment>, String> {
+    fn parse_pattern(&self, pattern: &str) -> Result<TemplateSegments, String> {
         let raw_segments: Vec<&str> = pattern.split(self.separator).collect();
         let mut segments = Vec::with_capacity(raw_segments.len());
         let mut seen_capture_names = HashSet::new();
@@ -160,12 +213,10 @@ impl TemplateMatcher {
         for (index, segment) in raw_segments.iter().enumerate() {
             if *segment == "**" {
                 if index + 1 != raw_segments.len() {
-                    let msg = format!(
+                    return Err(format!(
                         "{} pattern '{}' contains '**' before the last segment",
                         self.command_name, pattern
-                    );
-                    error!("{}", msg);
-                    return Err(msg);
+                    ));
                 }
                 segments.push(TemplatePatternSegment::WildcardRest);
                 continue;
@@ -176,18 +227,16 @@ impl TemplateMatcher {
                 if let TemplateFragment::Capture(name) = fragment
                     && !seen_capture_names.insert(name.clone())
                 {
-                    let msg = format!(
+                    return Err(format!(
                         "Invalid {} pattern '{}': duplicate capture name '{}'",
                         self.command_name, pattern, name
-                    );
-                    error!("{}", msg);
-                    return Err(msg);
+                    ));
                 }
             }
             segments.push(TemplatePatternSegment::Template(fragments));
         }
 
-        Ok(segments)
+        Ok(TemplateSegments(segments))
     }
 
     fn parse_segment_template(
@@ -211,22 +260,18 @@ impl TemplateMatcher {
                 .find('}')
                 .map(|offset| open + 1 + offset)
                 .ok_or_else(|| {
-                    let msg = format!(
+                    format!(
                         "Invalid {} pattern '{}': missing closing '}}' in segment '{}'",
                         self.command_name, pattern, segment
-                    );
-                    error!("{}", msg);
-                    msg
+                    )
                 })?;
 
             let name = &segment[open + 1..close];
             if !is_valid_template_capture_name(name) {
-                let msg = format!(
+                return Err(format!(
                     "Invalid {} pattern '{}': capture name '{}' must match [A-Za-z_][A-Za-z0-9_]*",
                     self.command_name, pattern, name
-                );
-                error!("{}", msg);
-                return Err(msg);
+                ));
             }
 
             fragments.push(TemplateFragment::Capture(name.to_owned()));
