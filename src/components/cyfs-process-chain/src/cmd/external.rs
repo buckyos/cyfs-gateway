@@ -20,6 +20,15 @@ pub trait ExternalCommand: Send + Sync {
 
     fn check(&self, args: &CommandArgs) -> Result<(), String>;
 
+    /// Validate one call site at link time. Commands may return a specialized
+    /// instance for these exact source arguments, shared by all request forks.
+    /// Overrides must perform the same validation as `check` and keep any
+    /// command-wide mutable state shared. Arguments are still evaluated per call.
+    fn prepare(&self, args: &CommandArgs) -> Result<Option<ExternalCommandRef>, String> {
+        self.check(args)?;
+        Ok(None)
+    }
+
     async fn exec(
         &self,
         context: &Context,
@@ -215,10 +224,8 @@ impl CommandParser for ExternalCommandParser {
             None => CommandArgs::new_empty(),
         };
 
-        // Check the command arguments
-        command.check(&args)?;
-
-        let executor = ExternalCommandExecutor::new(cmd.to_owned(), command.clone(), args);
+        let command = command.prepare(&args)?.unwrap_or(command);
+        let executor = ExternalCommandExecutor::new(cmd.to_owned(), command, args);
         Ok(Arc::new(Box::new(executor)))
     }
 }

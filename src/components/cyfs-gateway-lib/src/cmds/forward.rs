@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -18,11 +19,39 @@ struct UpstreamNode {
     weight: u32,
 }
 
+struct PreparedForward {
+    matches: clap::ArgMatches,
+    inline: Option<(String, Vec<UpstreamNode>)>,
+}
+
+impl PreparedForward {
+    fn accepts(&self, args: &[CollectionValue], origin: &CommandArgs) -> bool {
+        // Mirror build_parse_args. Maps and other non-strings use the source
+        // token. A lone positional URL is read by index, so its text can vary
+        // unless it could be an option. Reparse any other changed string.
+        args.len() == origin.len()
+            && args
+                .iter()
+                .zip(origin.iter())
+                .enumerate()
+                .all(|(i, (value, source))| {
+                    value.as_str().is_none_or(|text| {
+                        text == source.as_str()
+                            || (args.len() == 2
+                                && i == 1
+                                && self.inline.is_none()
+                                && self.matches.index_of("dest_urls") == Some(i)
+                                && !text.starts_with('-'))
+                    })
+                })
+    }
+}
+
 pub struct Forward {
-    name: String,
-    cmd: Command,
-    rr_counter: AtomicUsize,
-    selector: ForwardSelector,
+    cmd: Arc<Command>,
+    rr_counter: Arc<AtomicUsize>,
+    selector: Arc<ForwardSelector>,
+    prepared: Option<PreparedForward>,
 }
 
 impl Forward {
@@ -145,15 +174,15 @@ Examples:
                     .num_args(0..),
             );
         Self {
-            name: "forward".to_string(),
-            cmd,
-            rr_counter: AtomicUsize::new(0),
-            selector: ForwardSelector::new(),
+            cmd: Arc::new(cmd),
+            rr_counter: Arc::new(AtomicUsize::new(0)),
+            selector: Arc::new(ForwardSelector::new()),
+            prepared: None,
         }
     }
 
     pub fn name(&self) -> &str {
-        self.name.as_str()
+        self.cmd.get_name()
     }
 
     fn parse_upstream(spec: &str) -> Result<UpstreamNode, String> {
@@ -807,18 +836,11 @@ Examples:
 
         Ok(plan)
     }
-}
 
-#[async_trait::async_trait]
-impl ExternalCommand for Forward {
-    fn help(&self, name: &str, help_type: CommandHelpType) -> String {
-        assert_eq!(self.cmd.get_name(), name);
-        command_help(help_type, &self.cmd)
-    }
-
-    fn check(&self, args: &CommandArgs) -> Result<(), String> {
+    fn checked_args(&self, args: &CommandArgs) -> Result<PreparedForward, String> {
         let matches = self
             .cmd
+            .as_ref()
             .clone()
             .try_get_matches_from(args.as_str_list())
             .map_err(|e| {
@@ -832,7 +854,14 @@ impl ExternalCommand for Forward {
             .map(|values| values.map(|s| s.to_string()).collect::<Vec<_>>())
             .unwrap_or_default();
 
-        let (_algo, upstream_specs) = Self::split_algo_and_upstreams(dest_urls)?;
+        // Only retain nodes when clap's positional indices point to the same
+        // literal strings that collect_inline_upstream_specs will read.
+        let literal_urls = matches.indices_of("dest_urls").into_iter().flatten()
+            .zip(&dest_urls)
+            .all(|(index, value)| {
+                matches!(args.get(index), Some(CommandArg::Literal(s) | CommandArg::StringLiteral(s)) if s == value)
+            });
+        let (algo, upstream_specs) = Self::split_algo_and_upstreams(dest_urls)?;
         let has_map = matches.index_of("upstream_map").is_some();
         let has_backup_map = matches.index_of("backup_map").is_some();
 
@@ -840,9 +869,15 @@ impl ExternalCommand for Forward {
             return Err("forward requires at least one upstream or --map".to_string());
         }
 
-        if upstream_specs.len() > 1 {
-            Self::parse_upstreams(upstream_specs)?;
-        }
+        let nodes = if upstream_specs.len() > 1 {
+            Some(Self::parse_upstreams(upstream_specs)?)
+        } else if literal_urls && !upstream_specs.is_empty() {
+            // Single URL errors have always been deferred until execution.
+            Self::parse_upstreams(upstream_specs).ok()
+        } else {
+            None
+        };
+        let inline = nodes.filter(|_| literal_urls).map(|nodes| (algo, nodes));
 
         if let Some(s) = matches.get_one::<String>("next_upstream") {
             NextUpstreamPolicy::parse_conditions(s)?;
@@ -873,7 +908,29 @@ impl ExternalCommand for Forward {
             }
         }
 
-        Ok(())
+        Ok(PreparedForward { matches, inline })
+    }
+}
+
+#[async_trait::async_trait]
+impl ExternalCommand for Forward {
+    fn help(&self, name: &str, help_type: CommandHelpType) -> String {
+        assert_eq!(self.cmd.get_name(), name);
+        command_help(help_type, &self.cmd)
+    }
+
+    fn check(&self, args: &CommandArgs) -> Result<(), String> {
+        self.checked_args(args).map(|_| ())
+    }
+
+    fn prepare(&self, args: &CommandArgs) -> Result<Option<ExternalCommandRef>, String> {
+        let prepared = self.checked_args(args)?;
+        Ok(Some(Arc::new(Box::new(Self {
+            cmd: self.cmd.clone(),
+            rr_counter: self.rr_counter.clone(),
+            selector: self.selector.clone(),
+            prepared: Some(prepared),
+        }))))
     }
 
     async fn exec(
@@ -882,31 +939,52 @@ impl ExternalCommand for Forward {
         args: &[CollectionValue],
         origin_args: &CommandArgs,
     ) -> Result<CommandResult, String> {
-        let parse_args = Self::build_parse_args(args, origin_args)?;
-
-        let matches = self
-            .cmd
-            .clone()
-            .try_get_matches_from(&parse_args)
-            .map_err(|e| {
-                let msg = format!("Invalid forward command: {:?}, {}", args, e);
-                error!("{}", msg);
-                msg
-            })?;
-
-        let dest_urls = Self::collect_inline_upstream_specs(args, &matches)?;
-        let primary_map = Self::collect_map_arg(args, &matches, "upstream_map")?;
-        let backup_map = Self::collect_map_arg(args, &matches, "backup_map")?;
-        let server_map = Self::collect_map_arg(args, &matches, "server_map")?;
-
-        let (algo, inline_upstream_specs) = Self::split_algo_and_upstreams(dest_urls)?;
-        let inline_nodes = if inline_upstream_specs.is_empty() {
-            Vec::new()
-        } else {
-            Self::parse_upstreams(inline_upstream_specs)?
+        let runtime;
+        let (matches, inline) = match self
+            .prepared
+            .as_ref()
+            .filter(|p| p.accepts(args, origin_args))
+        {
+            Some(p) => (&p.matches, p.inline.as_ref()),
+            None => {
+                let parse_args = Self::build_parse_args(args, origin_args)?;
+                runtime = self
+                    .cmd
+                    .as_ref()
+                    .clone()
+                    .try_get_matches_from(&parse_args)
+                    .map_err(|e| {
+                        let msg = format!("Invalid forward command: {:?}, {}", args, e);
+                        error!("{}", msg);
+                        msg
+                    })?;
+                (&runtime, None)
+            }
         };
 
-        let want_group = Self::group_options_present(&matches)
+        let dest_urls = if inline.is_some() {
+            Vec::new()
+        } else {
+            Self::collect_inline_upstream_specs(args, matches)?
+        };
+        let primary_map = Self::collect_map_arg(args, matches, "upstream_map")?;
+        let backup_map = Self::collect_map_arg(args, matches, "backup_map")?;
+        let server_map = Self::collect_map_arg(args, matches, "server_map")?;
+
+        let (algo, inline_nodes) = match inline {
+            Some(nodes) => nodes.clone(),
+            None => {
+                let (algo, specs) = Self::split_algo_and_upstreams(dest_urls)?;
+                let nodes = if specs.is_empty() {
+                    Vec::new()
+                } else {
+                    Self::parse_upstreams(specs)?
+                };
+                (algo, nodes)
+            }
+        };
+
+        let want_group = Self::group_options_present(matches)
             || matches!(algo.as_str(), "hash" | "consistent_hash" | "least_time");
         let force_group = matches.get_flag("force_group");
 
@@ -914,7 +992,7 @@ impl ExternalCommand for Forward {
             let plan = self
                 .build_group_plan(
                     context,
-                    &matches,
+                    matches,
                     algo.as_str(),
                     inline_nodes,
                     primary_map,
@@ -1127,6 +1205,38 @@ mod tests {
             assert_eq!(plan.hash_key_value.as_deref(), Some(key));
             assert_eq!(plan.next_upstream.tries, 2);
             assert_eq!(plan.candidates.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_static_group_selects_again_per_request() {
+        let script = format!(
+            r#"forward round_robin --force-group --tries 2 "{FIRST_UPSTREAM}" "{SECOND_UPSTREAM}";"#
+        );
+        let exec = link_forward(&script).await;
+        for url in [FIRST_UPSTREAM, SECOND_UPSTREAM, FIRST_UPSTREAM] {
+            let result = exec.fork().execute_lib().await.unwrap();
+            let parts = shlex::split(result.value_ref().as_str().unwrap()).unwrap();
+            assert_eq!(parts[0], FORWARD_GROUP_CMD);
+            let plan = ForwardPlan::decode(&parts[1]).unwrap();
+            assert_eq!(plan.candidates[0].url, url);
+            assert_eq!(plan.next_upstream.tries, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_requires_string_destinations() {
+        for script in ["forward 123;", "forward $target;"] {
+            let exec = link_forward(script).await;
+            exec.global_env()
+                .create("target", CollectionValue::Bool(true))
+                .await
+                .unwrap();
+            let err = exec.execute_lib().await.unwrap_err();
+            assert!(
+                err.contains("Invalid upstream argument at position 1: expected string"),
+                "{err}"
+            );
         }
     }
 
