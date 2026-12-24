@@ -24,6 +24,13 @@ struct PreparedForward {
     inline: Option<(String, Vec<UpstreamNode>)>,
 }
 
+// Only a bare, valid, literal destination can bypass runtime selection. Keep
+// the original token for checking the actual argument (including its weight).
+enum ForwardCall {
+    Single { spec: String, decision: String },
+    General(PreparedForward),
+}
+
 impl PreparedForward {
     fn accepts(&self, args: &[CollectionValue], origin: &CommandArgs) -> bool {
         // Mirror build_parse_args. Maps and other non-strings use the source
@@ -51,7 +58,7 @@ pub struct Forward {
     cmd: Arc<Command>,
     rr_counter: Arc<AtomicUsize>,
     selector: Arc<ForwardSelector>,
-    prepared: Option<PreparedForward>,
+    prepared: Option<ForwardCall>,
 }
 
 impl Forward {
@@ -924,7 +931,18 @@ impl ExternalCommand for Forward {
     }
 
     fn prepare(&self, args: &CommandArgs) -> Result<Option<ExternalCommandRef>, String> {
-        let prepared = self.checked_args(args)?;
+        let checked = self.checked_args(args)?;
+        let prepared = if let [_, spec] = args.as_slice()
+            && let Some((_, nodes)) = &checked.inline
+            && let [node] = nodes.as_slice()
+        {
+            ForwardCall::Single {
+                spec: spec.as_str().to_owned(),
+                decision: format!(r#"{} "{}""#, FORWARD_CMD, node.url),
+            }
+        } else {
+            ForwardCall::General(checked)
+        };
         Ok(Some(Arc::new(Box::new(Self {
             cmd: self.cmd.clone(),
             rr_counter: self.rr_counter.clone(),
@@ -940,13 +958,20 @@ impl ExternalCommand for Forward {
         origin_args: &CommandArgs,
     ) -> Result<CommandResult, String> {
         let runtime;
-        let (matches, inline) = match self
-            .prepared
-            .as_ref()
-            .filter(|p| p.accepts(args, origin_args))
-        {
-            Some(p) => (&p.matches, p.inline.as_ref()),
-            None => {
+        let (matches, inline) = match &self.prepared {
+            Some(ForwardCall::Single { spec, decision })
+                if origin_args.len() == 2
+                    && matches!(args, [_, CollectionValue::String(url)] if url == spec) =>
+            {
+                return Ok(CommandResult::return_with_string(
+                    CommandControlLevel::Lib,
+                    decision.clone(),
+                ));
+            }
+            Some(ForwardCall::General(p)) if p.accepts(args, origin_args) => {
+                (&p.matches, p.inline.as_ref())
+            }
+            _ => {
                 let parse_args = Self::build_parse_args(args, origin_args)?;
                 runtime = self
                     .cmd
@@ -1152,7 +1177,10 @@ mod tests {
         let result = link_forward(&script).await.execute_lib().await.unwrap();
         let parts = shlex::split(result.value_ref().as_str().unwrap()).unwrap();
         assert_eq!(parts[0], FORWARD_GROUP_CMD);
-        assert_eq!(ForwardPlan::decode(&parts[1]).unwrap().candidates[0].url, url);
+        assert_eq!(
+            ForwardPlan::decode(&parts[1]).unwrap().candidates[0].url,
+            url
+        );
     }
 
     #[tokio::test]
