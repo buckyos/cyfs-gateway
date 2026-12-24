@@ -1,5 +1,6 @@
 use super::helper::{EvaluatedString, PreparedString};
 use crate::block::CommandArg;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
@@ -18,36 +19,18 @@ enum TemplateFragment {
     Capture(String),
 }
 
-#[derive(Clone, Debug)]
-struct TemplateCapture {
-    name: String,
-    value: String,
+pub(super) struct CaptureMode {
+    pub positional: bool,
+    pub named: bool,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct TemplateMatchResult {
-    positional_captures: Vec<String>,
-    named_captures: HashMap<String, String>,
-    rest_segments: Vec<String>,
-    has_wildcard_rest: bool,
-}
-
-impl TemplateMatchResult {
-    pub(crate) fn positional_captures(&self) -> &[String] {
-        &self.positional_captures
-    }
-
-    pub(crate) fn named_captures(&self) -> &HashMap<String, String> {
-        &self.named_captures
-    }
-
-    pub(crate) fn rest_segments(&self) -> &[String] {
-        &self.rest_segments
-    }
-
-    pub(crate) fn has_wildcard_rest(&self) -> bool {
-        self.has_wildcard_rest
-    }
+// Names live in the pattern, values in the input string. Only allocate the
+// requested output(s). A predicate never pushes to either collection.
+pub(super) struct TemplateMatchResult<'p, 'v> {
+    mode: CaptureMode,
+    pub positional: Vec<&'v str>,
+    pub named: HashMap<&'p str, &'v str>,
+    rest: Option<std::str::Split<'v, char>>,
 }
 
 pub(crate) struct TemplateMatcher {
@@ -95,63 +78,45 @@ impl TemplateMatcher {
         }
     }
 
-    pub(super) fn match_template(
+    pub(super) fn segments<'a>(
         &self,
-        value: &str,
-        pattern: &EvaluatedString<'_, TemplateSegments>,
-    ) -> Result<Option<TemplateMatchResult>, String> {
-        let pattern_segments = pattern
+        pattern: &'a EvaluatedString<'_, TemplateSegments>,
+    ) -> Result<Cow<'a, TemplateSegments>, String> {
+        pattern
             .parse_or_borrow(|text| self.parse_pattern(text))
-            .inspect_err(|e| error!("{}", e))?;
-        let value_segments: Vec<&str> = value.split(self.separator).collect();
-        let mut positional_captures = Vec::new();
-        let mut named_captures = HashMap::new();
-        let mut value_index = 0usize;
+            .inspect_err(|e| error!("{}", e))
+    }
 
-        for segment in pattern_segments.0.iter() {
+    pub(super) fn match_template<'p, 'v>(
+        &self,
+        value: &'v str,
+        pattern: &'p TemplateSegments,
+        mode: CaptureMode,
+    ) -> Option<TemplateMatchResult<'p, 'v>> {
+        let mut input = value.split(self.separator);
+        let mut result = TemplateMatchResult {
+            mode,
+            positional: Vec::new(),
+            named: HashMap::new(),
+            rest: None,
+        };
+        for segment in &pattern.0 {
             match segment {
                 TemplatePatternSegment::WildcardRest => {
-                    let rest_segments = value_segments[value_index..]
-                        .iter()
-                        .map(|segment| (*segment).to_owned())
-                        .collect();
-
-                    return Ok(Some(TemplateMatchResult {
-                        positional_captures,
-                        named_captures,
-                        rest_segments,
-                        has_wildcard_rest: true,
-                    }));
+                    result.rest = Some(input);
+                    return Some(result);
                 }
                 TemplatePatternSegment::Template(fragments) => {
-                    if value_index >= value_segments.len() {
-                        return Ok(None);
+                    let start = result.positional.len();
+                    if !self.match_segment_from(fragments, input.next()?, 0, &mut result) {
+                        return None;
                     }
-                    let segment_captures =
-                        self.match_segment_template(fragments, value_segments[value_index])?;
-                    let Some(segment_captures) = segment_captures else {
-                        return Ok(None);
-                    };
-
-                    for capture in segment_captures {
-                        positional_captures.push(capture.value.clone());
-                        named_captures.insert(capture.name, capture.value);
-                    }
-                    value_index += 1;
+                    // Captures are committed on successful recursion unwind.
+                    result.positional[start..].reverse();
                 }
             }
         }
-
-        if value_index == value_segments.len() {
-            Ok(Some(TemplateMatchResult {
-                positional_captures,
-                named_captures,
-                rest_segments: Vec::new(),
-                has_wildcard_rest: false,
-            }))
-        } else {
-            Ok(None)
-        }
+        input.next().is_none().then_some(result)
     }
 
     pub(super) fn rewrite(
@@ -160,30 +125,49 @@ impl TemplateMatcher {
         pattern: &EvaluatedString<'_, TemplateSegments>,
         template: &EvaluatedString<'_, TemplateSegments>,
     ) -> Result<Option<String>, String> {
-        let Some(result) = self.match_template(value, pattern)? else {
+        let segments = self.segments(pattern)?;
+        let mode = CaptureMode {
+            positional: false,
+            named: true,
+        };
+        let Some(result) = self.match_template(value, &segments, mode) else {
             return Ok(None);
         };
 
-        let mut rewritten_segments = Vec::new();
+        let mut rewritten = String::with_capacity(value.len());
+        // Empty segments still count. An empty wildcard, on the other hand,
+        // emits no segments at all, even between two literals.
+        let mut first = true;
+        let mut begin_segment = |out: &mut String| {
+            if !first {
+                out.push(self.separator);
+            }
+            first = false;
+        };
         let mut render = |segment: &TemplatePatternSegment| -> Result<(), String> {
             match segment {
                 TemplatePatternSegment::WildcardRest => {
-                    if !result.has_wildcard_rest() {
+                    let Some(rest) = &result.rest else {
                         let msg = format!(
                             "{} template '{}' uses '**' but pattern '{}' does not capture remaining segments",
                             self.command_name, template.text, pattern.text
                         );
                         error!("{}", msg);
                         return Err(msg);
+                    };
+                    for part in rest.clone() {
+                        begin_segment(&mut rewritten);
+                        rewritten.push_str(part);
                     }
-                    rewritten_segments.extend(result.rest_segments().iter().cloned());
                 }
                 TemplatePatternSegment::Template(fragments) => {
-                    rewritten_segments.push(render_template_fragments(
+                    begin_segment(&mut rewritten);
+                    render_template_fragments(
                         fragments,
-                        result.named_captures(),
+                        &result.named,
                         &template.text,
-                    )?);
+                        &mut rewritten,
+                    )?;
                 }
             }
             Ok(())
@@ -202,7 +186,7 @@ impl TemplateMatcher {
                 render(&segment)?;
             }
         }
-        Ok(Some(rewritten_segments.join(&self.separator.to_string())))
+        Ok(Some(rewritten))
     }
 
     fn parse_pattern(&self, pattern: &str) -> Result<TemplateSegments, String> {
@@ -292,60 +276,49 @@ impl TemplateMatcher {
         Ok(fragments)
     }
 
-    fn match_segment_template(
+    fn match_segment_from<'p, 'v>(
         &self,
-        fragments: &[TemplateFragment],
-        value: &str,
-    ) -> Result<Option<Vec<TemplateCapture>>, String> {
-        self.match_segment_from(fragments, value, 0, 0)
-    }
-
-    fn match_segment_from(
-        &self,
-        fragments: &[TemplateFragment],
-        value: &str,
-        fragment_index: usize,
+        fragments: &'p [TemplateFragment],
+        value: &'v str,
         offset: usize,
-    ) -> Result<Option<Vec<TemplateCapture>>, String> {
-        if fragment_index == fragments.len() {
-            return Ok((offset == value.len()).then(Vec::new));
-        }
-
-        match &fragments[fragment_index] {
+        result: &mut TemplateMatchResult<'p, 'v>,
+    ) -> bool {
+        let Some((fragment, remaining)) = fragments.split_first() else {
+            return offset == value.len();
+        };
+        match fragment {
             TemplateFragment::Literal(literal) => {
-                if !segment_starts_with(&value[offset..], literal, self.ignore_case) {
-                    return Ok(None);
-                }
-
-                self.match_segment_from(
-                    fragments,
-                    value,
-                    fragment_index + 1,
-                    offset + literal.len(),
-                )
+                segment_starts_with(&value[offset..], literal, self.ignore_case)
+                    && self.match_segment_from(remaining, value, offset + literal.len(), result)
             }
             TemplateFragment::Capture(name) => {
-                if fragment_index + 1 == fragments.len() {
-                    return Ok(Some(vec![TemplateCapture {
-                        name: name.clone(),
-                        value: value[offset..].to_owned(),
-                    }]));
+                let end = if remaining.is_empty() {
+                    value.len()
+                } else {
+                    // Greedy, UTF-8 aligned, excluding the starting offset
+                    // unless we're already at the end of the segment.
+                    let mut candidates = std::iter::once(value.len()).chain(
+                        value[offset..]
+                            .char_indices()
+                            .rev()
+                            .take_while(|(index, _)| *index != 0)
+                            .map(|(index, _)| offset + index),
+                    );
+                    let Some(end) = candidates
+                        .find(|&end| self.match_segment_from(remaining, value, end, result))
+                    else {
+                        return false;
+                    };
+                    end
+                };
+                // No temporary capture objects or rollback for failed candidates.
+                if result.mode.positional {
+                    result.positional.push(&value[offset..end]);
                 }
-
-                for end in candidate_segment_end_offsets(value, offset) {
-                    if let Some(mut rest) =
-                        self.match_segment_from(fragments, value, fragment_index + 1, end)?
-                    {
-                        let mut captures = vec![TemplateCapture {
-                            name: name.clone(),
-                            value: value[offset..end].to_owned(),
-                        }];
-                        captures.append(&mut rest);
-                        return Ok(Some(captures));
-                    }
+                if result.mode.named {
+                    result.named.insert(name, &value[offset..end]);
                 }
-
-                Ok(None)
+                true
             }
         }
     }
@@ -353,16 +326,15 @@ impl TemplateMatcher {
 
 fn render_template_fragments(
     fragments: &[TemplateFragment],
-    named_captures: &HashMap<String, String>,
+    named_captures: &HashMap<&str, &str>,
     template: &str,
-) -> Result<String, String> {
-    let mut rendered = String::new();
-
+    rendered: &mut String,
+) -> Result<(), String> {
     for fragment in fragments {
         match fragment {
             TemplateFragment::Literal(literal) => rendered.push_str(literal),
             TemplateFragment::Capture(name) => {
-                let value = named_captures.get(name).ok_or_else(|| {
+                let value = named_captures.get(name.as_str()).ok_or_else(|| {
                     let msg = format!(
                         "Invalid template '{}': unknown capture name '{}'",
                         template, name
@@ -375,7 +347,7 @@ fn render_template_fragments(
         }
     }
 
-    Ok(rendered)
+    Ok(())
 }
 
 fn is_valid_template_capture_name(name: &str) -> bool {
@@ -403,22 +375,4 @@ fn segment_text_eq(left: &str, right: &str, ignore_case: bool) -> bool {
     } else {
         left == right
     }
-}
-
-fn candidate_segment_end_offsets(value: &str, start: usize) -> Vec<usize> {
-    let mut offsets = Vec::new();
-    offsets.push(value.len());
-
-    let tail = &value[start..];
-    for (rel, _) in tail.char_indices() {
-        if rel == 0 {
-            continue;
-        }
-        offsets.push(start + rel);
-    }
-
-    offsets.sort_unstable();
-    offsets.dedup();
-    offsets.reverse();
-    offsets
 }

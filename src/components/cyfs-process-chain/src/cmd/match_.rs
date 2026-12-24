@@ -1,5 +1,5 @@
 use super::helper::ComparisonOperand;
-use super::template::{TemplateArg, TemplateMatcher};
+use super::template::{CaptureMode, TemplateArg, TemplateMatcher};
 use super::types::*;
 use crate::block::{CommandArg, CommandArgs};
 use crate::chain::{Context, ParserContext};
@@ -700,24 +700,25 @@ impl TemplateMatchCommandExecutor {
 
     async fn build_capture_list(
         full_match: &str,
-        captures: &[String],
+        captures: &[&str],
     ) -> Result<CollectionValue, String> {
         let list = MemoryListCollection::new_ref();
         list.push(CollectionValue::String(full_match.to_owned()))
             .await?;
-        for capture in captures {
-            list.push(CollectionValue::String(capture.clone())).await?;
+        for &capture in captures {
+            list.push(CollectionValue::String(capture.to_owned()))
+                .await?;
         }
 
         Ok(CollectionValue::List(list))
     }
 
     async fn build_named_capture_map(
-        captures: &std::collections::HashMap<String, String>,
+        captures: &std::collections::HashMap<&str, &str>,
     ) -> Result<CollectionValue, String> {
         let map = MemoryMapCollection::new_ref();
-        for (name, value) in captures {
-            map.insert(name, CollectionValue::String(value.clone()))
+        for (&name, &value) in captures {
+            map.insert(name, CollectionValue::String(value.to_owned()))
                 .await?;
         }
 
@@ -731,14 +732,18 @@ impl CommandExecutor for TemplateMatchCommandExecutor {
         let value = self.value.evaluate_str(context).await?;
         let pattern = self.pattern.evaluate(context).await?;
 
-        if let Some(result) = self.matcher.match_template(&value, &pattern)? {
+        let segments = self.matcher.segments(&pattern)?;
+        let mode = CaptureMode {
+            positional: self.capture_targets.positional.is_some(),
+            named: self.capture_targets.named.is_some(),
+        };
+        if let Some(result) = self.matcher.match_template(&value, &segments, mode) {
             if let Some(name) = &self.capture_targets.positional {
-                let capture_list =
-                    Self::build_capture_list(&value, result.positional_captures()).await?;
+                let capture_list = Self::build_capture_list(&value, &result.positional).await?;
                 context.env().set(name, capture_list, None).await?;
             }
             if let Some(name) = &self.capture_targets.named {
-                let capture_map = Self::build_named_capture_map(result.named_captures()).await?;
+                let capture_map = Self::build_named_capture_map(&result.named).await?;
                 context.env().set(name, capture_map, None).await?;
             }
 
