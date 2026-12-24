@@ -362,11 +362,11 @@ impl BlockExecuter {
         expr: &Expression,
         context: &Context,
         line_no: Option<usize>,
-        source: Option<String>,
+        source: Option<&str>,
     ) -> Result<CommandResult, String> {
         match expr {
             Expression::Command(cmd) => {
-                let result = Self::execute_command(cmd, context, line_no, source.clone())
+                let result = Self::execute_command(cmd, context, line_no, source)
                     .await
                     .map_err(|e| {
                         Self::wrap_runtime_error(
@@ -374,7 +374,7 @@ impl BlockExecuter {
                             ProcessChainErrorCode::RuntimeCommandExecute,
                             "Failed to execute command expression",
                             line_no,
-                            source.as_deref(),
+                            source,
                             Some(&format!("{:?}", cmd.command)),
                             e,
                         )
@@ -382,8 +382,7 @@ impl BlockExecuter {
                 Ok(result)
             }
             Expression::Group(exprs) => {
-                Self::execute_expression_chain(exprs, context, line_no, source.as_deref(), true, "")
-                    .await
+                Self::execute_expression_chain(exprs, context, line_no, source, true, "").await
             }
         }
     }
@@ -400,24 +399,19 @@ impl BlockExecuter {
 
         for (prefix_op, expr, post_op) in expressions {
             debug!("Executing expression: {:?}", expr);
-            result = Self::execute_expression_with_location(
-                expr,
-                context,
-                line_no,
-                source.map(|s| s.to_string()),
-            )
-            .await
-            .map_err(|e| {
-                Self::wrap_runtime_error(
-                    context,
-                    ProcessChainErrorCode::RuntimeExpressionExecute,
-                    "Failed to execute expression",
-                    line_no,
-                    source,
-                    None,
-                    e,
-                )
-            })?;
+            result = Self::execute_expression_with_location(expr, context, line_no, source)
+                .await
+                .map_err(|e| {
+                    Self::wrap_runtime_error(
+                        context,
+                        ProcessChainErrorCode::RuntimeExpressionExecute,
+                        "Failed to execute expression",
+                        line_no,
+                        source,
+                        None,
+                        e,
+                    )
+                })?;
 
             result = match prefix_op {
                 Some(Operator::Not) => result.try_not().map_err(|e| {
@@ -723,7 +717,7 @@ impl BlockExecuter {
             match_result_statement.command.as_ref(),
             context,
             Some(line_no),
-            Some(source.to_string()),
+            Some(source),
         )
         .await?;
 
@@ -1001,10 +995,10 @@ impl BlockExecuter {
         cmd: &CommandItem,
         context: &Context,
         line_no: Option<usize>,
-        source: Option<String>,
+        source: Option<&str>,
     ) -> Result<CommandResult, String> {
         trace!("Executing command: {:?}", cmd);
-        let command_text = format!("{:?}", cmd.command);
+        // Debug formatting walks nested commands, including short-circuited branches.
         let exec = cmd.executor.as_ref().ok_or_else(|| {
             let msg = format!("Command not linked: {:?}", cmd);
             error!("{}", msg);
@@ -1013,8 +1007,8 @@ impl BlockExecuter {
                 ProcessChainErrorCode::RuntimeCommandNotLinked,
                 "Command not linked",
                 line_no,
-                source.as_deref(),
-                Some(&command_text),
+                source,
+                Some(&format!("{:?}", cmd.command)),
                 msg,
             )
         })?;
@@ -1025,8 +1019,8 @@ impl BlockExecuter {
                 ProcessChainErrorCode::RuntimeCommandExecute,
                 "Command execution failed",
                 line_no,
-                source.as_deref(),
-                Some(&command_text),
+                source,
+                Some(&format!("{:?}", cmd.command)),
                 e,
             )
         })?;

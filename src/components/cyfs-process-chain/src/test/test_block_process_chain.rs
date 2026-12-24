@@ -109,3 +109,20 @@ async fn test_process_chain_block_env() -> Result<(), String> {
     init_test_logger();
     test_process_chain().await
 }
+
+#[tokio::test]
+async fn test_unlinked_command_preserves_diagnostic() {
+    let context = Context::new(
+        Arc::new(ProcessChainLinkedManager::new()),
+        Arc::new(Env::new(EnvLevel::Global, None)),
+        Arc::new(GotoCounter::new()),
+        CommandPipe::default(),
+    );
+    let command = CommandItem::new("unlinked".to_string(), CommandArgs::new_empty());
+    let err = BlockExecuter::execute_expression(&Expression::Command(command), &context)
+        .await
+        .unwrap_err();
+    assert!(err.contains("[PC-RUNTIME-0105] Command not linked"), "{err}");
+    assert!(err.contains(r#"command=Command { name: "unlinked""#), "{err}");
+    assert!(err.contains("exec=false"), "{err}");
+}
