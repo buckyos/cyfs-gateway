@@ -453,7 +453,7 @@ impl ProcessChainDnsServer {
             resolve_cmd.name().to_string(),
             Arc::new(Box::new(resolve_cmd)),
         ));
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             &hook_point,
             global_process_chains.clone(),
             global_collection_manager.clone(),

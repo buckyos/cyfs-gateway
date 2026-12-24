@@ -53,7 +53,7 @@ use ndn_toolkit::{NdnDirServer, NdnDirServerConfig, NdnDirServerMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::global_process_chains::{GlobalProcessChainsRef, create_process_chain_executor};
+use crate::global_process_chains::{GlobalProcessChainsRef, create_service_chain_executor};
 use crate::{
     GlobalCollectionManagerRef, HttpRequestHeaderMap, JsExternalsManagerRef, ProcessChainConfigs,
     RequestSourceInfo, Server, ServerConfig, ServerContext, ServerContextRef, ServerErrorCode,
@@ -526,7 +526,7 @@ impl ServerFactory for CyfsDirServerFactory {
                 .as_ref()
                 .map(|m| get_external_commands(Arc::downgrade(m)));
 
-            let (exec, _) = create_process_chain_executor(
+            let (exec, _) = create_service_chain_executor(
                 hook_point,
                 Some(context.global_process_chains.clone()),
                 Some(context.global_collection_manager.clone()),

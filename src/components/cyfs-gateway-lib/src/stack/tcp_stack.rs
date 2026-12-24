@@ -11,7 +11,7 @@ use super::{has_root_privileges, set_socket_opt};
 
 use super::StackResult;
 use crate::global_process_chains::{
-    GlobalProcessChainsRef, create_process_chain_executor, execute_stream_chain,
+    GlobalProcessChainsRef, create_service_chain_executor, execute_stream_chain,
 };
 use crate::stack::limiter::Limiter;
 use crate::{
@@ -103,7 +103,7 @@ impl TcpConnectionHandler {
         trusted_upstreams: Vec<String>,
         stream_idle_timeout: std::time::Duration,
     ) -> StackResult<Self> {
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             &hook_point,
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),
@@ -128,7 +128,7 @@ impl TcpConnectionHandler {
         hook_point: ProcessChainConfigs,
         io_dump: Option<IoDumpStackConfig>,
     ) -> StackResult<Self> {
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             &hook_point,
             self.env.global_process_chains.clone(),
             self.env.global_collection_manager.clone(),

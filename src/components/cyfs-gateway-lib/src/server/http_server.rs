@@ -8,7 +8,7 @@ use crate::forward::{
     BalanceMethod, ForwardFailureRegistry, ForwardPlan, HttpMethodClass, NextUpstreamCondition,
     apply_least_time_via_tunnel_mgr,
 };
-use crate::global_process_chains::{GlobalProcessChainsRef, create_process_chain_executor};
+use crate::global_process_chains::{GlobalProcessChainsRef, create_service_chain_executor};
 use crate::tunnel_url_status::TunnelFailureReason;
 use crate::{
     GlobalCollectionManagerRef, HttpRequestHeaderMap, HttpRequestProcessChainVars,
@@ -1108,7 +1108,7 @@ impl ProcessChainHttpServer {
         let global_process_chains = builder.global_process_chains.clone();
         let global_collection_manager = builder.global_collection_manager.clone();
         let external_commands = Some(get_external_commands(Arc::downgrade(&server_mgr_ref)));
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             builder.hook_point.as_ref().unwrap(),
             global_process_chains.clone(),
             global_collection_manager.clone(),
@@ -1118,7 +1118,7 @@ impl ProcessChainHttpServer {
         .await
         .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;
         let post_executor = if let Some(post_hook_point) = builder.post_hook_point.as_ref() {
-            let (post_executor, _) = create_process_chain_executor(
+            let (post_executor, _) = create_service_chain_executor(
                 post_hook_point,
                 global_process_chains,
                 global_collection_manager,
