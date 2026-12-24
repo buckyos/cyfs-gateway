@@ -312,6 +312,16 @@ impl MemoryMapCollection {
         &self.data
     }
 
+    // A scope has a concrete memory map and does not need an async_trait
+    // box for this read. Release the guard before invoking any visitor.
+    pub(crate) async fn get_value(&self, key: &str) -> Result<Option<CollectionValue>, String> {
+        let mut value = self.data.read().await.get(key).cloned();
+        while let Some(CollectionValue::Visitor(visitor)) = value {
+            value = Some(visitor.get(key).await?);
+        }
+        Ok(value)
+    }
+
     pub fn is_during_traversal(&self) -> bool {
         self.transverse_counter.load(Ordering::SeqCst) > 0
     }
@@ -402,35 +412,7 @@ impl MapCollection for MemoryMapCollection {
     }
 
     async fn get(&self, key: &str) -> Result<Option<CollectionValue>, String> {
-        let mut visitor;
-        {
-            let data = self.data.read().await;
-            if let Some(value) = data.get(key) {
-                if let CollectionValue::Visitor(v) = value {
-                    visitor = Some(v.clone());
-                } else {
-                    return Ok(Some(value.clone()));
-                }
-            } else {
-                return Ok(None);
-            }
-        }
-
-        loop {
-            let current = visitor.unwrap();
-            let ret = current.get(key).await?;
-
-            match ret {
-                CollectionValue::Visitor(v) => {
-                    // If the value is a visitor, we need to call get again
-                    visitor = Some(v);
-                }
-                _ => {
-                    // If it's not a visitor, we can return the value
-                    return Ok(Some(ret));
-                }
-            }
-        }
+        self.get_value(key).await
     }
 
     async fn contains_key(&self, key: &str) -> Result<bool, String> {

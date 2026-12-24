@@ -847,15 +847,6 @@ impl CommandArgEvaluator {
     }
 
     async fn evaluate_var_path(var: &str, context: &Context) -> Result<VarEvalResult, String> {
-        if !var.contains(['.', '[', '\\']) {
-            return Ok(match context.env().get(var, None).await? {
-                Some(value) => VarEvalResult::Value(value),
-                None => VarEvalResult::Missing {
-                    key: var.to_string(),
-                    explicit: false,
-                },
-            });
-        }
         let parsed = context
             .process_chain_manager()
             .var_paths
@@ -985,7 +976,6 @@ impl CommandArgEvaluator {
         }
     }
 
-    #[async_recursion::async_recursion]
     async fn evaluate_var_expression(
         var: &str,
         context: &Context,
@@ -1008,16 +998,27 @@ impl CommandArgEvaluator {
                 return Err(msg);
             }
 
-            let lhs_value = Self::evaluate_var_expression(lhs, context).await?;
-            match lhs_value {
+            let lhs_value = Box::pin(Self::evaluate_var_expression(lhs, context)).await?;
+            return match lhs_value {
                 VarEvalResult::Value(value) => Ok(VarEvalResult::Value(value)),
                 VarEvalResult::Missing { .. } => {
                     Self::evaluate_default_expression(rhs, context).await
                 }
-            }
-        } else {
-            Self::evaluate_var_path(var, context).await
+            };
         }
+
+        // Ordinary root reads do not recurse. A dynamic path segment can
+        // evaluate another variable expression, so box only the path branch.
+        if !var.contains(['.', '[', '\\']) {
+            return Ok(match context.env().get(var, None).await? {
+                Some(value) => VarEvalResult::Value(value),
+                None => VarEvalResult::Missing {
+                    key: var.to_string(),
+                    explicit: false,
+                },
+            });
+        }
+        Box::pin(Self::evaluate_var_path(var, context)).await
     }
 
     #[async_recursion::async_recursion]

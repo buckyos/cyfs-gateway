@@ -149,29 +149,26 @@ impl Env {
         self.writable_values().insert(key, value).await
     }
 
-    #[async_recursion::async_recursion]
     pub async fn get(&self, key: &str) -> Result<Option<CollectionValue>, String> {
-        // First check local values
-        if let Some(values) = self.values.get()
-            && let Some(value) = values.get(key).await?
-        {
-            return Ok(Some(value));
-        }
-
-        // If external environment is set, check it
-        if self.external.has_external() {
-            let (handled, value) = self.external.get(key).await?;
-            if handled {
-                return Ok(value);
+        let mut scope = self;
+        loop {
+            if let Some(values) = scope.values.get()
+                && let Some(value) = values.get_value(key).await?
+            {
+                return Ok(Some(value));
             }
+            if scope.external.has_external() {
+                let (handled, value) = scope.external.get(key).await?;
+                // A provider can claim a key even when it returns no value.
+                if handled {
+                    return Ok(value);
+                }
+            }
+            let Some(parent) = scope.parent.as_deref() else {
+                return Ok(None);
+            };
+            scope = parent;
         }
-
-        // Then check parent environment if exists
-        if let Some(parent) = &self.parent {
-            return parent.get(key).await;
-        }
-
-        Ok(None)
     }
 
     pub async fn remove(&self, key: &str) -> Result<Option<CollectionValue>, String> {
