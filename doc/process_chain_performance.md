@@ -1,5 +1,7 @@
 # Process-chain 首轮性能优化与回归基线
 
+后续的静态模板、调用目标和 `forward` 参数优化见[第二轮基准与回归结果](process_chain_template_performance.md)。
+
 2026-12-24，Linux x86_64，4 vCPU，Rust 1.101.0，Criterion 0.5.1。分支从 `d8b7684f` 开始。取本机 release 构建，串行测量，每组 50 个样本。下表为 Criterion 线性回归给出的单次耗时估计，单位为微秒。降幅按未舍入的估计值计算。
 
 ## 解释器热执行
