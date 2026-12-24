@@ -1270,3 +1270,42 @@ async fn test_list_index_variable_paths_support_read_and_safe_access() {
     let ret = exec.execute_lib("test_var_list_access_lib").await.unwrap();
     assert_eq!(ret.value(), "ok");
 }
+
+#[tokio::test]
+async fn test_reusing_linked_paths_after_writes_and_across_forks() -> Result<(), String> {
+    let script = r#"
+<root>
+    <process_chain id="main">
+        <block id="entry">
+            <![CDATA[
+                local saved=$REQ.path;
+                local key="path";
+                map-add REQ "path" "updated";
+                eq $REQ.path "updated" || return --from lib "stale";
+                eq $REQ.path $REQ[$key] || return --from lib "dynamic_mismatch";
+                local number_map={"01":"map"};
+                local list=["zero","one"];
+                return --from lib $(append $saved "|" $REQ.path "|" $number_map[01] "|" $list[01]);
+            ]]>
+        </block>
+    </process_chain>
+</root>
+"#;
+    let hook = HookPoint::new("reused-paths");
+    hook.load_process_chain_lib("paths", 0, script).await?;
+    let env = HookPointEnv::new("paths", std::env::temp_dir());
+    env.set_missing_var_policy(MissingVarPolicy::Strict);
+    let prepared = env.link_hook_point(&hook).await?.prepare_exec_lib("paths")?;
+    for path in ["first", "second"] {
+        let exec = prepared.fork();
+        let req = MemoryMapCollection::new_ref();
+        req.insert("path", CollectionValue::String(path.into())).await?;
+        exec.global_env().create("REQ", CollectionValue::Map(req)).await?;
+        let result = exec.execute_lib().await?;
+        assert_eq!(result.value(), format!("{path}|updated|map|one"));
+    }
+
+    let missing = prepared.fork().execute_lib().await.unwrap_err();
+    assert!(missing.contains("Variable 'REQ.path' not found"), "{missing}");
+    Ok(())
+}
