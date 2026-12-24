@@ -375,3 +375,65 @@ async fn literal_append_and_comparison_keep_lazy_candidates() {
     let err = run(&exec, &[("v", "other")]).await.unwrap_err();
     assert!(err.contains("strict coercion"), "{err}");
 }
+
+#[tokio::test]
+async fn nested_if_and_groups_preserve_short_circuit_and_return() {
+    let mut body = r#"return --from lib $(append "ok:" $name);"#.to_string();
+    for _ in 0..12 {
+        body = format!(
+            "if !(eq $name \"skip\") then\n{body}\nelse\nreturn --from lib \"skipped\";\nend"
+        );
+    }
+    let exec = link(&body, CoercionPolicy::Strict).await;
+    for (name, expected) in [("one", "ok:one"), ("skip", "skipped"), ("two", "ok:two")] {
+        let result = run(&exec, &[("name", name)]).await.unwrap();
+        assert!(result.as_control().unwrap().is_return_from_lib());
+        assert_eq!(result.value(), expected);
+    }
+}
+
+#[tokio::test]
+async fn simple_roots_and_recursive_literals_keep_lazy_defaults() {
+    let exec = link(r#"return --from lib "ok";"#, CoercionPolicy::Strict).await;
+    let arg = CommandArg::MapLiteral(vec![(
+        "items".into(),
+        CommandArg::ListLiteral(vec![
+            CommandArg::Var("  route-name  ".into()),
+            CommandArg::Var("route-name ?? $absent".into()),
+            CommandArg::Var("missing ?? $route-name".into()),
+        ]),
+    )]);
+    for name in ["one", "two"] {
+        let fork = exec.fork();
+        let context = fork.context();
+        context
+            .env()
+            .set_missing_var_policy(MissingVarPolicy::Strict);
+        context
+            .env()
+            .create(
+                "route-name",
+                CollectionValue::String(name.into()),
+                EnvLevel::Block,
+            )
+            .await
+            .unwrap();
+        let result = arg.evaluate(context).await.unwrap();
+        let items = result
+            .as_map()
+            .unwrap()
+            .get("items")
+            .await
+            .unwrap()
+            .unwrap();
+        for index in 0..3 {
+            let value = items.as_list().unwrap().get(index).await.unwrap().unwrap();
+            assert_eq!(value.as_str(), Some(name));
+        }
+        let missing = CommandArg::Var("missing".into())
+            .evaluate(context)
+            .await
+            .unwrap_err();
+        assert_eq!(missing, "Variable 'missing' not found in context");
+    }
+}

@@ -981,6 +981,27 @@ impl CommandArgEvaluator {
         context: &Context,
     ) -> Result<VarEvalResult, String> {
         let var = var.trim();
+        if !var.contains("??")
+            && let Some(scope) = context.env().simple_root_scope(var, None)
+        {
+            return Ok(Self::root_result(var, scope.get(var).await?));
+        }
+        // Paths and coalescing may evaluate nested expressions. Keep their
+        // state out of the future embedded by every ordinary argument.
+        Box::pin(Self::evaluate_complex_var(var, context)).await
+    }
+
+    fn root_result(key: &str, value: Option<CollectionValue>) -> VarEvalResult {
+        match value {
+            Some(value) => VarEvalResult::Value(value),
+            None => VarEvalResult::Missing {
+                key: key.to_owned(),
+                explicit: false,
+            },
+        }
+    }
+
+    async fn evaluate_complex_var(var: &str, context: &Context) -> Result<VarEvalResult, String> {
         if var.is_empty() {
             let msg = "Variable expression is empty".to_string();
             error!("{}", msg);
@@ -998,7 +1019,7 @@ impl CommandArgEvaluator {
                 return Err(msg);
             }
 
-            let lhs_value = Box::pin(Self::evaluate_var_expression(lhs, context)).await?;
+            let lhs_value = Self::evaluate_var_expression(lhs, context).await?;
             return match lhs_value {
                 VarEvalResult::Value(value) => Ok(VarEvalResult::Value(value)),
                 VarEvalResult::Missing { .. } => {
@@ -1007,18 +1028,12 @@ impl CommandArgEvaluator {
             };
         }
 
-        // Ordinary root reads do not recurse. A dynamic path segment can
-        // evaluate another variable expression, so box only the path branch.
+        // Non-simple spellings without a path separator still use the
+        // environment manager's original normalization and level lookup.
         if !var.contains(['.', '[', '\\']) {
-            return Ok(match context.env().get(var, None).await? {
-                Some(value) => VarEvalResult::Value(value),
-                None => VarEvalResult::Missing {
-                    key: var.to_string(),
-                    explicit: false,
-                },
-            });
+            return Ok(Self::root_result(var, context.env().get(var, None).await?));
         }
-        Box::pin(Self::evaluate_var_path(var, context)).await
+        Self::evaluate_var_path(var, context).await
     }
 
     // Keep scalar and variable reads inline. Collection elements may in turn
