@@ -1,4 +1,3 @@
-use buckyos_kit::get_by_json_path;
 use cyfs_process_chain::{
     CollectionValue, MapCollection, MapCollectionRef, MapCollectionTraverseCallBackRef,
     MemoryListCollection, MemoryMapCollection,
@@ -8,7 +7,7 @@ use std::future::Future;
 use std::ops::Deref;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// JSON 到 MapCollection 的转换错误
 #[derive(Debug)]
@@ -279,11 +278,96 @@ pub async fn map_to_json_simple(
     Ok(serde_json::Value::Object(json_obj))
 }
 
+// Keep one immutable parse per source in a collection manager. Always read the
+// file again: writers may replace or rewrite it in place, even at the same size.
+#[derive(Default)]
+pub(crate) struct JsonFileCache {
+    latest: RwLock<Option<Arc<JsonDocument>>>,
+}
+
+struct JsonDocument {
+    text: String,
+    root: serde_json::Value,
+}
+
+impl JsonFileCache {
+    // Avoid retaining arbitrarily large input and its parsed tree between reads.
+    const MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
+
+    async fn read_text(path: &str) -> Result<String, String> {
+        if Path::new(path).exists() {
+            tokio::fs::read_to_string(path)
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    async fn read(&self, path: &str) -> Result<Arc<JsonDocument>, String> {
+        let previous = self.latest.read().unwrap().clone();
+        let text = Self::read_text(path).await?;
+        if let Some(doc) = &previous
+            && doc.text == text
+        {
+            return Ok(doc.clone());
+        }
+
+        let doc = Arc::new(JsonDocument::parse(text)?);
+
+        // A concurrent read may have already published a different version.
+        // Return our own read in either case and drop the old tree outside the lock.
+        let mut latest = self.latest.write().unwrap();
+        if latest.as_ref().map(Arc::as_ptr) == previous.as_ref().map(Arc::as_ptr) {
+            *latest = (doc.text.len() <= Self::MAX_CACHED_BYTES).then(|| doc.clone());
+        }
+        Ok(doc)
+    }
+}
+
+impl JsonDocument {
+    fn parse(text: String) -> Result<Self, String> {
+        let root = if text.is_empty() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_str(&text).map_err(|e| e.to_string())?
+        };
+        Ok(Self { text, root })
+    }
+
+    // Borrow the selected object, matching buckyos_kit::get_by_json_path,
+    // which would otherwise clone the entire selected subtree on every lookup.
+    fn object(
+        &self,
+        file: &str,
+        path: Option<&str>,
+    ) -> Result<&serde_json::Map<String, serde_json::Value>, String> {
+        let target = if let Some(path) = path
+            && !self.text.is_empty()
+        {
+            path.trim_start_matches('/')
+                .split('/')
+                .try_fold(&self.root, |value, part| match part.parse::<usize>() {
+                    Ok(index) => value.get(index),
+                    Err(_) => value.get(part),
+                })
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| format!("json_map {} cannot find json_path {}", file, path))?
+        } else {
+            &self.root
+        };
+        target.as_object().ok_or_else(|| {
+            let suffix = path.map(|p| format!("#{p}")).unwrap_or_default();
+            format!("json_map {file}{suffix} target is not a JSON object")
+        })
+    }
+}
+
 pub struct JsonMap {
     file_path: String,
     source_file_path: String,
     json_path: Option<String>,
-    only_read_file: bool,
+    read_only: Option<Arc<JsonFileCache>>,
     map: RwLock<HashMap<String, serde_json::Value>>,
 }
 
@@ -293,60 +377,42 @@ impl JsonMap {
     }
 
     pub async fn open(file_path: impl Into<String>, only_read_file: bool) -> Result<Self, String> {
-        let file_path = file_path.into();
-        let (source_file_path, json_path) = Self::parse_file_spec(file_path.as_str());
+        Self::open_with_sources(file_path.into(), only_read_file, &mut HashMap::new()).await
+    }
+
+    pub(crate) async fn open_with_sources(
+        file_path: String,
+        only_read_file: bool,
+        sources: &mut HashMap<String, Arc<JsonFileCache>>,
+    ) -> Result<Self, String> {
+        let (source_file_path, json_path) = Self::parse_file_spec(&file_path);
         if json_path.is_some() && !only_read_file {
             return Err(format!(
                 "json_map {} with #json_path requires only_read_file=true",
                 file_path
             ));
         }
-        let map = Self::load_map_from_path(source_file_path.as_str(), json_path.as_deref()).await?;
+        let (read_only, map) = if only_read_file {
+            let source = sources.entry(source_file_path.clone()).or_default().clone();
+            let doc = source.read(&source_file_path).await?;
+            doc.object(&source_file_path, json_path.as_deref())?;
+            (Some(source), HashMap::new())
+        } else {
+            let text = JsonFileCache::read_text(&source_file_path).await?;
+            let serde_json::Value::Object(map) = JsonDocument::parse(text)?.root else {
+                return Err(format!(
+                    "json_map {source_file_path} target is not a JSON object"
+                ));
+            };
+            (None, map.into_iter().collect())
+        };
         Ok(JsonMap {
             file_path,
             source_file_path,
             json_path,
-            only_read_file,
+            read_only,
             map: RwLock::new(map),
         })
-    }
-
-    async fn load_map_from_path(
-        file_path: &str,
-        json_path: Option<&str>,
-    ) -> Result<HashMap<String, serde_json::Value>, String> {
-        if Path::new(file_path).exists() {
-            let content = tokio::fs::read_to_string(file_path)
-                .await
-                .map_err(|e| e.to_string())?;
-            if content.is_empty() {
-                Ok(HashMap::new())
-            } else {
-                let root = serde_json::from_str::<serde_json::Value>(&content)
-                    .map_err(|e| e.to_string())?;
-                let target = if let Some(json_path) = json_path {
-                    get_by_json_path(&root, json_path).ok_or_else(|| {
-                        format!("json_map {} cannot find json_path {}", file_path, json_path)
-                    })?
-                } else {
-                    root
-                };
-
-                match target {
-                    serde_json::Value::Object(map) => Ok(map.into_iter().collect()),
-                    _ => Err(format!(
-                        "json_map {} target is not a JSON object",
-                        if let Some(json_path) = json_path {
-                            format!("{}#{}", file_path, json_path)
-                        } else {
-                            file_path.to_string()
-                        }
-                    )),
-                }
-            }
-        } else {
-            Ok(HashMap::new())
-        }
     }
 
     fn parse_file_spec(file_path: &str) -> (String, Option<String>) {
@@ -363,9 +429,10 @@ impl JsonMap {
     }
 
     async fn read_snapshot(&self) -> Result<HashMap<String, serde_json::Value>, String> {
-        if self.only_read_file {
-            Self::load_map_from_path(self.source_file_path.as_str(), self.json_path.as_deref())
-                .await
+        if let Some(source) = &self.read_only {
+            let doc = source.read(&self.source_file_path).await?;
+            let object = doc.object(&self.source_file_path, self.json_path.as_deref())?;
+            Ok(object.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         } else {
             Ok(self.map.read().unwrap().clone())
         }
@@ -379,7 +446,7 @@ impl JsonMap {
     }
 
     pub async fn save(&self) -> Result<(), String> {
-        if self.only_read_file {
+        if self.read_only.is_some() {
             return Err(self.read_only_err());
         }
         let content = {
@@ -395,11 +462,18 @@ impl JsonMap {
 #[async_trait::async_trait]
 impl MapCollection for JsonMap {
     async fn len(&self) -> Result<usize, String> {
-        Ok(self.read_snapshot().await?.len())
+        if let Some(source) = &self.read_only {
+            let doc = source.read(&self.source_file_path).await?;
+            Ok(doc
+                .object(&self.source_file_path, self.json_path.as_deref())?
+                .len())
+        } else {
+            Ok(self.map.read().unwrap().len())
+        }
     }
 
     async fn insert_new(&self, key: &str, value: CollectionValue) -> Result<bool, String> {
-        if self.only_read_file {
+        if self.read_only.is_some() {
             return Err(self.read_only_err());
         }
         let json_value = collection_value_to_json_value(&value).await;
@@ -419,7 +493,7 @@ impl MapCollection for JsonMap {
         key: &str,
         value: CollectionValue,
     ) -> Result<Option<CollectionValue>, String> {
-        if self.only_read_file {
+        if self.read_only.is_some() {
             return Err(self.read_only_err());
         }
         let json_value = collection_value_to_json_value(&value).await;
@@ -435,8 +509,18 @@ impl MapCollection for JsonMap {
     }
 
     async fn get(&self, key: &str) -> Result<Option<CollectionValue>, String> {
-        let map = self.read_snapshot().await?;
-        if let Some(value) = map.get(key) {
+        let doc;
+        let owned;
+        let value = if let Some(source) = &self.read_only {
+            doc = source.read(&self.source_file_path).await?;
+            doc.object(&self.source_file_path, self.json_path.as_deref())?
+                .get(key)
+        } else {
+            // Release the synchronous lock before converting nested collections.
+            owned = self.map.read().unwrap().get(key).cloned();
+            owned.as_ref()
+        };
+        if let Some(value) = value {
             Ok(Some(json_value_to_collection_value(value).await))
         } else {
             Ok(None)
@@ -444,11 +528,18 @@ impl MapCollection for JsonMap {
     }
 
     async fn contains_key(&self, key: &str) -> Result<bool, String> {
-        Ok(self.read_snapshot().await?.contains_key(key))
+        if let Some(source) = &self.read_only {
+            let doc = source.read(&self.source_file_path).await?;
+            Ok(doc
+                .object(&self.source_file_path, self.json_path.as_deref())?
+                .contains_key(key))
+        } else {
+            Ok(self.map.read().unwrap().contains_key(key))
+        }
     }
 
     async fn remove(&self, key: &str) -> Result<Option<CollectionValue>, String> {
-        if self.only_read_file {
+        if self.read_only.is_some() {
             return Err(self.read_only_err());
         }
         let value = {
@@ -727,6 +818,66 @@ mod tests {
         assert_eq!(map.len().await.unwrap(), 2);
     }
 
+    #[test]
+    fn test_json_map_borrowed_path_matches_kit() {
+        let root = json!({
+            "nested": [{"a": 1}, {"b": 2}],
+            "other": {"": {"x": 1}, "0": {"y": 2}},
+            "null": null, "scalar": 42, "a~1b": {"literal": 1}
+        });
+        let doc = JsonDocument::parse(root.to_string()).unwrap();
+        for path in [
+            "nested/0",
+            "//nested/01",
+            "other",
+            "other/",
+            "other/0",
+            "other/no",
+            "a~1b",
+            "null",
+            "scalar",
+            "nested",
+            "nested/2",
+        ] {
+            let expected = buckyos_kit::get_by_json_path(&root, path);
+            assert_eq!(
+                doc.object("test", Some(path)).ok(),
+                expected.as_ref().and_then(serde_json::Value::as_object),
+                "selector {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_map_reuses_only_unchanged_source() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        std::fs::write(path, r#"{"a":{},"b":{}}"#).unwrap();
+        let mut sources = HashMap::new();
+        let a = JsonMap::open_with_sources(format!("{path}#a"), true, &mut sources)
+            .await
+            .unwrap();
+        let first = sources[path].read(path).await.unwrap();
+        let b = JsonMap::open_with_sources(format!("{path}#b"), true, &mut sources)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            a.read_only.as_ref().unwrap(),
+            b.read_only.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &first,
+            &sources[path].read(path).await.unwrap()
+        ));
+        std::fs::write(path, r#"{"a":{},"b":{"new":true}}"#).unwrap();
+        assert!(b.contains_key("new").await.unwrap());
+        assert!(!a.contains_key("new").await.unwrap());
+        assert!(!Arc::ptr_eq(
+            &first,
+            &sources[path].read(path).await.unwrap()
+        ));
+    }
+
     #[tokio::test]
     async fn test_json_map_read_only_update_and_recovery() {
         let dir = tempfile::tempdir().unwrap();
@@ -739,14 +890,25 @@ mod tests {
         let map = JsonMap::open(format!("{}#/nodes/0", path.display()), true)
             .await
             .unwrap();
-        assert_eq!(map.get("route").await.unwrap().unwrap().to_string(), "before");
+        assert_eq!(
+            map.get("route").await.unwrap().unwrap().to_string(),
+            "before"
+        );
 
         write(after);
-        assert_eq!(map.get("route").await.unwrap().unwrap().to_string(), "latest");
+        assert_eq!(
+            map.get("route").await.unwrap().unwrap().to_string(),
+            "latest"
+        );
         write("{");
         assert!(map.get("route").await.is_err());
         write(r#"{"nodes":[null]}"#);
-        assert!(map.contains_key("route").await.unwrap_err().contains("cannot find json_path"));
+        assert!(
+            map.contains_key("route")
+                .await
+                .unwrap_err()
+                .contains("cannot find json_path")
+        );
         write(r#"{"nodes":[1]}"#);
         assert!(map.len().await.unwrap_err().contains("not a JSON object"));
         write("");
@@ -757,10 +919,16 @@ mod tests {
         let replacement = dir.path().join("next");
         std::fs::write(&replacement, after).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
-        assert_eq!(map.get("route").await.unwrap().unwrap().to_string(), "latest");
+        assert_eq!(
+            map.get("route").await.unwrap().unwrap().to_string(),
+            "latest"
+        );
         std::fs::write(&replacement, before).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
-        assert_eq!(map.get("route").await.unwrap().unwrap().to_string(), "before");
+        assert_eq!(
+            map.get("route").await.unwrap().unwrap().to_string(),
+            "before"
+        );
     }
 
     #[tokio::test]
@@ -791,7 +959,11 @@ mod tests {
 
         let file = tempfile::NamedTempFile::new().unwrap();
         let write = |a: &str, b: &str| {
-            std::fs::write(file.path(), json!({"a":{"key":a}, "b":{"key":b}}).to_string()).unwrap();
+            std::fs::write(
+                file.path(),
+                json!({"a":{"key":a}, "b":{"key":b}}).to_string(),
+            )
+            .unwrap();
         };
         let configs = || {
             ["a", "b"]

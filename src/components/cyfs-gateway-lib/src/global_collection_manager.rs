@@ -136,6 +136,7 @@ impl GlobalCollectionManager {
         let mut sets: HashMap<String, SetCollectionRef> = HashMap::new();
         let mut maps: HashMap<String, MapCollectionRef> = HashMap::new();
         let mut collection_names = HashSet::new();
+        let mut json_sources = HashMap::new();
 
         for config in configs {
             if collection_names.contains(&config.name) {
@@ -216,9 +217,10 @@ impl GlobalCollectionManager {
                         ));
                     }
                     let map: MapCollectionRef = Arc::new(Box::new(
-                        JsonMap::open(
-                            config.file_path.as_ref().unwrap().as_str(),
+                        JsonMap::open_with_sources(
+                            config.file_path.unwrap(),
                             config.only_read_file,
+                            &mut json_sources,
                         )
                         .await
                         .map_err(|e| config_err!(ConfigErrorCode::InvalidConfig, "{}", e))?,
@@ -313,6 +315,7 @@ impl GlobalCollectionManager {
 
     pub async fn update(&mut self, configs: Vec<CollectionConfig>) -> ConfigResult<()> {
         let mut collection_names = HashSet::new();
+        let mut json_sources = HashMap::new();
         for config in configs {
             if collection_names.contains(&config.name) {
                 return Err(config_err!(
@@ -392,9 +395,10 @@ impl GlobalCollectionManager {
                         ));
                     }
                     let map: MapCollectionRef = Arc::new(Box::new(
-                        JsonMap::open(
-                            config.file_path.as_ref().unwrap().as_str(),
+                        JsonMap::open_with_sources(
+                            config.file_path.unwrap(),
                             config.only_read_file,
+                            &mut json_sources,
                         )
                         .await
                         .map_err(|e| config_err!(ConfigErrorCode::InvalidConfig, "{}", e))?,
