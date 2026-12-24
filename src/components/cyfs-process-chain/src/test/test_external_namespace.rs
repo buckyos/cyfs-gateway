@@ -129,3 +129,115 @@ async fn test_call_external_namespace_scope_mismatch() -> Result<(), String> {
 
     Ok(())
 }
+
+// Exercises the external executor with fixed, mixed and allocating arguments.
+// The command mutates its input collections, so reuse across requests is visible.
+struct InspectArguments;
+
+#[async_trait::async_trait]
+impl ExternalCommand for InspectArguments {
+    fn check(&self, _: &CommandArgs) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn exec(
+        &self,
+        _: &Context,
+        args: &[CollectionValue],
+        source: &CommandArgs,
+    ) -> Result<CommandResult, String> {
+        assert_eq!(args.len(), source.len());
+        assert_eq!(args[0].as_str(), Some("inspect-args"));
+        match args[1].as_str().unwrap() {
+            "scalars" => {
+                assert_eq!(args[2].as_str(), Some("true"));
+                assert_eq!(args[3].as_bool(), Some(true));
+                assert!(matches!(
+                    args[4],
+                    CollectionValue::Number(NumberValue::Int(12))
+                ));
+                assert!(args[5].is_null());
+                assert!(matches!(source[2], CommandArg::StringLiteral(_)));
+                Ok(CommandResult::success_with_string("checked"))
+            }
+            "fresh" => {
+                let list = args[2].as_list().unwrap();
+                let map = args[3].as_map().unwrap();
+                assert_eq!(list.len().await?, 1);
+                assert_eq!(map.len().await?, 1);
+                list.push(CollectionValue::Null).await?;
+                map.insert("extra", CollectionValue::Null).await?;
+                Ok(CommandResult::success_with_string("fresh"))
+            }
+            "wait" => {
+                if args[2].as_str() == Some("pause") {
+                    std::future::pending::<()>().await;
+                }
+                Ok(CommandResult::success_with_string(
+                    args[2].as_str().unwrap(),
+                ))
+            }
+            _ => panic!("unexpected mode"),
+        }
+    }
+}
+
+async fn argument_executor(script: &str) -> ProcessChainLibExecutor {
+    let env = HookPointEnv::new("arguments", std::env::temp_dir());
+    env.register_external_command("inspect-args", Arc::new(Box::new(InspectArguments)))
+        .unwrap();
+    let hook = HookPoint::new("arguments");
+    let xml = format!(
+        r#"<root><process_chain id="main"><block id="entry"><![CDATA[{script}]]></block></process_chain></root>"#
+    );
+    hook.load_process_chain_lib("args", 0, &xml).await.unwrap();
+    env.link_hook_point(&hook)
+        .await
+        .unwrap()
+        .prepare_exec_lib("args")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn external_arguments_keep_types_and_fresh_collections() {
+    for (script, expected) in [
+        (
+            r#"return --from lib $(call inspect-args scalars "true" true 12 null);"#,
+            "checked",
+        ),
+        (
+            r#"return --from lib $(inspect-args fresh ["one"] {k: "v"});"#,
+            "fresh",
+        ),
+    ] {
+        let exec = argument_executor(script).await;
+        for _ in 0..3 {
+            assert_eq!(exec.fork().execute_lib().await.unwrap().value(), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_nested_argument_does_not_affect_later_forks() {
+    let exec = argument_executor(
+        r#"return --from lib $(append "prefix/" $(inspect-args wait $input) "/end");"#,
+    )
+    .await;
+    for value in ["pause", "one", "two"] {
+        let fork = exec.fork();
+        fork.global_env()
+            .create("input", CollectionValue::String(value.into()))
+            .await
+            .unwrap();
+        let mut request = Box::pin(fork.execute_lib());
+        if value == "pause" {
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            drop(request);
+        } else {
+            assert_eq!(
+                request.await.unwrap().value(),
+                format!("prefix/{value}/end")
+            );
+        }
+    }
+}

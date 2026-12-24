@@ -103,5 +103,13 @@ harness = false
 name = "forward"
 harness = false
 
+[[bench]]
+name = "process_chain_allocations"
+harness = false
+
+[[bench]]
+name = "process_chain_load"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage,coverage_nightly)'] }

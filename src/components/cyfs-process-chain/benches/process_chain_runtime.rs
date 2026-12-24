@@ -588,6 +588,9 @@ fn bench_command_arguments(c: &mut Criterion) {
         local path=$PATH;
         rewrite-path $path "/api/{node}/{plane}/**" "/v2/{plane}/{node}/**" || return --from lib "miss";
         return --from lib $(append $path "|" $(exec --chain helper));"#;
+    let repeated = r#"match-path $PATH "/api/{node}/{plane}/**" || return --from lib "miss"; "#
+        .repeat(8)
+        + r#"return --from lib "hit";"#;
     for (case, script, expected) in [
         (
             "path_hit",
@@ -651,6 +654,37 @@ fn bench_command_arguments(c: &mut Criterion) {
         ),
         ("goto", r#"goto --chain helper --from lib;"#, "handled"),
         ("pipeline", pipeline, "/v2/admin/node1/dir/file|handled"),
+        (
+            "predicates",
+            r#"starts-with $PATH "/api/" && ends-with $HOST ".com" && eq $HOST "api-prod.Example.com" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "append",
+            r#"return --from lib $(append "url:" $HOST ":" $PATH);"#,
+            "url:api-prod.Example.com:/api/node1/admin/dir/file",
+        ),
+        (
+            "literal_match",
+            r#"match-path "/api/node1/admin/dir/file" "/api/{node}/{plane}/**" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "named_only",
+            r#"match-path --capture-named named $PATH "/api/{node}/{plane}/**" && return --from lib $named.plane;"#,
+            "admin",
+        ),
+        (
+            "positional_only",
+            r#"match-path --capture cap $PATH "/api/{node}/{plane}/**" && return --from lib $cap[1];"#,
+            "node1",
+        ),
+        (
+            "regex_test",
+            r#"match-reg "api-prod.Example.com" "^(?P<name>[a-z]+)-([a-z]+)" && return --from lib "hit";"#,
+            "hit",
+        ),
+        ("eight_matches", repeated.as_str(), "hit"),
         (
             "replace_ignore_case",
             r#"local host=$HOST; replace -i $host ".example.com" ".internal" && return --from lib $host;"#,

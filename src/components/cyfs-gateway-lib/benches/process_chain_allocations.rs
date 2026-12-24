@@ -1,0 +1,237 @@
+//! Count allocations independently of timing benchmarks. Run on the current
+//! thread only, with fixtures, warmup, CSV output and runtime startup excluded.
+mod support;
+
+use cyfs_process_chain::{
+    CollectionValue, CommandArg, CommandArgs, CommandResult, Context, ExternalCommand,
+    ProcessChainLibExecutor,
+};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
+use std::mem::size_of_val;
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    alloc: u64,
+    realloc: u64,
+    bytes: u64,
+    largest: usize,
+}
+
+thread_local! {
+    static ACTIVE: Cell<Option<Counts>> = const { Cell::new(None) };
+}
+
+fn record(size: usize, realloc: bool) {
+    // No locks, formatting, allocation or panicking TLS access in allocator callbacks.
+    let _ = ACTIVE.try_with(|cell| {
+        if let Some(mut totals) = cell.get() {
+            if realloc {
+                totals.realloc += 1;
+            } else {
+                totals.alloc += 1;
+            }
+            totals.bytes += size as u64;
+            totals.largest = totals.largest.max(size);
+            cell.set(Some(totals));
+        }
+    });
+}
+
+struct Meter;
+// SAFETY: every allocation, resize and release is forwarded unchanged to
+// System. Accounting never reads or modifies the returned memory.
+unsafe impl GlobalAlloc for Meter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record(layout.size(), false);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record(layout.size(), false);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record(size, true);
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Meter = Meter;
+
+async fn measure<T>(name: &str, runs: u32, mut run: impl AsyncFnMut() -> T) -> Counts {
+    for _ in 0..12 {
+        drop(black_box(run().await));
+    }
+    ACTIVE.with(|cell| cell.set(Some(Counts::default())));
+    for _ in 0..runs {
+        drop(black_box(run().await));
+    }
+    let counts = ACTIVE.with(|cell| cell.take().unwrap());
+    let n = f64::from(runs);
+    println!(
+        "{name},{runs},{:.3},{:.3},{:.3},{}",
+        counts.alloc as f64 / n,
+        counts.realloc as f64 / n,
+        counts.bytes as f64 / n,
+        counts.largest
+    );
+    counts
+}
+
+async fn request(name: &str, runs: u32, exec: &ProcessChainLibExecutor) -> Counts {
+    measure(name, runs, async || {
+        exec.fork().execute_lib().await.unwrap()
+    })
+    .await
+}
+
+// Keep argument evaluation measurable without URL parsing or result formatting.
+struct CheckArgs;
+
+#[async_trait::async_trait]
+impl ExternalCommand for CheckArgs {
+    fn check(&self, _: &CommandArgs) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn exec(
+        &self,
+        _: &Context,
+        args: &[CollectionValue],
+        _: &CommandArgs,
+    ) -> Result<CommandResult, String> {
+        assert_eq!(args[1].as_str(), Some("api-prod.Example.com"));
+        assert_eq!(args[2].as_bool(), Some(true));
+        Ok(CommandResult::success())
+    }
+}
+
+fn main() {
+    log::set_max_level(log::LevelFilter::Off);
+    let runs = if std::env::args().any(|s| s == "--test") {
+        8
+    } else {
+        256
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run(runs));
+}
+
+async fn run(runs: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let env = support::environment(&dir).await;
+    env.register_external_command("check-args", std::sync::Arc::new(Box::new(CheckArgs)))
+        .unwrap();
+    let base = support::link(&env, r#"return --from lib "hit";"#, "hit").await;
+    let ctx = base.context();
+    let arg = CommandArg::StringLiteral("tcp:///127.0.0.1:31000".into());
+    let args = [CommandArg::Literal("forward".into()), arg.clone()];
+    let var = CommandArg::Var("TARGET".into());
+
+    // These are outer future sizes, not sizes of heap objects behind boxes.
+    eprintln!(
+        "future_bytes execute_lib={} evaluate_string={}",
+        size_of_val(&base.fork().execute_lib()),
+        size_of_val(&arg.evaluate_string(ctx))
+    );
+    println!("case,runs,alloc_per_op,realloc_per_op,requested_bytes_per_op,max_request_bytes");
+    let control = measure("control", runs, async || black_box(1)).await;
+    assert_eq!(
+        control.alloc + control.realloc,
+        0,
+        "measurement harness allocated"
+    );
+    measure("fork", runs, async || base.fork()).await;
+    measure("fork_block", runs, async || ctx.fork_block()).await;
+    measure("literal_owned", runs, async || {
+        arg.evaluate_string(ctx).await.unwrap()
+    })
+    .await;
+    measure("two_args", runs, async || {
+        CommandArg::evaluate_list(&args, ctx).await.unwrap()
+    })
+    .await;
+    measure("var_hook", runs, async || {
+        var.evaluate_string(ctx).await.unwrap()
+    })
+    .await;
+    request("return_only", runs, &base).await;
+    for (case, script, expected) in [
+        (
+            "static_args",
+            r#"check-args "api-prod.Example.com" true && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "mixed_args",
+            r#"check-args $HOST true && return --from lib "hit";"#,
+            "hit",
+        ),
+        ("forward", support::SINGLE, support::DECISION),
+        ("forward_dynamic", "forward $TARGET;", support::DECISION),
+        ("route", support::ROUTE, support::DECISION),
+        (
+            "path_dynamic",
+            r#"match-path $PATH $PATTERN && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "host_hit",
+            r#"match-host $HOST "{service}-{env}.example.com" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "path_positional",
+            r#"match-path --capture cap $PATH "/api/{node}/{plane}/**" && return --from lib $cap[1];"#,
+            "node1",
+        ),
+        (
+            "path_named",
+            r#"match-path --capture-named named $PATH "/api/{node}/{plane}/**" && return --from lib $named.plane;"#,
+            "admin",
+        ),
+        (
+            "path_both",
+            r#"match-path --capture cap --capture-named named $PATH "/api/{node}/{plane}/**" && return --from lib $(append $cap[1] "|" $named.plane);"#,
+            "node1|admin",
+        ),
+        (
+            "rewrite",
+            r#"local p=$PATH; rewrite-path $p "/api/{node}/{plane}/**" "/v2/{plane}/{node}/**" && return --from lib $p;"#,
+            "/v2/admin/node1/dir/file",
+        ),
+        (
+            "append",
+            r#"return --from lib $(append "url:" $HOST ":" $PATH);"#,
+            "url:api-prod.Example.com:/api/node1/admin/dir/file",
+        ),
+        (
+            "predicates",
+            r#"starts-with $PATH "/api/" && ends-with $HOST ".com" && eq $HOST "api-prod.Example.com" && return --from lib "hit";"#,
+            "hit",
+        ),
+    ] {
+        let exec = support::link(&env, script, expected).await;
+        request(case, runs, &exec).await;
+    }
+    for n in [1, 8, 32] {
+        for (case, pattern) in [
+            ("exact", "/api/node1/admin/dir/file"),
+            ("template", "/api/{node}/{plane}/**"),
+        ] {
+            let script = format!(r#"match-path $PATH "{pattern}" || return --from lib "miss"; "#)
+                .repeat(n)
+                + r#"return --from lib "hit";"#;
+            let exec = support::link(&env, &script, "hit").await;
+            request(&format!("{case}_{n}"), runs, &exec).await;
+        }
+    }
+}

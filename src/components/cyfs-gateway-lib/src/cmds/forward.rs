@@ -1127,6 +1127,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_single_forward_preserves_action_weight_and_original_url() {
+        let url = "http://EXAMPLE.test:8080/a%20b?q=1";
+        for script in [
+            format!(r#"forward "{url}";"#),
+            format!(r#"call forward "{url},weight=4";"#),
+            format!(r#"forward round_robin "{url}";"#),
+        ] {
+            let exec = link_forward(&script).await;
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..16 {
+                let fork = exec.fork();
+                tasks.spawn(async move {
+                    let result = fork.execute_lib().await.unwrap();
+                    assert!(result.as_control().unwrap().is_return_from_lib());
+                    assert_eq!(result.value(), format!(r#"forward "{url}""#));
+                });
+            }
+            while let Some(task) = tasks.join_next().await {
+                task.unwrap();
+            }
+        }
+        let script = format!(r#"forward round_robin --force-group "{url}";"#);
+        let result = link_forward(&script).await.execute_lib().await.unwrap();
+        let parts = shlex::split(result.value_ref().as_str().unwrap()).unwrap();
+        assert_eq!(parts[0], FORWARD_GROUP_CMD);
+        assert_eq!(ForwardPlan::decode(&parts[1]).unwrap().candidates[0].url, url);
+    }
+
+    #[tokio::test]
     async fn linked_forward_preserves_round_robin_across_forks_and_call_sites() {
         let script = format!(
             r#"

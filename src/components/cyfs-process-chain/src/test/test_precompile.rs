@@ -248,3 +248,112 @@ async fn replace_keeps_case_sensitive_and_typed_arguments() {
     let err = run(&exec, &[("p", "true")]).await.unwrap_err();
     assert!(err.contains("found Bool (strict coercion)"), "{err}");
 }
+
+#[tokio::test]
+async fn capture_modes_agree_on_unicode_greediness_and_empty_segments() {
+    for (flags, value, expected) in [
+        ("", r#""ok""#, "ok"),
+        (
+            "--capture c",
+            r#"$(append $c[1] "|" $c[2] "|" $c[3])"#,
+            "北-京|末|",
+        ),
+        (
+            "--capture-named m",
+            r#"$(append $m.x "|" $m.y "|" $m.id)"#,
+            "北-京|末|",
+        ),
+        (
+            "--capture c --capture-named m",
+            r#"$(append $c[0] "|" $m.x "|" $c[2])"#,
+            "/北-京-末//尾/|北-京|末",
+        ),
+    ] {
+        let script = format!(
+            r#"match-path {flags} $p "/{{x}}-{{y}}/{{id}}/**" || return --from lib "miss"; return --from lib {value};"#
+        );
+        let exec = link(&script, CoercionPolicy::Strict).await;
+        for (p, out) in [
+            ("/北-京-末//尾/", expected),
+            ("/北-京-末", "miss"),
+            ("/北//尾/", "miss"),
+        ] {
+            assert_eq!(
+                run(&exec, &[("p", p)]).await.unwrap().value(),
+                out,
+                "{flags}: {p}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn rewrite_retains_empty_segments_and_repeated_rest_in_any_position() {
+    let script = r#"rewrite-path $p "/{x}/**" "**/{x}/**/" || return --from lib "miss"; return --from lib $p;"#;
+    let exec = link(script, CoercionPolicy::Strict).await;
+    for (p, out) in [
+        ("/中", "中/"),
+        ("/中/", "/中//"),
+        ("/中/a//b", "a//b/中/a//b/"),
+        ("/", "/"),
+    ] {
+        assert_eq!(run(&exec, &[("p", p)]).await.unwrap().value(), out, "{p}");
+    }
+}
+
+#[tokio::test]
+async fn borrowed_predicates_and_append_keep_scalar_semantics() {
+    let script = r#"
+        eq "123" 123 && return --from lib "strict";
+        eq --loose $number "123" || return --from lib "loose";
+        eq --ignore-case "aBc" "ABC" || return --from lib "case";
+        starts-with "中文/xyz" "中文/" || return --from lib "prefix";
+        ends-with $suffix ".com" || return --from lib "suffix";
+        match "abc.com" "*.com" || return --from lib "glob";
+        match-reg "abc.com" "^([a-z]+)" || return --from lib "regex";
+        match-reg "123" "^[a-z]" && return --from lib "unexpected";
+        return --from lib $(append "头" $suffix ":" true "/" 12 "/" null "/" [1,2] "/" {k: "v"});
+    "#;
+    let script = format!("local number=123; {script}");
+    let exec = link(&script, CoercionPolicy::Strict).await;
+    for host in ["one.com", "two.com"] {
+        assert_eq!(
+            run(&exec, &[("suffix", host)]).await.unwrap().value(),
+            format!("头{host}:[Bool]/[Number]/null/[List]/[Map]")
+        );
+    }
+    let exec = link("starts-with true \"t\";", CoercionPolicy::Strict).await;
+    assert!(
+        run(&exec, &[])
+            .await
+            .unwrap_err()
+            .contains("strict coercion")
+    );
+}
+
+#[tokio::test]
+async fn nested_append_and_capture_state_are_isolated_between_forks() {
+    let mut expression = "$m.id".to_owned();
+    for _ in 0..8 {
+        expression = format!(r#"$(append "x" {expression})"#);
+    }
+    let script = format!(
+        r#"match-path --capture-named m $p "/{{id}}" || return --from lib "miss"; return --from lib {expression};"#
+    );
+    let exec = link(&script, CoercionPolicy::Strict).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..32 {
+        let fork = exec.fork();
+        tasks.spawn(async move {
+            fork.global_env()
+                .create("p", CollectionValue::String(format!("/{i}")))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await.unwrap();
+            assert_eq!(result.value(), format!("xxxxxxxx{i}"));
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}
