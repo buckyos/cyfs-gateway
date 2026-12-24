@@ -199,3 +199,52 @@ async fn dynamic_call_targets_are_resolved_per_fork() {
         }
     }
 }
+
+#[tokio::test]
+async fn replace_ignore_case_escapes_literals_and_observes_dynamic_inputs() {
+    let exec = link(
+        r#"
+        replace -i $p "a.b[0]" $replacement || return --from lib "miss";
+        return --from lib $p;
+    "#,
+        CoercionPolicy::Strict,
+    )
+    .await;
+    for (p, replacement, expected) in [
+        ("A.B[0]|a.b[0]", "ok", "ok|ok"),
+        ("A.B[0]|axB[0]", "新", "新|axB[0]"),
+        ("axb0", "skip", "miss"),
+    ] {
+        let result = run(&exec, &[("p", p), ("replacement", replacement)])
+            .await
+            .unwrap();
+        assert_eq!(result.value(), expected);
+    }
+    let exec = link(
+        r#"
+        replace --ignore-case $p $needle "X" || return --from lib $p;
+        return --from lib $p;
+    "#,
+        CoercionPolicy::Strict,
+    )
+    .await;
+    for (needle, expected) in [("É", "X.a"), (".", "éXa"), ("no", "é.a")] {
+        let result = run(&exec, &[("p", "é.a"), ("needle", needle)])
+            .await
+            .unwrap();
+        assert_eq!(result.value(), expected);
+    }
+}
+
+#[tokio::test]
+async fn replace_keeps_case_sensitive_and_typed_arguments() {
+    let exec = link(
+        r#"replace $p "Ab" "X"; return --from lib $p;"#,
+        CoercionPolicy::Strict,
+    )
+    .await;
+    assert_eq!(run(&exec, &[("p", "ABAb")]).await.unwrap().value(), "ABX");
+    let exec = link(r#"replace -i $p true "X";"#, CoercionPolicy::Strict).await;
+    let err = run(&exec, &[("p", "true")]).await.unwrap_err();
+    assert!(err.contains("found Bool (strict coercion)"), "{err}");
+}

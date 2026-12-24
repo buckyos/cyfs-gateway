@@ -651,6 +651,21 @@ fn bench_command_arguments(c: &mut Criterion) {
         ),
         ("goto", r#"goto --chain helper --from lib;"#, "handled"),
         ("pipeline", pipeline, "/v2/admin/node1/dir/file|handled"),
+        (
+            "replace_ignore_case",
+            r#"local host=$HOST; replace -i $host ".example.com" ".internal" && return --from lib $host;"#,
+            "api-prod.internal",
+        ),
+        (
+            "replace_dynamic",
+            r#"local host=$HOST; replace -i $host $SUFFIX ".internal" && return --from lib $host;"#,
+            "api-prod.internal",
+        ),
+        (
+            "replace_miss",
+            r#"local host=$HOST; replace -i $host ".example.org" ".internal" || return --from lib $host;"#,
+            "api-prod.Example.com",
+        ),
     ] {
         let xml = common::build_root_xml("", script, helper);
         let fixture = rt
@@ -664,6 +679,7 @@ fn bench_command_arguments(c: &mut Criterion) {
             ("HOST", "api-prod.Example.com"),
             ("HOST_PATTERN", "{service}-{env}.example.com"),
             ("CHAIN", "helper"),
+            ("SUFFIX", ".example.com"),
         ] {
             rt.block_on(env.hook_point_env().create(
                 key,
@@ -682,8 +698,8 @@ fn bench_command_arguments(c: &mut Criterion) {
             "{case}: {result:?}"
         );
         assert_eq!(result.value_ref().as_str(), Some(expected), "{case}");
-        if case == "pipeline" {
-            group.bench_function("link_pipeline", |b| b.to_async(&rt).iter(link));
+        if matches!(case, "pipeline" | "replace_ignore_case") {
+            group.bench_function(format!("link_{case}"), |b| b.to_async(&rt).iter(link));
         }
         group.bench_function(case, |b| {
             b.to_async(&rt).iter(|| async {
