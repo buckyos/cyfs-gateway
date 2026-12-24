@@ -728,6 +728,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_json_map_read_only_update_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("route.json");
+        let write = |data: &str| std::fs::write(&path, data).unwrap();
+        let before = r#"{"nodes":[{"route":"before"}]}"#;
+        let after = r#"{"nodes":[{"route":"latest"}]}"#;
+        assert_eq!(before.len(), after.len());
+        write(before);
+        let map = JsonMap::open(format!("{}#/nodes/0", path.display()), true)
+            .await
+            .unwrap();
+        assert_eq!(map.get("route").await.unwrap().unwrap().to_string(), "before");
+
+        write(after);
+        assert_eq!(map.get("route").await.unwrap().unwrap().to_string(), "latest");
+        write("{");
+        assert!(map.get("route").await.is_err());
+        write(r#"{"nodes":[null]}"#);
+        assert!(map.contains_key("route").await.unwrap_err().contains("cannot find json_path"));
+        write(r#"{"nodes":[1]}"#);
+        assert!(map.len().await.unwrap_err().contains("not a JSON object"));
+        write("");
+        assert!(map.dump().await.unwrap().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert!(map.get("route").await.unwrap().is_none());
+
+        let replacement = dir.path().join("next");
+        std::fs::write(&replacement, after).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(map.get("route").await.unwrap().unwrap().to_string(), "latest");
+        std::fs::write(&replacement, before).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(map.get("route").await.unwrap().unwrap().to_string(), "before");
+    }
+
+    #[tokio::test]
+    async fn test_json_map_nested_values_are_independent() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), r#"{"app":{"port":80},"other":true}"#).unwrap();
+        for read_only in [false, true] {
+            let map = JsonMap::open(file.path().to_str().unwrap(), read_only)
+                .await
+                .unwrap();
+            let CollectionValue::Map(app) = map.get("app").await.unwrap().unwrap() else {
+                panic!("expected nested map");
+            };
+            app.remove("port").await.unwrap();
+            let CollectionValue::Map(fresh) = map.get("app").await.unwrap().unwrap() else {
+                panic!("expected nested map");
+            };
+            assert_eq!(fresh.get("port").await.unwrap().unwrap().to_string(), "80");
+            assert_eq!(map.len().await.unwrap(), 2);
+            assert!(map.contains_key("other").await.unwrap());
+            assert!(map.get("missing").await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_map_shared_file_selectors_follow_updates() {
+        use crate::{CollectionConfig, CollectionType, GlobalCollectionManager};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let write = |a: &str, b: &str| {
+            std::fs::write(file.path(), json!({"a":{"key":a}, "b":{"key":b}}).to_string()).unwrap();
+        };
+        let configs = || {
+            ["a", "b"]
+                .map(|name| CollectionConfig {
+                    name: name.to_string(),
+                    collection_type: CollectionType::JsonMap,
+                    file_path: Some(format!("{}#{name}", file.path().display())),
+                    only_read_file: true,
+                    data: None,
+                })
+                .into()
+        };
+        write("one", "two");
+        let mut manager = GlobalCollectionManager::create(configs()).await.unwrap();
+        for (left, right) in [("one", "two"), ("two", "one")] {
+            let a = manager.get_map("a").unwrap();
+            let b = manager.get_map("b").unwrap();
+            write(left, right);
+            let (av, bv) = tokio::join!(a.get("key"), b.get("key"));
+            assert_eq!(av.unwrap().unwrap().to_string(), left);
+            assert_eq!(bv.unwrap().unwrap().to_string(), right);
+            assert_eq!(a.dump().await.unwrap()[0].1.to_string(), left);
+            std::sync::Arc::get_mut(&mut manager)
+                .unwrap()
+                .update(configs())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn test_json_map_only_read_file_rejects_write_operations() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(br#"{"test": "value"}"#).unwrap();
