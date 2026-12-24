@@ -55,6 +55,8 @@ fn bench_fork_exec(
     exec: &ProcessChainLibExecutor,
     context: &str,
 ) {
+    let result = rt.block_on(exec.fork().execute_lib()).expect(context);
+    common::check_result(case, scale, result);
     group.bench_function(BenchmarkId::new(case, scale), |b| {
         b.to_async(rt).iter(|| async {
             let result = exec.fork().execute_lib().await.expect(context);
