@@ -4,6 +4,7 @@ use simplelog::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static LOGGER_INIT: Once = Once::new();
@@ -132,7 +133,10 @@ async fn test_call_external_namespace_scope_mismatch() -> Result<(), String> {
 
 // Exercises the external executor with fixed, mixed and allocating arguments.
 // The command mutates its input collections, so reuse across requests is visible.
-struct InspectArguments;
+#[derive(Default)]
+struct InspectArguments {
+    step: AtomicUsize,
+}
 
 #[async_trait::async_trait]
 impl ExternalCommand for InspectArguments {
@@ -149,6 +153,18 @@ impl ExternalCommand for InspectArguments {
         assert_eq!(args.len(), source.len());
         assert_eq!(args[0].as_str(), Some("inspect-args"));
         match args[1].as_str().unwrap() {
+            "step" => Ok(CommandResult::success_with_string(
+                self.step.fetch_add(1, Ordering::Relaxed).to_string(),
+            )),
+            "ordered" => {
+                assert_eq!(args[3].as_bool(), Some(true));
+                Ok(CommandResult::success_with_string(format!(
+                    "{}{}{}",
+                    args[2].as_str().unwrap(),
+                    args[4].as_str().unwrap(),
+                    args[5].as_str().unwrap()
+                )))
+            }
             "scalars" => {
                 assert_eq!(args[2].as_str(), Some("true"));
                 assert_eq!(args[3].as_bool(), Some(true));
@@ -184,8 +200,11 @@ impl ExternalCommand for InspectArguments {
 
 async fn argument_executor(script: &str) -> ProcessChainLibExecutor {
     let env = HookPointEnv::new("arguments", std::env::temp_dir());
-    env.register_external_command("inspect-args", Arc::new(Box::new(InspectArguments)))
-        .unwrap();
+    env.register_external_command(
+        "inspect-args",
+        Arc::new(Box::new(InspectArguments::default())),
+    )
+    .unwrap();
     let hook = HookPoint::new("arguments");
     let xml = format!(
         r#"<root><process_chain id="main"><block id="entry"><![CDATA[{script}]]></block></process_chain></root>"#
@@ -239,5 +258,18 @@ async fn cancelling_a_nested_argument_does_not_affect_later_forks() {
                 format!("prefix/{value}/end")
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn mixed_arguments_evaluate_once_in_source_order() {
+    // Each substitution advances a counter local to this linked library.
+    let exec = argument_executor(
+        r#"return --from lib $(inspect-args ordered $(inspect-args step) true $(append "[" $(inspect-args step) "/" $(inspect-args step) "]") $(inspect-args step));"#,
+    )
+    .await;
+    for expected in ["0[1/2]3", "4[5/6]7"] {
+        let result = exec.fork().execute_lib().await.unwrap();
+        assert_eq!(result.value(), expected);
     }
 }
