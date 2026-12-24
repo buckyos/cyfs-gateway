@@ -1,5 +1,6 @@
 //! Count allocations independently of timing benchmarks. Run on the current
 //! thread only, with fixtures, warmup, CSV output and runtime startup excluded.
+//! Pass `--check` (or `--test` for a smoke run) to check relative budgets.
 mod support;
 
 use cyfs_process_chain::{
@@ -17,6 +18,19 @@ struct Counts {
     realloc: u64,
     bytes: u64,
     largest: usize,
+}
+
+impl Counts {
+    // Use a control in the same process to absorb changes to the common
+    // interpreter cost. Allow one extra call per request for measurement noise.
+    fn check_budget(self, name: &str, control: Counts, runs: u32, extra: u64) {
+        let calls = self.alloc + self.realloc;
+        let limit = control.alloc + control.realloc + u64::from(runs) * extra;
+        assert!(
+            calls <= limit,
+            "{name} made {calls} allocator calls over {runs} requests, budget {limit}"
+        );
+    }
 }
 
 thread_local! {
@@ -113,19 +127,17 @@ impl ExternalCommand for CheckArgs {
 
 fn main() {
     log::set_max_level(log::LevelFilter::Off);
-    let runs = if std::env::args().any(|s| s == "--test") {
-        8
-    } else {
-        256
-    };
+    let smoke = std::env::args().any(|s| s == "--test");
+    let check = smoke || std::env::args().any(|s| s == "--check");
+    let runs = if smoke { 8 } else { 256 };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(run(runs));
+        .block_on(run(runs, check));
 }
 
-async fn run(runs: u32) {
+async fn run(runs: u32, check: bool) {
     let dir = tempfile::tempdir().unwrap();
     let env = support::environment(&dir).await;
     env.register_external_command("check-args", std::sync::Arc::new(Box::new(CheckArgs)))
@@ -163,7 +175,7 @@ async fn run(runs: u32) {
         var.evaluate_string(ctx).await.unwrap()
     })
     .await;
-    request("return_only", runs, &base).await;
+    let return_only = request("return_only", runs, &base).await;
     for (case, script, expected) in [
         (
             "static_args",
@@ -220,18 +232,29 @@ async fn run(runs: u32) {
         ),
     ] {
         let exec = support::link(&env, script, expected).await;
-        request(case, runs, &exec).await;
+        let counts = request(case, runs, &exec).await;
+        if check {
+            match case {
+                "forward" => counts.check_budget(case, return_only, runs, 1),
+                // A separate external command plus the same final return.
+                "static_args" => counts.check_budget(case, return_only, runs, 4),
+                _ => {}
+            }
+        }
     }
     for n in [1, 8, 32] {
-        for (case, pattern) in [
-            ("exact", "/api/node1/admin/dir/file"),
-            ("template", "/api/{node}/{plane}/**"),
-        ] {
+        let measure_pattern = async |case: &str, pattern: &str| {
             let script = format!(r#"match-path $PATH "{pattern}" || return --from lib "miss"; "#)
                 .repeat(n)
                 + r#"return --from lib "hit";"#;
             let exec = support::link(&env, &script, "hit").await;
-            request(&format!("{case}_{n}"), runs, &exec).await;
+            request(&format!("{case}_{n}"), runs, &exec).await
+        };
+        let exact = measure_pattern("exact", "/api/node1/admin/dir/file").await;
+        let template = measure_pattern("template", "/api/{node}/{plane}/**").await;
+        if check {
+            // The allowance is per request, independent of the number of rules.
+            template.check_budget(&format!("template_{n}"), exact, runs, 1);
         }
     }
 }

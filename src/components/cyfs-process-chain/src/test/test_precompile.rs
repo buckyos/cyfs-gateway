@@ -357,3 +357,21 @@ async fn nested_append_and_capture_state_are_isolated_between_forks() {
         result.unwrap();
     }
 }
+
+#[tokio::test]
+async fn literal_append_and_comparison_keep_lazy_candidates() {
+    let script = r#"
+        ne "1" 1 || return --from lib "type";
+        ne --loose "1" 1 && return --from lib "loose";
+        oneof $v "hit" $(strlen true) || return --from lib "miss";
+        return --from lib $(append "" "中" "文" "/tail");
+    "#;
+    let exec = link(script, CoercionPolicy::Strict).await;
+    // The second candidate fails in strict mode only when reached.
+    assert_eq!(
+        run(&exec, &[("v", "hit")]).await.unwrap().value(),
+        "中文/tail"
+    );
+    let err = run(&exec, &[("v", "other")]).await.unwrap_err();
+    assert!(err.contains("strict coercion"), "{err}");
+}
