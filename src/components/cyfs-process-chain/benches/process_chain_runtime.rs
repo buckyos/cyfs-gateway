@@ -591,7 +591,41 @@ fn bench_command_arguments(c: &mut Criterion) {
     let repeated = r#"match-path $PATH "/api/{node}/{plane}/**" || return --from lib "miss"; "#
         .repeat(8)
         + r#"return --from lib "hit";"#;
+    let mut expr = String::from("$HOST");
+    for _ in 0..8 {
+        expr = format!(r#"$(append "x" {expr})"#);
+    }
+    let nested = format!("return --from lib {expr};");
+    let many_lines = "eq 1 1;\n".repeat(8) + r#"return --from lib "hit";"#;
     for (case, script, expected) in [
+        ("return_only", r#"return --from lib "hit";"#, "hit"),
+        (
+            "flat_read",
+            r#"return --from lib $HOST;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "path_read",
+            r#"return --from lib $REQ.host;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "coalesce",
+            r#"return --from lib ${REQ?.absent ?? $HOST};"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "write_read",
+            r#"local h=$HOST; return --from lib $h;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "grouped",
+            r#"!(eq "a" "b") && return --from lib "hit";"#,
+            "hit",
+        ),
+        ("nested", nested.as_str(), "xxxxxxxxapi-prod.Example.com"),
+        ("many_lines", many_lines.as_str(), "hit"),
         (
             "path_hit",
             r#"match-path $PATH "/api/{node}/{plane}/**" && return --from lib "hit";"#,
@@ -721,6 +755,19 @@ fn bench_command_arguments(c: &mut Criterion) {
             ))
             .unwrap();
         }
+        if matches!(case, "path_read" | "coalesce") {
+            let req = cyfs_process_chain::MemoryMapCollection::new_ref();
+            rt.block_on(req.insert(
+                "host",
+                cyfs_process_chain::CollectionValue::String("api-prod.Example.com".into()),
+            ))
+            .unwrap();
+            rt.block_on(
+                env.hook_point_env()
+                    .create("REQ", cyfs_process_chain::CollectionValue::Map(req)),
+            )
+            .unwrap();
+        }
         let link = || async { env.link_hook_point(&fixture.hook_point).await.unwrap() };
         let linked = rt.block_on(link());
         let exec = linked.prepare_exec_lib(fixture.lib_id).unwrap();
@@ -732,6 +779,32 @@ fn bench_command_arguments(c: &mut Criterion) {
             "{case}: {result:?}"
         );
         assert_eq!(result.value_ref().as_str(), Some(expected), "{case}");
+        if case == "return_only" {
+            // Isolate the cost of the scope and argument from command dispatch.
+            let ctx = exec.context();
+            let arg = cyfs_process_chain::CommandArg::Var("HOST".into());
+            assert_eq!(
+                rt.block_on(arg.evaluate_string(ctx)).unwrap(),
+                "api-prod.Example.com"
+            );
+            group.bench_function("fork", |b| b.iter(|| criterion::black_box(exec.fork())));
+            group.bench_function("fork_block", |b| {
+                b.iter(|| criterion::black_box(ctx.fork_block()))
+            });
+            group.bench_function("fork_chain", |b| {
+                b.iter(|| criterion::black_box(ctx.fork_chain()))
+            });
+            group.bench_function("env_read", |b| {
+                b.to_async(&rt).iter(|| async {
+                    criterion::black_box(ctx.chain_env().get("HOST").await.unwrap().unwrap())
+                })
+            });
+            group.bench_function("arg_read", |b| {
+                b.to_async(&rt).iter(|| async {
+                    criterion::black_box(arg.evaluate_string(ctx).await.unwrap())
+                })
+            });
+        }
         if matches!(case, "pipeline" | "replace_ignore_case") {
             group.bench_function(format!("link_{case}"), |b| b.to_async(&rt).iter(link));
         }

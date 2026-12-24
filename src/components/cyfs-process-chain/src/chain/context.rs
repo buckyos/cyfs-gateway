@@ -383,4 +383,43 @@ mod tests {
             .expect("block lookup should not fail");
         assert!(block.is_none());
     }
+
+    #[tokio::test]
+    async fn cloned_managers_share_scope_but_forks_get_fresh_tracking() -> Result<(), String> {
+        use crate::{CollectionValue, MissingVarPolicy};
+
+        let ctx = build_context().await?;
+        let clone = ctx.clone();
+        let value = |s: &str| CollectionValue::String(s.to_owned());
+        ctx.env().set_missing_var_policy(MissingVarPolicy::Strict);
+        ctx.global_env().create("key", value("global")).await?;
+        ctx.chain_env().create("key", value("chain")).await?;
+        clone
+            .env()
+            .create("key", value("block"), EnvLevel::Block)
+            .await?;
+        assert!(Arc::ptr_eq(ctx.env().get_block(), clone.env().get_block()));
+        let block = ctx.fork_block();
+        let chain = ctx.fork_chain();
+        for (context, expected) in [
+            (&ctx, "block"),
+            (&clone, "block"),
+            (&block, "chain"),
+            (&chain, "global"),
+        ] {
+            assert_eq!(
+                context.env().get("key", None).await?.unwrap().as_str(),
+                Some(expected)
+            );
+            assert_eq!(context.env().missing_var_policy(), MissingVarPolicy::Strict);
+        }
+        block
+            .env()
+            .set_missing_var_policy(MissingVarPolicy::Lenient);
+        assert_eq!(ctx.env().missing_var_policy(), MissingVarPolicy::Strict);
+        assert_eq!(ctx.env().var_level_entry("key"), Some(EnvLevel::Block));
+        assert_eq!(block.env().var_level_entry("key"), None);
+        assert_eq!(chain.env().var_level_entry("key"), None);
+        Ok(())
+    }
 }

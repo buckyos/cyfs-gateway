@@ -148,11 +148,30 @@ async fn run(runs: u32, check: bool) {
     let args = [CommandArg::Literal("forward".into()), arg.clone()];
     let var = CommandArg::Var("TARGET".into());
 
+    let req = cyfs_process_chain::MemoryMapCollection::new_ref();
+    req.insert(
+        "host",
+        CollectionValue::String("api-prod.Example.com".into()),
+    )
+    .await
+    .unwrap();
+    env.hook_point_env()
+        .create("REQ", CollectionValue::Map(req))
+        .await
+        .unwrap();
+    assert_eq!(
+        var.evaluate_string(ctx).await.unwrap(),
+        "tcp:///127.0.0.1:31000"
+    );
+
     // These are outer future sizes, not sizes of heap objects behind boxes.
     eprintln!(
-        "future_bytes execute_lib={} evaluate_string={}",
+        "future_bytes execute_lib={} evaluate_string={} env_get={} manager_get={} evaluate_list={}",
         size_of_val(&base.fork().execute_lib()),
-        size_of_val(&arg.evaluate_string(ctx))
+        size_of_val(&arg.evaluate_string(ctx)),
+        size_of_val(&ctx.chain_env().get("TARGET")),
+        size_of_val(&ctx.env().get("TARGET", None)),
+        size_of_val(&CommandArg::evaluate_list(&args, ctx))
     );
     println!("case,runs,alloc_per_op,realloc_per_op,requested_bytes_per_op,max_request_bytes");
     let control = measure("control", runs, async || black_box(1)).await;
@@ -163,6 +182,29 @@ async fn run(runs: u32, check: bool) {
     );
     measure("fork", runs, async || base.fork()).await;
     measure("fork_block", runs, async || ctx.fork_block()).await;
+    measure("fork_chain", runs, async || ctx.fork_chain()).await;
+    measure("fork_with_inputs", runs, async || {
+        let fork = base.fork();
+        fork.global_env()
+            .create("HOST", CollectionValue::String("example.com".into()))
+            .await
+            .unwrap();
+        fork.global_env()
+            .create("PATH", CollectionValue::String("/a/b".into()))
+            .await
+            .unwrap();
+        fork
+    })
+    .await;
+    for (name, scope, key) in [
+        ("env_direct", base.hook_point_env().unwrap(), "TARGET"),
+        ("env_parent", ctx.chain_env(), "TARGET"),
+        ("env_missing", ctx.chain_env(), "ABSENT"),
+    ] {
+        let value = scope.get(key).await.unwrap();
+        assert_eq!(value.is_none(), key == "ABSENT");
+        measure(name, runs, async || scope.get(key).await.unwrap()).await;
+    }
     measure("literal_owned", runs, async || {
         arg.evaluate_string(ctx).await.unwrap()
     })
@@ -176,7 +218,40 @@ async fn run(runs: u32, check: bool) {
     })
     .await;
     let return_only = request("return_only", runs, &base).await;
+    let mut expr = String::from("$HOST");
+    for _ in 0..8 {
+        expr = format!(r#"$(append "x" {expr})"#);
+    }
+    let nested = format!("return --from lib {expr};");
+    let many_lines = "eq 1 1;\n".repeat(8) + r#"return --from lib "hit";"#;
     for (case, script, expected) in [
+        (
+            "flat_read",
+            r#"return --from lib $HOST;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "path_read",
+            r#"return --from lib $REQ.host;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "coalesce",
+            r#"return --from lib ${REQ?.absent ?? $HOST};"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "write_read",
+            r#"local h=$HOST; return --from lib $h;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "grouped",
+            r#"!(eq "a" "b") && return --from lib "hit";"#,
+            "hit",
+        ),
+        ("nested", nested.as_str(), "xxxxxxxxapi-prod.Example.com"),
+        ("many_lines", many_lines.as_str(), "hit"),
         (
             "static_args",
             r#"check-args "api-prod.Example.com" true && return --from lib "hit";"#,
