@@ -1,3 +1,4 @@
+use super::helper::PreparedString;
 use super::template::{TemplateArg, TemplateMatcher};
 use super::types::*;
 use crate::block::{CommandArg, CommandArgEvaluator, CommandArgs};
@@ -833,7 +834,7 @@ impl CommandParser for StringReplaceCommandParser {
 pub struct StringReplaceCommand {
     ignore_case: bool,
     key: CommandArg,
-    match_text: CommandArg,
+    match_text: PreparedString<Regex>,
     new_text: CommandArg,
 }
 
@@ -847,19 +848,18 @@ impl StringReplaceCommand {
         Self {
             ignore_case,
             key,
-            match_text,
+            match_text: if ignore_case {
+                PreparedString::new(match_text, Self::compile_literal)
+            } else {
+                PreparedString::Runtime(match_text)
+            },
             new_text,
         }
     }
 
-    fn replace_case_insensitive(text: &str, match_text: &str, new_text: &str) -> String {
-        let pattern = format!(r"(?i){}", regex::escape(match_text));
-        let re = Regex::new(&pattern).unwrap();
-        re.replace_all(text, new_text).into_owned()
-    }
-
-    fn replace_case_sensitive(text: &str, match_text: &str, new_text: &str) -> String {
-        text.replace(match_text, new_text)
+    fn compile_literal(text: &str) -> Result<Regex, String> {
+        Regex::new(&format!(r"(?i){}", regex::escape(text)))
+            .map_err(|err| format!("Failed to compile replace pattern: {}", err))
     }
 }
 
@@ -868,22 +868,24 @@ impl CommandExecutor for StringReplaceCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         // Evaluate the key, match_text, and new_text arguments
         let key_value = self.key.evaluate_string(context).await?;
-        let match_text = self.match_text.evaluate_string(context).await?;
+        let needle = self.match_text.evaluate(context).await?;
         let new_text = self.new_text.evaluate_string(context).await?;
+        let match_text = needle.text.as_ref();
 
         let rewritten = if self.ignore_case {
+            // Keep the original Unicode lowercase test. Regex case folding
+            // alone does not always give the same success status.
             if key_value
                 .to_lowercase()
                 .contains(&match_text.to_lowercase())
             {
-                let rewritten = Self::replace_case_insensitive(&key_value, &match_text, &new_text);
-                Some(rewritten)
+                let re = needle.parse_or_borrow(Self::compile_literal)?;
+                Some(re.replace_all(&key_value, new_text.as_str()).into_owned())
             } else {
                 None
             }
-        } else if key_value.contains(&match_text) {
-            let rewritten = Self::replace_case_sensitive(&key_value, &match_text, &new_text);
-            Some(rewritten)
+        } else if key_value.contains(match_text) {
+            Some(key_value.replace(match_text, &new_text))
         } else {
             None
         };
