@@ -1,6 +1,7 @@
 use super::external::EnvExternalManager;
 use crate::collection::*;
-use std::{str::FromStr, sync::Arc};
+use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 
 use log::{Level, log};
 
@@ -39,7 +40,9 @@ pub type EnvRef = Arc<Env>;
 
 pub struct Env {
     level: EnvLevel,
-    values: MapCollectionRef,
+    // Most chain and block scopes never get a local binding. The EnvRef
+    // already shares this store, so no separate Arc<Box<dyn ...>> is needed.
+    values: OnceLock<MemoryMapCollection>,
     parent: Option<EnvRef>,
     external: EnvExternalManager,
     debug_level: Level,
@@ -47,14 +50,11 @@ pub struct Env {
 
 impl Env {
     pub fn new(level: EnvLevel, parent: Option<EnvRef>) -> Self {
-        let values = MemoryMapCollection::new();
-        let values = Arc::new(Box::new(values) as Box<dyn MapCollection>);
-        let external = EnvExternalManager::new();
         Self {
             level,
-            values,
+            values: OnceLock::new(),
             parent,
-            external,
+            external: EnvExternalManager::new(),
             debug_level: Level::Debug,
         }
     }
@@ -84,46 +84,43 @@ impl Env {
     /// This will first check the local environment, then the external environment if set, and will not check parent environment.
     /// If the key does not exist in the local environment or external environment, it will return false.
     pub async fn contains(&self, key: &str) -> Result<bool, String> {
-        // First check local values
-        if self.values.contains_key(key).await? {
+        if self.contains_local(key).await? {
             return Ok(true);
         }
-
-        // If there is no external environment, return false directly
-        if !self.external.has_external() {
-            return Ok(false);
+        if self.external.has_external() {
+            return self.external.contains(key).await;
         }
-
-        // If external environment is set, check it
-        if self.external.contains(key).await? {
-            return Ok(true);
-        }
-
-        // Should not check parent environment here, as this is a top-level check
-        // If the key does not exist in the local environment or external environment, return false
-
         Ok(false)
+    }
+
+    async fn contains_local(&self, key: &str) -> Result<bool, String> {
+        match self.values.get() {
+            Some(values) => values.contains_key(key).await,
+            None => Ok(false),
+        }
+    }
+
+    fn writable_values(&self) -> &MemoryMapCollection {
+        self.values.get_or_init(MemoryMapCollection::new)
     }
 
     /// Register the environment to the given variable visitor manager.
     /// The key must not already exist in the environment.
     pub async fn create(&self, key: &str, value: CollectionValue) -> Result<bool, String> {
-        let ret = self.values.insert_new(key, value.clone()).await?;
-        let log_level = self.log_level();
-        if ret {
-            log!(
-                log_level,
-                "Created variable '{}' with value: {}",
-                key,
-                value
-            );
-        } else {
-            log!(
-                log_level,
-                "Replacing existing variable '{}' with value: {}",
-                key,
-                value
-            );
+        let level = self.log_level();
+        let logged = log::log_enabled!(level).then(|| value.clone());
+        let ret = self.writable_values().insert_new(key, value).await?;
+        if let Some(value) = logged {
+            if ret {
+                log!(level, "Created variable '{}' with value: {}", key, value);
+            } else {
+                log!(
+                    level,
+                    "Variable '{}' already exists, skipped value: {}",
+                    key,
+                    value
+                );
+            }
         }
 
         Ok(ret)
@@ -134,14 +131,7 @@ impl Env {
         key: &str,
         value: CollectionValue,
     ) -> Result<Option<CollectionValue>, String> {
-        // If there is no external environment, set in local environment directly
-        if !self.external.has_external() {
-            return self.values.insert(key, value).await;
-        }
-
-        if self.values.contains_key(key).await? {
-            return self.values.insert(key, value).await;
-        } else {
+        if self.external.has_external() && !self.contains_local(key).await? {
             // Try to set in external environment if it exists
             let (handled, old_value) = self.external.set(key, &value).await?;
             if handled {
@@ -156,13 +146,15 @@ impl Env {
         }
 
         // If the key does not exist in the local environment or external environment, set in the local environment
-        self.values.insert(key, value).await
+        self.writable_values().insert(key, value).await
     }
 
     #[async_recursion::async_recursion]
     pub async fn get(&self, key: &str) -> Result<Option<CollectionValue>, String> {
         // First check local values
-        if let Some(value) = self.values.get(key).await? {
+        if let Some(values) = self.values.get()
+            && let Some(value) = values.get(key).await?
+        {
             return Ok(Some(value));
         }
 
@@ -184,7 +176,9 @@ impl Env {
 
     pub async fn remove(&self, key: &str) -> Result<Option<CollectionValue>, String> {
         let log_level = self.log_level();
-        if let Some(value) = self.values.remove(key).await? {
+        if let Some(values) = self.values.get()
+            && let Some(value) = values.remove(key).await?
+        {
             log!(
                 log_level,
                 "Removed variable '{}' with value: {}",
@@ -214,8 +208,10 @@ impl Env {
     }
 
     pub async fn flush(&self) -> Result<(), String> {
-        // Flush the current environment's values
-        self.values.flush().await
+        if let Some(values) = self.values.get() {
+            values.flush().await?;
+        }
+        Ok(())
     }
 }
 

@@ -4,7 +4,7 @@ use super::env::{Env, EnvLevel, EnvRef};
 use super::external::EnvExternalRef;
 use crate::collection::*;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 enum PathCollection {
     Root(EnvRef),
@@ -208,11 +208,16 @@ impl Default for ExecutionPolicy {
 pub struct EnvManager {
     global: EnvRef,
     chain: EnvRef,
-    block: EnvRef,
+    scope: Arc<ScopeState>,
+}
 
-    // Tracking variables current level
-    var_level_tracker: Arc<RwLock<HashMap<String, EnvLevel>>>,
-    policy: Arc<RwLock<ExecutionPolicy>>,
+// Cloning an EnvManager shares all three fields, even before the first
+// access to a block variable. Forks get a fresh ScopeState.
+#[derive(Default)]
+struct ScopeState {
+    block: OnceLock<EnvRef>,
+    var_level_tracker: RwLock<HashMap<String, EnvLevel>>,
+    policy: RwLock<ExecutionPolicy>,
 }
 
 impl EnvManager {
@@ -224,13 +229,12 @@ impl EnvManager {
     }
 
     pub fn get_log_level(&self) -> Level {
-        let global_level = self.global.log_level();
-        let chain_level = self.chain.log_level();
-        let block_level = self.block.log_level();
-
-        // Return the highest level among the three
-        // Level ordering: Trace < Debug < Info < Warn < Error
-        global_level.max(chain_level).max(block_level)
+        let level = self.global.log_level().max(self.chain.log_level());
+        // Looking up the log level must not create a block scope.
+        match self.scope.block.get() {
+            Some(block) => level.max(block.log_level()),
+            None => level,
+        }
     }
 
     pub fn new(global_env: EnvRef, chain_env: EnvRef) -> Self {
@@ -243,25 +247,19 @@ impl EnvManager {
             "Chain environment must be at chain level"
         );
 
-        let block = Arc::new(Env::new(EnvLevel::Block, Some(chain_env.clone())));
-        let var_level_tracker = Arc::new(RwLock::new(HashMap::new()));
-        let policy = Arc::new(RwLock::new(ExecutionPolicy::default()));
-
         Self {
             global: global_env,
             chain: chain_env,
-            block,
-            var_level_tracker,
-            policy,
+            scope: Arc::new(ScopeState::default()),
         }
     }
 
     pub fn policy(&self) -> ExecutionPolicy {
-        *self.policy.read().unwrap()
+        *self.scope.policy.read().unwrap()
     }
 
     pub fn set_policy(&self, policy: ExecutionPolicy) {
-        let mut guard = self.policy.write().unwrap();
+        let mut guard = self.scope.policy.write().unwrap();
         if *guard != policy {
             log!(
                 self.get_log_level(),
@@ -333,7 +331,7 @@ impl EnvManager {
         match level {
             EnvLevel::Global => &self.global,
             EnvLevel::Chain => &self.chain,
-            EnvLevel::Block => &self.block,
+            EnvLevel::Block => self.get_block(),
         }
     }
 
@@ -502,7 +500,7 @@ impl EnvManager {
     }
 
     fn get_var_level_for_root(&self, key: &str) -> EnvLevel {
-        let tracker = self.var_level_tracker.read().unwrap();
+        let tracker = self.scope.var_level_tracker.read().unwrap();
         tracker.get(key).cloned().unwrap_or_default()
     }
 
@@ -518,7 +516,7 @@ impl EnvManager {
     // Get the exact tracked level entry for a variable.
     // Returns None when there is no tracker entry (different from get_var_level defaulting).
     fn var_level_entry_for_root(&self, key: &str) -> Option<EnvLevel> {
-        let tracker = self.var_level_tracker.read().unwrap();
+        let tracker = self.scope.var_level_tracker.read().unwrap();
         tracker.get(key).cloned()
     }
 
@@ -534,7 +532,7 @@ impl EnvManager {
     // Restore tracked level entry precisely.
     // Some(level) => set entry, None => remove entry.
     fn restore_var_level_entry_for_root(&self, key: &str, level: Option<EnvLevel>) {
-        let mut tracker = self.var_level_tracker.write().unwrap();
+        let mut tracker = self.scope.var_level_tracker.write().unwrap();
         match level {
             Some(level) => {
                 let prev = tracker.insert(key.to_string(), level);
@@ -574,7 +572,7 @@ impl EnvManager {
 
     fn change_var_level_for_root(&self, key: &str, level: Option<EnvLevel>) {
         let level = level.unwrap_or_default();
-        let mut tracker = self.var_level_tracker.write().unwrap();
+        let mut tracker = self.scope.var_level_tracker.write().unwrap();
         match tracker.entry(key.to_string()) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 if entry.get() != &level {
@@ -668,7 +666,9 @@ impl EnvManager {
     }
 
     pub fn get_block(&self) -> &EnvRef {
-        &self.block
+        self.scope
+            .block
+            .get_or_init(|| self.chain.create_child_env(EnvLevel::Block))
     }
 
     pub async fn create(
