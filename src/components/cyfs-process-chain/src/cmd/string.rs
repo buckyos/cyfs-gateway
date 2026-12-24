@@ -995,20 +995,51 @@ impl CommandParser for StringAppendCommandParser {
 }
 
 pub struct StringAppendCommand {
+    prefix: String,
+    literal_bytes: usize,
     params: Vec<CommandArg>,
 }
 
 impl StringAppendCommand {
     pub fn new(params: Vec<CommandArg>) -> Self {
-        Self { params }
+        // Defer allocating the output until we know the first dynamic length.
+        // A fully literal append only needs a copy of the prepared prefix.
+        let mut prefix = String::new();
+        let mut params = params.into_iter().peekable();
+        while let Some(text) = params.peek().and_then(CommandArg::literal_text) {
+            prefix.push_str(text);
+            params.next();
+        }
+        let params: Vec<_> = params.collect();
+        let literal_bytes = prefix.len()
+            + params
+                .iter()
+                .filter_map(CommandArg::literal_text)
+                .map(str::len)
+                .sum::<usize>();
+        Self {
+            prefix,
+            literal_bytes,
+            params,
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl CommandExecutor for StringAppendCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
-        let mut result = String::new();
-        for arg in &self.params {
+        let Some((first, rest)) = self.params.split_first() else {
+            return Ok(CommandResult::success_with_string(self.prefix.clone()));
+        };
+        let mut result = {
+            let value = first.evaluate(context).await?;
+            let text = value.treat_as_str();
+            let mut result = String::with_capacity(self.literal_bytes + text.len());
+            result.push_str(&self.prefix);
+            result.push_str(text);
+            result
+        };
+        for arg in rest {
             if let Some(text) = arg.literal_text() {
                 result.push_str(text);
             } else {
