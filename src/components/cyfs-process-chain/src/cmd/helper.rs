@@ -1,5 +1,6 @@
 use crate::block::{CommandArg, CommandArgs};
 use crate::chain::Context;
+use crate::collection::CollectionValue;
 use std::borrow::Cow;
 
 /// One argument belonging to a linked command. Typed literals still need the
@@ -50,6 +51,29 @@ impl<T> PreparedString<T> {
                 parsed: None,
             },
         })
+    }
+}
+
+/// Keep typed equality and lazy candidate evaluation while allowing the
+/// comparison commands to borrow constant operands directly.
+pub(super) enum ComparisonOperand {
+    Fixed(CollectionValue),
+    Dynamic(CommandArg),
+}
+
+impl ComparisonOperand {
+    pub fn new(arg: &CommandArg) -> Self {
+        match arg.literal_value() {
+            Some(value) => Self::Fixed(value),
+            None => Self::Dynamic(arg.clone()),
+        }
+    }
+
+    pub async fn evaluate(&self, context: &Context) -> Result<Cow<'_, CollectionValue>, String> {
+        match self {
+            Self::Fixed(value) => Ok(Cow::Borrowed(value)),
+            Self::Dynamic(arg) => arg.evaluate(context).await.map(Cow::Owned),
+        }
     }
 }
 

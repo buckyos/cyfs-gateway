@@ -354,8 +354,11 @@ impl CommandArgEvaluator {
     ) -> Result<Vec<CollectionValue>, String> {
         let mut results = Vec::with_capacity(args.len());
         for arg in args {
-            let ret = Self::evaluate(arg, context).await?;
-            results.push(ret);
+            // Mixed lists still evaluate dynamic arguments left to right.
+            results.push(match arg.literal_value() {
+                Some(value) => value,
+                None => Self::evaluate(arg, context).await?,
+            });
         }
         Ok(results)
     }

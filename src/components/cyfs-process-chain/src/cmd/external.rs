@@ -235,14 +235,21 @@ pub struct ExternalCommandExecutor {
     name: String,
     command: ExternalCommandRef,
     args: CommandArgs,
+    fixed_values: Option<Box<[CollectionValue]>>,
 }
 
 impl ExternalCommandExecutor {
     pub fn new(name: String, command: ExternalCommandRef, args: CommandArgs) -> Self {
+        let fixed_values = if args.is_literal() {
+            args.iter().map(CommandArg::literal_value).collect()
+        } else {
+            None
+        };
         Self {
             name,
             command,
             args,
+            fixed_values,
         }
     }
 }
@@ -250,18 +257,24 @@ impl ExternalCommandExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for ExternalCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let args = CommandArg::evaluate_list(&self.args, context)
-            .await
-            .map_err(|e| {
-                let msg = format!("Failed to evaluate command arguments: {}", e);
-                error!("{}", msg);
-                msg
-            })?;
+        let evaluated;
+        let args = if let Some(fixed) = &self.fixed_values {
+            fixed.as_ref()
+        } else {
+            evaluated = CommandArg::evaluate_list(&self.args, context)
+                .await
+                .map_err(|e| {
+                    let msg = format!("Failed to evaluate command arguments: {}", e);
+                    error!("{}", msg);
+                    msg
+                })?;
+            &evaluated
+        };
 
         // Execute the command with the provided arguments
         let ret = self
             .command
-            .exec(context, &args, &self.args)
+            .exec(context, args, &self.args)
             .await
             .map_err(|e| {
                 let msg = format!("Failed to execute external command: {}", e);

@@ -3,6 +3,7 @@ use crate::chain::CoercionPolicy;
 use crate::chain::Context;
 use crate::cmd::*;
 use crate::collection::{CollectionValue, NumberValue};
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Deref;
 use std::str::FromStr;
@@ -227,6 +228,32 @@ impl CommandArg {
         )
     }
 
+    // Unlike as_literal_str, never treat the source spelling of a typed
+    // literal as a string. Its conversion depends on the caller's policy.
+    pub(crate) fn literal_text(&self) -> Option<&str> {
+        match self {
+            Self::Literal(text) | Self::StringLiteral(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    // Only immutable scalar values are safe to share between request forks.
+    pub(crate) fn literal_value(&self) -> Option<CollectionValue> {
+        match self {
+            Self::Literal(text) | Self::StringLiteral(text) => {
+                Some(CollectionValue::String(text.clone()))
+            }
+            Self::TypedLiteral(
+                _,
+                value @ (CollectionValue::String(_)
+                | CollectionValue::Number(_)
+                | CollectionValue::Bool(_)
+                | CollectionValue::Null),
+            ) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
     pub fn as_literal_str(&self) -> Option<&str> {
         match self {
             CommandArg::Literal(s)
@@ -282,6 +309,15 @@ impl CommandArg {
 
     pub async fn evaluate(&self, context: &Context) -> Result<CollectionValue, String> {
         CommandArgEvaluator::evaluate(self, context).await
+    }
+
+    /// Borrow from the linked script only. A dynamic value must not keep an
+    /// environment or collection lock alive while the next argument runs.
+    pub(crate) async fn evaluate_str(&self, context: &Context) -> Result<Cow<'_, str>, String> {
+        match self.literal_text() {
+            Some(text) => Ok(Cow::Borrowed(text)),
+            None => self.evaluate_string(context).await.map(Cow::Owned),
+        }
     }
 
     pub async fn evaluate_string(&self, context: &Context) -> Result<String, String> {
