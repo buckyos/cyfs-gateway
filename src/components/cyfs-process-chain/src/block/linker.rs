@@ -7,6 +7,8 @@ use super::types::{
 use crate::chain::{Context, MissingVarPolicy, ParserContextRef};
 use crate::cmd::CommandParserFactory;
 use crate::collection::{CollectionValue, MemoryListCollection, MemoryMapCollection};
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 pub struct BlockCommandLinker {
     context: ParserContextRef,
@@ -19,14 +21,35 @@ impl BlockCommandLinker {
     }
 
     pub async fn link(&self, block: &mut Block) -> Result<(), String> {
+        self.link_with_paths(block, &mut LinkedVarPaths::default())
+    }
+
+    pub(crate) fn link_with_paths(
+        &self,
+        block: &mut Block,
+        paths: &mut LinkedVarPaths,
+    ) -> Result<(), String> {
+        let mut pass = LinkPass {
+            context: &self.context,
+            parser: &self.parser,
+            paths,
+        };
         for line in &mut block.lines {
-            self.link_line(line)?;
+            pass.link_line(line)?;
         }
 
         Ok(())
     }
+}
 
-    fn link_line(&self, line: &mut Line) -> Result<(), String> {
+struct LinkPass<'a> {
+    context: &'a ParserContextRef,
+    parser: &'a CommandParserFactory,
+    paths: &'a mut LinkedVarPaths,
+}
+
+impl LinkPass<'_> {
+    fn link_line(&mut self, line: &mut Line) -> Result<(), String> {
         for statement in &mut line.statements {
             self.link_statement(statement)?;
         }
@@ -34,7 +57,7 @@ impl BlockCommandLinker {
         Ok(())
     }
 
-    fn link_statement(&self, statement: &mut Statement) -> Result<(), String> {
+    fn link_statement(&mut self, statement: &mut Statement) -> Result<(), String> {
         if let Some(if_statement) = statement.if_statement.as_mut() {
             self.link_if_statement(if_statement)?;
             return Ok(());
@@ -60,7 +83,7 @@ impl BlockCommandLinker {
         Ok(())
     }
 
-    fn link_if_statement(&self, if_statement: &mut IfStatement) -> Result<(), String> {
+    fn link_if_statement(&mut self, if_statement: &mut IfStatement) -> Result<(), String> {
         for branch in &mut if_statement.branches {
             for (_, expr, _) in &mut branch.condition {
                 self.link_expression(expr)?;
@@ -79,11 +102,9 @@ impl BlockCommandLinker {
         Ok(())
     }
 
-    fn link_case_statement(&self, case_statement: &mut CaseStatement) -> Result<(), String> {
-        if let Some(subject) = case_statement.subject.as_mut()
-            && let Some(exp) = subject.as_command_substitution_mut()
-        {
-            self.link_expression(exp)?;
+    fn link_case_statement(&mut self, case_statement: &mut CaseStatement) -> Result<(), String> {
+        if let Some(subject) = case_statement.subject.as_mut() {
+            self.link_arg(subject)?;
         }
 
         for branch in &mut case_statement.branches {
@@ -104,10 +125,8 @@ impl BlockCommandLinker {
         Ok(())
     }
 
-    fn link_for_statement(&self, for_statement: &mut ForStatement) -> Result<(), String> {
-        if let Some(exp) = for_statement.iterable.as_command_substitution_mut() {
-            self.link_expression(exp)?;
-        }
+    fn link_for_statement(&mut self, for_statement: &mut ForStatement) -> Result<(), String> {
+        self.link_arg(&mut for_statement.iterable)?;
 
         for line in &mut for_statement.lines {
             self.link_line(line)?;
@@ -117,7 +136,7 @@ impl BlockCommandLinker {
     }
 
     fn link_match_result_statement(
-        &self,
+        &mut self,
         match_result_statement: &mut MatchResultStatement,
     ) -> Result<(), String> {
         self.link_expression(match_result_statement.command.as_mut())?;
@@ -143,7 +162,7 @@ impl BlockCommandLinker {
         Ok(())
     }
 
-    fn link_expression(&self, expr: &mut Expression) -> Result<(), String> {
+    fn link_expression(&mut self, expr: &mut Expression) -> Result<(), String> {
         match expr {
             Expression::Command(cmd) => {
                 self.link_command(cmd)?;
@@ -159,7 +178,16 @@ impl BlockCommandLinker {
         Ok(())
     }
 
-    fn link_command(&self, cmd: &mut CommandItem) -> Result<(), String> {
+    fn link_arg(&mut self, arg: &mut CommandArg) -> Result<(), String> {
+        match arg {
+            CommandArg::Var(var) => self.paths.prepare(var),
+            CommandArg::CommandSubstitution(expr) => self.link_expression(expr)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn link_command(&mut self, cmd: &mut CommandItem) -> Result<(), String> {
         // debug!("Linking command: {:?}", cmd.command);
         let mut parser = self.parser.get_parser(&cmd.command.name);
         if self
@@ -196,21 +224,12 @@ impl BlockCommandLinker {
             }
         }
 
-        // Recursively link the command arguments
-        for arg in &mut cmd.command.args.iter_mut() {
-            match arg.as_command_substitution_mut() {
-                Some(exp) => {
-                    // If it's a command substitution, we need to link it as well
-                    self.link_expression(exp)?;
-                }
-                None => {
-                    continue; // Literal or variable, no translation needed
-                }
-            }
+        for arg in cmd.command.args.iter_mut() {
+            self.link_arg(arg)?;
         }
 
         let parser = parser.unwrap();
-        match parser.parse_origin(&self.context, &cmd.command.args) {
+        match parser.parse_origin(self.context, &cmd.command.args) {
             Ok(executor) => {
                 // debug!("Command linked: {:?}", cmd.command);
                 cmd.executor = Some(executor);
@@ -275,6 +294,38 @@ impl CommandExecutor for DelayedCommandExecutor {
 }
 
 */
+
+// Owned by one linked manager. Cache only the syntax, never an environment or a value.
+#[derive(Default)]
+pub(crate) struct LinkedVarPaths(HashMap<String, Box<[VarPathAccessSegment]>>);
+
+impl LinkedVarPaths {
+    fn get_or_parse(&self, var: &str) -> Result<Cow<'_, [VarPathAccessSegment]>, String> {
+        match self.0.get(var) {
+            Some(path) => Ok(Cow::Borrowed(path)),
+            None => CommandArgEvaluator::parse_var_path(var).map(Cow::Owned),
+        }
+    }
+
+    fn prepare(&mut self, var: &str) {
+        // Plain dotted paths are unambiguous. Keep optional, escaped, indexed and
+        // dynamic expressions lazy, including errors in unreachable branches.
+        if !var.contains('.')
+            || self.0.contains_key(var)
+            || !var.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        {
+            return;
+        }
+        if let Ok(segments) = CommandArgEvaluator::parse_var_path(var) {
+            self.0.insert(var.to_owned(), segments.into_boxed_slice());
+        }
+    }
+}
 
 pub struct CommandArgEvaluator {}
 
@@ -617,7 +668,7 @@ impl CommandArgEvaluator {
         Ok(segments)
     }
 
-    fn normalize_segment_list(segments: &[String]) -> String {
+    fn normalize_segment_list(segments: &[Cow<'_, str>]) -> String {
         segments
             .iter()
             .map(|segment| Self::escape_path_segment(segment))
@@ -636,22 +687,23 @@ impl CommandArgEvaluator {
         })
     }
 
-    #[async_recursion::async_recursion]
-    async fn resolve_segment_key(
-        segment: &VarPathSegment,
+    async fn resolve_segment_key<'a>(
+        segment: &'a VarPathSegment,
         current_var_path: &str,
         context: &Context,
-    ) -> Result<String, String> {
-        let policy = context.env().policy();
+    ) -> Result<Cow<'a, str>, String> {
         match segment {
-            VarPathSegment::Static(value) => Ok(value.clone()),
+            VarPathSegment::Static(value) => Ok(Cow::Borrowed(value)),
             VarPathSegment::Dynamic(expr) => {
+                let policy = context.env().policy();
                 let resolved = Self::evaluate_var_expression(expr, context).await?;
                 match resolved {
-                    VarEvalResult::Value(value) => value.try_as_str().map(|v| v.to_string()),
+                    VarEvalResult::Value(value) => {
+                        value.try_as_str().map(|v| Cow::Owned(v.to_string()))
+                    }
                     VarEvalResult::Missing { key, explicit } => {
                         if explicit || policy.missing_var == MissingVarPolicy::Lenient {
-                            Ok(String::new())
+                            Ok(Cow::Borrowed(""))
                         } else {
                             let missing_key = if key.is_empty() {
                                 expr.to_string()
@@ -791,9 +843,20 @@ impl CommandArgEvaluator {
         Self::evaluate_var_expression(expr, context).await
     }
 
-    #[async_recursion::async_recursion]
     async fn evaluate_var_path(var: &str, context: &Context) -> Result<VarEvalResult, String> {
-        let parsed = Self::parse_var_path(var)?;
+        if !var.contains(['.', '[', '\\']) {
+            return Ok(match context.env().get(var, None).await? {
+                Some(value) => VarEvalResult::Value(value),
+                None => VarEvalResult::Missing {
+                    key: var.to_string(),
+                    explicit: false,
+                },
+            });
+        }
+        let parsed = context
+            .process_chain_manager()
+            .var_paths
+            .get_or_parse(var)?;
         let mut resolved_segments = Vec::with_capacity(parsed.len());
 
         let first = parsed.first().ok_or_else(|| {
@@ -852,7 +915,7 @@ impl CommandArgEvaluator {
                 Some(CollectionValue::Set(set)) => {
                     if is_last {
                         if set.contains(&segment_key).await? {
-                            Some(CollectionValue::String(segment_key.clone()))
+                            Some(CollectionValue::String(segment_key.to_string()))
                         } else {
                             None
                         }
@@ -931,7 +994,9 @@ impl CommandArgEvaluator {
             return Err(msg);
         }
 
-        if let Some(index) = Self::find_top_level_coalesce(var) {
+        if var.contains("??")
+            && let Some(index) = Self::find_top_level_coalesce(var)
+        {
             let lhs = var[..index].trim();
             let rhs = var[index + 2..].trim();
             if lhs.is_empty() || rhs.is_empty() {
@@ -1015,5 +1080,36 @@ impl CommandArgEvaluator {
 
         debug!("Evaluated command arg: {:?}, result: {:?}", arg, ret);
         Ok(ret)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_paths_only_reuse_static_syntax() {
+        let mut paths = LinkedVarPaths::default();
+        for var in [
+            "REQ.ext.host",
+            "REQ.ext.host",
+            "REQ",
+            "REQ[$key]",
+            "REQ?.host",
+            "REQ.host??other",
+        ] {
+            paths.prepare(var);
+        }
+        assert_eq!(paths.0.len(), 1);
+        let path = paths.get_or_parse("REQ.ext.host").unwrap();
+        assert!(matches!(path, Cow::Borrowed(_)));
+        assert_eq!(
+            &*path,
+            CommandArgEvaluator::parse_var_path("REQ.ext.host").unwrap()
+        );
+        assert!(matches!(
+            paths.get_or_parse("REQ[$key]").unwrap(),
+            Cow::Owned(_)
+        ));
     }
 }

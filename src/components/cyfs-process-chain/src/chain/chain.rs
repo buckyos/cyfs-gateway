@@ -53,12 +53,18 @@ impl ProcessChain {
     }
 
     pub async fn link(&mut self, context: &ParserContextRef) -> Result<(), String> {
-        info!("Linking process chain: {}", self.id);
+        self.link_with_paths(context, &mut LinkedVarPaths::default())
+    }
 
+    pub(crate) fn link_with_paths(
+        &mut self,
+        context: &ParserContextRef,
+        paths: &mut LinkedVarPaths,
+    ) -> Result<(), String> {
+        info!("Linking process chain: {}", self.id);
         let linker = BlockCommandLinker::new(context.clone(), COMMAND_PARSER_FACTORY.clone());
-        // Link each block in the chain
         for block in &mut self.blocks {
-            linker.link(block).await?;
+            linker.link_with_paths(block, paths)?;
         }
 
         Ok(())

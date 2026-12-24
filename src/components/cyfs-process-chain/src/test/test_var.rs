@@ -1295,17 +1295,26 @@ async fn test_reusing_linked_paths_after_writes_and_across_forks() -> Result<(),
     hook.load_process_chain_lib("paths", 0, script).await?;
     let env = HookPointEnv::new("paths", std::env::temp_dir());
     env.set_missing_var_policy(MissingVarPolicy::Strict);
-    let prepared = env.link_hook_point(&hook).await?.prepare_exec_lib("paths")?;
+    let prepared = env
+        .link_hook_point(&hook)
+        .await?
+        .prepare_exec_lib("paths")?;
     for path in ["first", "second"] {
         let exec = prepared.fork();
         let req = MemoryMapCollection::new_ref();
-        req.insert("path", CollectionValue::String(path.into())).await?;
-        exec.global_env().create("REQ", CollectionValue::Map(req)).await?;
+        req.insert("path", CollectionValue::String(path.into()))
+            .await?;
+        exec.global_env()
+            .create("REQ", CollectionValue::Map(req))
+            .await?;
         let result = exec.execute_lib().await?;
         assert_eq!(result.value(), format!("{path}|updated|map|one"));
     }
 
     let missing = prepared.fork().execute_lib().await.unwrap_err();
-    assert!(missing.contains("Variable 'REQ.path' not found"), "{missing}");
+    assert!(
+        missing.contains("Variable 'REQ.path' not found"),
+        "{missing}"
+    );
     Ok(())
 }
