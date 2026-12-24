@@ -295,9 +295,7 @@ impl CommandParser for GotoCommandParser {
 }
 
 pub struct GotoCommandExecutor {
-    scope: ExecScope,
-    target: CommandArg,
-    args: Vec<InvokeArgSpec>,
+    invoke: InvokeCommandExecutor,
     ok_from_level: CommandControlLevel,
     err_from_level: CommandControlLevel,
 }
@@ -311,9 +309,7 @@ impl GotoCommandExecutor {
         err_from_level: CommandControlLevel,
     ) -> Self {
         Self {
-            scope,
-            target,
-            args,
+            invoke: InvokeCommandExecutor::new(scope, target, args),
             ok_from_level,
             err_from_level,
         }
@@ -323,8 +319,7 @@ impl GotoCommandExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for GotoCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let invoke = InvokeCommandExecutor::new(self.scope, self.target.clone(), self.args.clone());
-        let invoke_ret = invoke.exec(context).await?;
+        let invoke_ret = self.invoke.exec(context).await?;
 
         if invoke_ret.is_success() {
             return Ok(CommandResult::return_with_value(
