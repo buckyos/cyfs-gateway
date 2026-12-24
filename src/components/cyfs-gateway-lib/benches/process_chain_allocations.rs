@@ -180,9 +180,15 @@ async fn run(runs: u32, check: bool) {
         0,
         "measurement harness allocated"
     );
-    measure("fork", runs, async || base.fork()).await;
-    measure("fork_block", runs, async || ctx.fork_block()).await;
-    measure("fork_chain", runs, async || ctx.fork_chain()).await;
+    let fork = measure("fork", runs, async || base.fork()).await;
+    let block = measure("fork_block", runs, async || ctx.fork_block()).await;
+    let chain = measure("fork_chain", runs, async || ctx.fork_chain()).await;
+    if check {
+        // One shared scope state per block, plus a chain Env when needed.
+        block.check_budget("fork_block", control, runs, 2);
+        chain.check_budget("fork_chain", control, runs, 3);
+        fork.check_budget("fork", control, runs, 6);
+    }
     measure("fork_with_inputs", runs, async || {
         let fork = base.fork();
         fork.global_env()
@@ -203,7 +209,12 @@ async fn run(runs: u32, check: bool) {
     ] {
         let value = scope.get(key).await.unwrap();
         assert_eq!(value.is_none(), key == "ABSENT");
-        measure(name, runs, async || scope.get(key).await.unwrap()).await;
+        let reads = measure(name, runs, async || scope.get(key).await.unwrap()).await;
+        if check {
+            // Only a hit needs an owned result string. Walking empty parents
+            // should cost no allocations, even for a complete miss.
+            reads.check_budget(name, control, runs, 1 + u64::from(value.is_some()));
+        }
     }
     measure("literal_owned", runs, async || {
         arg.evaluate_string(ctx).await.unwrap()
@@ -213,11 +224,15 @@ async fn run(runs: u32, check: bool) {
         CommandArg::evaluate_list(&args, ctx).await.unwrap()
     })
     .await;
-    measure("var_hook", runs, async || {
+    let var_hook = measure("var_hook", runs, async || {
         var.evaluate_string(ctx).await.unwrap()
     })
     .await;
     let return_only = request("return_only", runs, &base).await;
+    if check {
+        var_hook.check_budget("var_hook", control, runs, 2);
+        return_only.check_budget("return_only", fork, runs, 6);
+    }
     let mut expr = String::from("$HOST");
     for _ in 0..8 {
         expr = format!(r#"$(append "x" {expr})"#);
@@ -310,7 +325,9 @@ async fn run(runs: u32, check: bool) {
         let counts = request(case, runs, &exec).await;
         if check {
             match case {
-                "forward" => counts.check_budget(case, return_only, runs, 1),
+                "forward" | "flat_read" => counts.check_budget(case, return_only, runs, 1),
+                // Eight simple commands before the final return.
+                "many_lines" => counts.check_budget(case, return_only, runs, 9),
                 // A separate external command plus the same final return.
                 "static_args" => counts.check_budget(case, return_only, runs, 4),
                 _ => {}
@@ -328,6 +345,8 @@ async fn run(runs: u32, check: bool) {
         let exact = measure_pattern("exact", "/api/node1/admin/dir/file").await;
         let template = measure_pattern("template", "/api/{node}/{plane}/**").await;
         if check {
+            // Each match reads one owned string and runs one async command.
+            exact.check_budget(&format!("exact_{n}"), return_only, runs, 2 * n as u64 + 1);
             // The allowance is per request, independent of the number of rules.
             template.check_budget(&format!("template_{n}"), exact, runs, 1);
         }
