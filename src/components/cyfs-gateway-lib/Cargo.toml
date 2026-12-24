@@ -99,5 +99,9 @@ tempfile.workspace = true
 name = "json_map"
 harness = false
 
+[[bench]]
+name = "forward"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage,coverage_nightly)'] }

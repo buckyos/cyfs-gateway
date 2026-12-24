@@ -1030,6 +1030,125 @@ mod tests {
     const FIRST_UPSTREAM: &str = "tcp:///10.0.0.1:1000";
     const SECOND_UPSTREAM: &str = "tcp:///10.0.0.2:1000";
 
+    async fn link_forward(script: &str) -> ProcessChainLibExecutor {
+        let hook = HookPoint::new("forward");
+        let xml = format!(
+            r#"<root><process_chain id="main"><block id="entry"><![CDATA[{script}]]></block></process_chain></root>"#
+        );
+        hook.load_process_chain_lib("routes", 0, &xml)
+            .await
+            .unwrap();
+        let env = HookPointEnv::new("forward", std::env::temp_dir());
+        env.register_external_command("forward", Arc::new(Box::new(Forward::new())))
+            .unwrap();
+        env.link_hook_point(&hook)
+            .await
+            .unwrap()
+            .prepare_exec_lib("routes")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn linked_forward_preserves_round_robin_across_forks_and_call_sites() {
+        let script = format!(
+            r#"
+            eq $site "a" && forward round_robin "{FIRST_UPSTREAM}" "{SECOND_UPSTREAM}";
+            call forward round_robin "{FIRST_UPSTREAM}" "{SECOND_UPSTREAM}";
+        "#
+        );
+        let exec = link_forward(&script).await;
+        for (site, url) in [
+            ("a", FIRST_UPSTREAM),
+            ("b", SECOND_UPSTREAM),
+            ("b", FIRST_UPSTREAM),
+        ] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("site", CollectionValue::String(site.into()))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await.unwrap();
+            assert!(result.as_control().unwrap().is_return_from_lib());
+            assert_eq!(result.value(), format!(r#"forward "{url}""#));
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_rechecks_runtime_options_and_destinations() {
+        let exec = link_forward("forward $target;").await;
+        for value in [FIRST_UPSTREAM, "--bad-flag", SECOND_UPSTREAM] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("target", CollectionValue::String(value.into()))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await;
+            if value.starts_with('-') {
+                assert!(result.unwrap_err().contains("Invalid forward command"));
+            } else {
+                assert_eq!(result.unwrap().value(), format!(r#"forward "{value}""#));
+            }
+        }
+
+        let exec = link_forward("forward round_robin --map $pool;").await;
+        for url in [FIRST_UPSTREAM, SECOND_UPSTREAM] {
+            let fork = exec.fork();
+            let pool = MemoryMapCollection::new_ref();
+            pool.insert(url, CollectionValue::String("1".into()))
+                .await
+                .unwrap();
+            fork.global_env()
+                .create("pool", CollectionValue::Map(pool))
+                .await
+                .unwrap();
+            assert_eq!(
+                fork.execute_lib().await.unwrap().value(),
+                format!(r#"forward "{url}""#)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_group_keeps_request_hash_key_and_retry_policy() {
+        let script = format!(
+            r#"forward hash --hash-key $key --next-upstream "error,timeout" --tries 2 "{FIRST_UPSTREAM}" "{SECOND_UPSTREAM}";"#
+        );
+        let exec = link_forward(&script).await;
+        for key in ["alice", "bob"] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("key", CollectionValue::String(key.into()))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await.unwrap();
+            let parts = shlex::split(result.value_ref().as_str().unwrap()).unwrap();
+            assert_eq!(parts[0], FORWARD_GROUP_CMD);
+            let plan = ForwardPlan::decode(&parts[1]).unwrap();
+            assert_eq!(plan.hash_key_value.as_deref(), Some(key));
+            assert_eq!(plan.next_upstream.tries, 2);
+            assert_eq!(plan.candidates.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_invalid_single_url_is_lazy() {
+        let exec =
+            link_forward(r#"eq $site "skip" && return --from lib "skip"; forward "bad";"#).await;
+        for site in ["skip", "run"] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("site", CollectionValue::String(site.into()))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await;
+            if site == "skip" {
+                assert_eq!(result.unwrap().value(), "skip");
+            } else {
+                assert!(result.unwrap_err().contains("Invalid upstream url 'bad'"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_ip_hash_prefers_real_source_ip() {
         // real_source_ip (203.0.113.9 -> first) must win over

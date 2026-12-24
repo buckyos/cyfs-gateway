@@ -572,6 +572,128 @@ fn bench_js_execute_phase3(c: &mut Criterion) {
     group.finish();
 }
 
+// The same linked executor handles every sample. Inputs live in the parent
+// environment so static/dynamic pairs differ only in the argument under test.
+fn bench_command_arguments(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut group = c.benchmark_group("command_args");
+    let helper = r#"<process_chain id="helper" priority="200">
+        <block id="worker"><![CDATA[return --from chain "handled";]]></block>
+    </process_chain>"#;
+    let pipeline = r#"
+        match-host $HOST "{service}-{env}.example.com" || return --from lib "miss";
+        local path=$PATH;
+        rewrite-path $path "/api/{node}/{plane}/**" "/v2/{plane}/{node}/**" || return --from lib "miss";
+        return --from lib $(append $path "|" $(exec --chain helper));"#;
+    for (case, script, expected) in [
+        (
+            "path_hit",
+            r#"match-path $PATH "/api/{node}/{plane}/**" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "path_miss",
+            r#"match-path $PATH "/other/{node}/{plane}/**" || return --from lib "miss";"#,
+            "miss",
+        ),
+        (
+            "path_dynamic",
+            r#"match-path $PATH $PATTERN && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "path_capture",
+            r#"match-path --capture cap --capture-named named $PATH "/api/{node}/{plane}/**" && return --from lib $(append $cap[1] "|" $named.plane);"#,
+            "node1|admin",
+        ),
+        (
+            "host_hit",
+            r#"match-host $HOST "{service}-{env}.example.com" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "host_dynamic",
+            r#"match-host $HOST $HOST_PATTERN && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "rewrite_path",
+            r#"local path=$PATH; rewrite-path $path "/api/{node}/{plane}/**" "/v2/{plane}/{node}/**" && return --from lib $path;"#,
+            "/v2/admin/node1/dir/file",
+        ),
+        (
+            "rewrite_dynamic",
+            r#"local path=$PATH; rewrite-path $path $PATTERN $OUTPUT && return --from lib $path;"#,
+            "/v2/admin/node1/dir/file",
+        ),
+        (
+            "rewrite_host",
+            r#"local host=$HOST; rewrite-host $host "{service}-{env}.example.com" "{service}.{env}.internal" && return --from lib $host;"#,
+            "api.prod.internal",
+        ),
+        (
+            "exec",
+            r#"return --from lib $(exec --chain helper);"#,
+            "handled",
+        ),
+        (
+            "exec_dynamic",
+            r#"return --from lib $(exec --chain $CHAIN);"#,
+            "handled",
+        ),
+        (
+            "invoke",
+            r#"return --from lib $(invoke --chain helper);"#,
+            "handled",
+        ),
+        ("goto", r#"goto --chain helper --from lib;"#, "handled"),
+        ("pipeline", pipeline, "/v2/admin/node1/dir/file|handled"),
+    ] {
+        let xml = common::build_root_xml("", script, helper);
+        let fixture = rt
+            .block_on(common::build_link_fixture(case, "routes", &xml))
+            .unwrap();
+        let env = &fixture.hook_point_env;
+        for (key, value) in [
+            ("PATH", "/api/node1/admin/dir/file"),
+            ("PATTERN", "/api/{node}/{plane}/**"),
+            ("OUTPUT", "/v2/{plane}/{node}/**"),
+            ("HOST", "api-prod.Example.com"),
+            ("HOST_PATTERN", "{service}-{env}.example.com"),
+            ("CHAIN", "helper"),
+        ] {
+            rt.block_on(env.hook_point_env().create(
+                key,
+                cyfs_process_chain::CollectionValue::String(value.into()),
+            ))
+            .unwrap();
+        }
+        let link = || async { env.link_hook_point(&fixture.hook_point).await.unwrap() };
+        let linked = rt.block_on(link());
+        let exec = linked.prepare_exec_lib(fixture.lib_id).unwrap();
+        let result = rt.block_on(exec.fork().execute_lib()).unwrap();
+        assert!(
+            result
+                .as_control()
+                .is_some_and(|cmd| cmd.is_return_from_lib()),
+            "{case}: {result:?}"
+        );
+        assert_eq!(result.value_ref().as_str(), Some(expected), "{case}");
+        if case == "pipeline" {
+            group.bench_function("link_pipeline", |b| b.to_async(&rt).iter(link));
+        }
+        group.bench_function(case, |b| {
+            b.to_async(&rt).iter(|| async {
+                black_box_result(exec.fork().execute_lib().await.unwrap());
+            });
+        });
+    }
+    group.finish();
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
     disable_logging();
     bench_parse_empty_return(c);
@@ -583,6 +705,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     bench_execute_phase3_structured_values(c);
     bench_js_register_only(c);
     bench_js_execute_phase3(c);
+    bench_command_arguments(c);
 }
 
 criterion_group!(process_chain_runtime, criterion_benchmark);

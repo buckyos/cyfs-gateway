@@ -572,7 +572,7 @@ fn bench_data_dir(case_name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-async fn build_link_fixture(
+pub(crate) async fn build_link_fixture(
     case_name: &str,
     lib_id: &'static str,
     xml: &str,
@@ -962,7 +962,7 @@ fn build_process_chain_xml(extra_blocks: &str, entry_body: &str) -> String {
     build_root_xml(extra_blocks, entry_body, "")
 }
 
-fn build_root_xml(extra_blocks: &str, entry_body: &str, extra_chains: &str) -> String {
+pub(crate) fn build_root_xml(extra_blocks: &str, entry_body: &str, extra_chains: &str) -> String {
     format!(
         r#"
 <root>
