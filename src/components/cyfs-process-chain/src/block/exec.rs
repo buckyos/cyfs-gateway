@@ -210,6 +210,16 @@ impl BlockExecuter {
         block: &Block,
         context: &Context,
     ) -> Result<CommandResult, String> {
+        Self::run_block(&self.block_id, block, context).await
+    }
+
+    // Linked callers already have a block ID. Borrow it for logging instead
+    // of cloning it to construct a short-lived executor for every block.
+    pub(crate) async fn run_block(
+        block_id: &str,
+        block: &Block,
+        context: &Context,
+    ) -> Result<CommandResult, String> {
         log!(
             context.env().get_log_level(),
             "Executing block: {} lines {}",
@@ -225,7 +235,7 @@ impl BlockExecuter {
             log!(
                 context.env().get_log_level(),
                 "Executing line {}:{}: {:?}",
-                self.block_id,
+                block_id,
                 current_line,
                 line
             );
@@ -291,7 +301,6 @@ impl BlockExecuter {
     }
 
     // Execute a single line with multiple statements
-    #[async_recursion::async_recursion]
     async fn execute_line(
         line: &Line,
         line_no: usize,
@@ -318,22 +327,42 @@ impl BlockExecuter {
         source: &str,
         context: &Context,
     ) -> Result<CommandResult, String> {
+        // Only structured statements can recurse into another line. Boxing
+        // those branches also keeps their large state out of simple lines.
         if let Some(if_statement) = statement.if_statement.as_ref() {
-            return Self::execute_if_statement(if_statement, line_no, source, context).await;
+            return Box::pin(Self::execute_if_statement(
+                if_statement,
+                line_no,
+                source,
+                context,
+            ))
+            .await;
         }
         if let Some(case_statement) = statement.case_statement.as_ref() {
-            return Self::execute_case_statement(case_statement, line_no, source, context).await;
+            return Box::pin(Self::execute_case_statement(
+                case_statement,
+                line_no,
+                source,
+                context,
+            ))
+            .await;
         }
         if let Some(for_statement) = statement.for_statement.as_ref() {
-            return Self::execute_for_statement(for_statement, line_no, source, context).await;
+            return Box::pin(Self::execute_for_statement(
+                for_statement,
+                line_no,
+                source,
+                context,
+            ))
+            .await;
         }
         if let Some(match_result_statement) = statement.match_result_statement.as_ref() {
-            return Self::execute_match_result_statement(
+            return Box::pin(Self::execute_match_result_statement(
                 match_result_statement,
                 line_no,
                 source,
                 context,
-            )
+            ))
             .await;
         }
 
@@ -349,7 +378,6 @@ impl BlockExecuter {
     }
 
     // Execute a single expression
-    #[async_recursion::async_recursion]
     pub(crate) async fn execute_expression(
         expr: &Expression,
         context: &Context,
@@ -357,7 +385,6 @@ impl BlockExecuter {
         Self::execute_expression_with_location(expr, context, None, None).await
     }
 
-    #[async_recursion::async_recursion]
     async fn execute_expression_with_location(
         expr: &Expression,
         context: &Context,
@@ -382,7 +409,10 @@ impl BlockExecuter {
                 Ok(result)
             }
             Expression::Group(exprs) => {
-                Self::execute_expression_chain(exprs, context, line_no, source, true, "").await
+                Box::pin(Self::execute_expression_chain(
+                    exprs, context, line_no, source, true, "",
+                ))
+                .await
             }
         }
     }

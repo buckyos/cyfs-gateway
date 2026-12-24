@@ -1021,7 +1021,8 @@ impl CommandArgEvaluator {
         Box::pin(Self::evaluate_var_path(var, context)).await
     }
 
-    #[async_recursion::async_recursion]
+    // Keep scalar and variable reads inline. Collection elements may in turn
+    // be nested literals, so only recursive calls need indirection here.
     pub async fn evaluate(arg: &CommandArg, context: &Context) -> Result<CollectionValue, String> {
         let ret = match arg {
             CommandArg::Literal(value) => CollectionValue::String(value.clone()),
@@ -1030,14 +1031,15 @@ impl CommandArgEvaluator {
             CommandArg::ListLiteral(items) => {
                 let list = MemoryListCollection::new_ref();
                 for item in items {
-                    list.push(Self::evaluate(item, context).await?).await?;
+                    list.push(Box::pin(Self::evaluate(item, context)).await?)
+                        .await?;
                 }
                 CollectionValue::List(list)
             }
             CommandArg::MapLiteral(entries) => {
                 let map = MemoryMapCollection::new_ref();
                 for (key, value) in entries {
-                    map.insert(key, Self::evaluate(value, context).await?)
+                    map.insert(key, Box::pin(Self::evaluate(value, context)).await?)
                         .await?;
                 }
                 CollectionValue::Map(map)

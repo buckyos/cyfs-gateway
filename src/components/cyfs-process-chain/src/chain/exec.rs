@@ -45,9 +45,8 @@ impl ProcessChainExecutor {
         let _block_guard = ExecPointerBlockGuard::new(context.current_pointer(), block_id)?;
 
         let block = block.unwrap();
-        let block_executer = BlockExecuter::new(&block.id);
         let block_context = context.fork_block();
-        let result = block_executer.execute_block(block, &block_context).await?;
+        let result = BlockExecuter::run_block(&block.id, block, &block_context).await?;
 
         Ok(result)
     }
@@ -70,9 +69,8 @@ impl ProcessChainExecutor {
         for block in blocks {
             let _block_guard = ExecPointerBlockGuard::new(context.current_pointer(), &block.id)?;
 
-            let block_executer = BlockExecuter::new(&block.id);
             let block_context = context.fork_block();
-            let result = block_executer.execute_block(block, &block_context).await?;
+            let result = BlockExecuter::run_block(&block.id, block, &block_context).await?;
             if result.is_control() {
                 // If the block execution result is a control action, we handle it immediately
                 // info!("Control action in block '{}': {:?}", block.id, result);
