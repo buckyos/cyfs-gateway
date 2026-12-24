@@ -1081,3 +1081,63 @@ impl StackFactory for TunStackFactory {
         Ok(Arc::new(stack))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handler_forks_isolate_request_fields_without_a_tun_device() {
+        let env = Arc::new(TunStackContext::new(
+            Arc::new(ServerManager::new()),
+            TunnelManager::new(),
+            Arc::new(DefaultLimiterManager::new()),
+            StatManager::new(),
+            None,
+            None,
+            None,
+        ));
+        let chains = vec![ProcessChainConfig {
+            id: "main".into(),
+            priority: 1,
+            blocks: vec![BlockConfig {
+                id: "entry".into(),
+                priority: 1,
+                block: "echo $REQ.dest_host; return --from lib $REQ.dest_host;".into(),
+            }],
+        }];
+        let timeout = std::time::Duration::from_secs(1);
+        let handler = TunConnectionHandler::create(chains, env, None, timeout, timeout)
+            .await
+            .unwrap();
+        let run = |host: &'static str| {
+            let exec = handler.executor.fork();
+            async move {
+                let req = MemoryMapCollection::new_ref();
+                req.insert("dest_host", CollectionValue::String(host.into()))
+                    .await
+                    .unwrap();
+                assert!(
+                    exec.global_env()
+                        .create("REQ", CollectionValue::Map(req))
+                        .await
+                        .unwrap()
+                );
+                tokio::task::yield_now().await;
+                let result = exec.execute_lib().await.unwrap();
+                assert!(result.as_control().unwrap().is_return_from_lib());
+                assert_eq!(result.value(), host);
+            }
+        };
+        tokio::join!(run("first.example.test"), run("second.example.test"));
+        assert!(
+            handler
+                .executor
+                .global_env()
+                .get("REQ")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

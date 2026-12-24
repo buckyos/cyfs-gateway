@@ -142,6 +142,11 @@ fn bench_execute_empty_return_api(c: &mut Criterion) {
         ))
         .expect("build linked fixture");
 
+    let result = rt
+        .block_on(fixture.linked.execute_lib(common::EMPTY_RETURN_LIB_ID))
+        .expect("check empty_return via public api");
+    common::check_result(EMPTY_RETURN_CASE, SCALE_SMALL, result);
+
     let mut group = hot_group(c, "phase1/execute_api_hot");
     group.bench_function(BenchmarkId::new(EMPTY_RETURN_CASE, SCALE_SMALL), |b| {
         b.to_async(&rt).iter(|| async {

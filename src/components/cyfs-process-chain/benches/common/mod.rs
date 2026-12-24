@@ -495,8 +495,11 @@ pub(crate) fn check_result(case: &str, scale: &str, result: CommandResult) {
     let size = PHASE2_SCALES.iter().find(|s| s.label == scale).unwrap();
     let last = size.structured_entries - 1;
     let expected = match case {
-        EMPTY_RETURN_CASE | FIRST_OK_FIRST_SUCCESS_CASE | FIRST_OK_SUCCESS_CASE
-        | FIRST_OK_LAST_SUCCESS_CASE | MATCH_RESULT_FLOW_CASE => "ok".to_owned(),
+        EMPTY_RETURN_CASE
+        | FIRST_OK_FIRST_SUCCESS_CASE
+        | FIRST_OK_SUCCESS_CASE
+        | FIRST_OK_LAST_SUCCESS_CASE
+        | MATCH_RESULT_FLOW_CASE => "ok".to_owned(),
         FIRST_OK_ALL_FAIL_CASE => "handled_error".to_owned(),
         VAR_READ_FLAT_CASE => "gateway.example.comgateway.example.com".to_owned(),
         VAR_READ_PATH_CASE => "https://gateway.example.com/service|/service".to_owned(),
@@ -528,7 +531,11 @@ pub(crate) fn check_result(case: &str, scale: &str, result: CommandResult) {
         result.as_control().is_some_and(|v| v.is_return_from_lib()),
         "{case}/{scale}: {result:?}"
     );
-    assert_eq!(result.value(), expected, "{case}/{scale}");
+    assert_eq!(
+        result.value_ref().as_str(),
+        Some(expected.as_str()),
+        "{case}/{scale}"
+    );
 }
 
 pub(crate) fn black_box_result(result: CommandResult) {

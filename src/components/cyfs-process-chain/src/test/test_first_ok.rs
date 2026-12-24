@@ -219,7 +219,9 @@ async fn test_first_ok_nested_failure_preserves_command_and_source() {
 </process_chain>
 </root>
 "#;
-    let err = execute_lib(script, "first-ok-command-error").await.unwrap_err();
+    let err = execute_lib(script, "first-ok-command-error")
+        .await
+        .unwrap_err();
     for fragment in [
         "[PC-RUNTIME-0101] Failed to execute line",
         "[PC-RUNTIME-0103] Failed to execute expression",

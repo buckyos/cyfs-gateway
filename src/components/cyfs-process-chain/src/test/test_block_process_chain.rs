@@ -122,7 +122,13 @@ async fn test_unlinked_command_preserves_diagnostic() {
     let err = BlockExecuter::execute_expression(&Expression::Command(command), &context)
         .await
         .unwrap_err();
-    assert!(err.contains("[PC-RUNTIME-0105] Command not linked"), "{err}");
-    assert!(err.contains(r#"command=Command { name: "unlinked""#), "{err}");
+    assert!(
+        err.contains("[PC-RUNTIME-0105] Command not linked"),
+        "{err}"
+    );
+    assert!(
+        err.contains(r#"command=Command { name: "unlinked""#),
+        "{err}"
+    );
     assert!(err.contains("exec=false"), "{err}");
 }
