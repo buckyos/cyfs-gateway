@@ -340,6 +340,135 @@ fn address_resolution_scope_requires_verified_same_zone_device_relation() {
 }
 
 #[test]
+fn sn_nat_filter_requires_a_remote_zone_and_explicit_gateway_topology() {
+    let target = DID::new("web", "remote.example");
+    let (mut device, _) = test_device_config("ood1");
+    let mut zone = ZoneDocument::new(
+        target.clone(),
+        device.owner.clone(),
+        device.get_default_key().unwrap(),
+    );
+    zone.oods = vec!["ood1".parse().unwrap()];
+    zone.sn = Some("sn.example".into());
+    let mut inner = RTcpInner::new(
+        DID::new("dev", "local"),
+        "127.0.0.1:0".into(),
+        None,
+        None,
+        Arc::new(MockRTcpListener::new()),
+    );
+    let filtered = |inner: &RTcpInner, zone: &ZoneDocument| {
+        inner
+            .address_resolution_for_document(
+                &target,
+                &ResolvedHandshakeDocument::Zone(zone.clone()),
+            )
+            .sn_nat_direct_ipv4
+            .is_some()
+    };
+    device.net_id = Some("nat".into());
+    zone.devices.insert("ood1".into(), device.clone());
+    assert!(!filtered(&inner, &zone));
+    inner.this_zone_did = Some(target.clone());
+    assert!(!filtered(&inner, &zone));
+    inner.this_zone_did = Some(DID::new("web", "local.example"));
+    assert!(filtered(&inner, &zone));
+    assert!(
+        inner
+            .address_resolution_for_document(
+                &device.id,
+                &ResolvedHandshakeDocument::Device(device.clone())
+            )
+            .sn_nat_direct_ipv4
+            .is_none()
+    );
+    for sn in [None, Some("  ".into())] {
+        zone.sn = sn;
+        assert!(!filtered(&inner, &zone));
+    }
+    zone.sn = Some("sn.example".into());
+    for net_id in [
+        None,
+        Some("wan"),
+        Some("wan_dyn"),
+        Some("portmap"),
+        Some("lan"),
+    ] {
+        zone.devices.get_mut("ood1").unwrap().net_id = net_id.map(str::to_owned);
+        assert!(!filtered(&inner, &zone), "{net_id:?}");
+    }
+}
+
+#[tokio::test]
+async fn sn_nat_keeps_only_resolved_direct_candidates_on_reconnect() {
+    let _ = init_name_lib_for_test(&HashMap::new()).await;
+    let target = DID::new("rtcpnatmixed", "mixed.example");
+    let (mut gateway, _) = test_device_config("ood1");
+    gateway.net_id = Some("nat".into());
+    gateway.ips = vec!["192.0.2.3".parse().unwrap(), "192.0.2.99".parse().unwrap()];
+    let mut zone = ZoneDocument::new(
+        target.clone(),
+        gateway.owner.clone(),
+        gateway.get_default_key().unwrap(),
+    );
+    zone.sn = Some("sn.example".into());
+    zone.oods = vec![
+        "ood1:192.0.2.2".parse().unwrap(),
+        "ood2:192.0.2.7".parse().unwrap(),
+    ];
+    zone.devices.insert("ood1".into(), gateway);
+    zone.extra_info
+        .insert("gateway_ips".into(), serde_json::json!(["192.0.2.4"]));
+    let name = target.to_string();
+    let addresses = [
+        "192.0.2.1",
+        "192.0.2.2",
+        "192.0.2.3",
+        "192.0.2.4",
+        "192.0.2.7",
+        "2001:db8::5",
+        "::ffff:192.0.2.1",
+        "64:ff9b::c000:201",
+        "::1",
+        "::",
+        "fe80::1",
+        "fd00::1",
+        "ff02::1",
+    ]
+    .map(|s| s.parse::<IpAddr>().unwrap());
+    add_nameinfo_cache(&name, NameInfo::from_address_vec(&name, addresses.to_vec()))
+        .await
+        .unwrap();
+    let mut inner = RTcpInner::new(
+        DID::new("dev", "local"),
+        "127.0.0.1:0".into(),
+        None,
+        None,
+        Arc::new(MockRTcpListener::new()),
+    );
+    inner.this_zone_did = Some(DID::new("web", "local.example"));
+    let (mut tunnel, _peer) = test_tunnel(124);
+    tunnel.address_resolution = inner.address_resolution_for_document(
+        &target,
+        &ResolvedHandshakeDocument::Zone(zone.clone()),
+    );
+    let candidates = tunnel
+        .collect_fallback_candidates(SocketAddr::new(addresses[1], DEFAULT_RTCP_STACK_PORT))
+        .await;
+    let mut ips = candidates.iter().map(SocketAddr::ip).collect::<Vec<_>>();
+    ips.sort();
+    assert_eq!(ips, vec![addresses[2], addresses[3], addresses[5]]);
+
+    zone.devices.get_mut("ood1").unwrap().net_id = Some("wan_dyn".into());
+    add_nameinfo_cache(&name, NameInfo::from_address(&name, addresses[0]))
+        .await
+        .unwrap();
+    let direct =
+        inner.address_resolution_for_document(&target, &ResolvedHandshakeDocument::Zone(zone));
+    assert_eq!(direct.resolve_ips().await.unwrap(), vec![addresses[0]]);
+}
+
+#[test]
 fn cross_zone_scope_is_preserved_for_initial_and_reconnect_resolution() {
     let remote_did = DID::from_str("did:web:sn.cross-zone.test").unwrap();
     let initial_context = RtcpAddressResolutionContext::without_device_info(
@@ -2810,6 +2939,90 @@ fn allow_named_key_fallback(rtcp: &mut RTcp) {
     security.inbound_admission.anonymous = RtcpAnonymousAdmission::Allow;
     security.inbound_admission.named_min_relation = RtcpNamedMinRelation::Any;
     rtcp.set_security_config(security).unwrap();
+}
+
+#[tokio::test]
+async fn cross_zone_nat_skips_relay_ipv4_and_keeps_native_ipv6() {
+    let _ = init_name_lib_for_test(&HashMap::new()).await;
+    let zone_did = DID::new("rtcpnat", "remote.zone");
+    let owner_did = DID::new("rtcpnat", "remote");
+    let (owner_key, secret) = test_device_config("owner");
+    let signer = EncodingKey::from_ed_der(&secret);
+    let owner = OwnerDocument::new(
+        owner_did.clone(),
+        "remote".into(),
+        "remote@rtcpnat".into(),
+        owner_key.get_default_key().unwrap(),
+    );
+    let (mut gateway, _) = test_device_config("ood1");
+    gateway.id = DID::new("rtcpnat", "ood1.remote.zone");
+    gateway.owner = owner_did.clone();
+    gateway.zone_did = Some(zone_did.clone());
+    gateway.net_id = Some("nat".into());
+    let mut zone = ZoneDocument::new(
+        zone_did.clone(),
+        owner_did.clone(),
+        owner_key.get_default_key().unwrap(),
+    );
+    zone.sn = Some("sn.example".into());
+    zone.oods = vec!["ood1".parse().unwrap()];
+    zone.devices.insert("ood1".into(), gateway);
+    GLOBAL_NAME_CLIENT.get().unwrap().set_method_authority(
+        &zone_did.method,
+        Arc::new(TestAuthorityProvider {
+            docs: vec![
+                (
+                    owner_did.clone(),
+                    "owner".into(),
+                    owner.encode(Some(&signer)).unwrap(),
+                ),
+                (
+                    zone_did.clone(),
+                    "zone".into(),
+                    zone.encode(Some(&signer)).unwrap(),
+                ),
+            ],
+            negatives: vec![(zone_did.clone(), "device".into(), DocumentStatus::Missing)],
+            owner_bindings: vec![(zone_did.clone(), owner_did)],
+            offline: Arc::new(AtomicBool::new(false)),
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let name = zone_did.to_string();
+    let mut info = NameInfo::from_address(&name, addr.ip());
+    info.address.push("::ffff:127.0.0.1".parse().unwrap());
+    add_nameinfo_cache(&name, info.clone()).await.unwrap();
+    let (local, key) = test_device_config("local");
+    let mut inner = RTcpInner::new(
+        local.id,
+        "127.0.0.1:0".into(),
+        Some(key),
+        None,
+        Arc::new(MockRTcpListener::new()),
+    );
+    inner.this_zone_did = Some(DID::new("rtcpnat", "local.zone"));
+    let inner = Arc::new(inner);
+    let target = format!("{}:{}", zone_did.to_host_name(), addr.port());
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("RTCP dialed the SN relay as the remote OOD"),
+        result = inner.create_tunnel(Some(&target)) => {
+            let err = result.err().expect("a relay-only address cannot create a tunnel");
+            assert!(
+                matches!(&err, TunnelError::ConnectError(reason) if reason.contains("no direct RTCP address")),
+                "{err:?}"
+            );
+        }
+    }
+    let direct = "2001:db8::123".parse().unwrap();
+    info.address.push(direct);
+    add_nameinfo_cache(&name, info).await.unwrap();
+    let identity = inner.resolve_handshake_identity(&zone_did).await.unwrap();
+    assert_eq!(
+        identity.address_resolution.resolve_ips().await.unwrap(),
+        vec![direct]
+    );
 }
 
 #[tokio::test]

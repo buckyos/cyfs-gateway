@@ -52,6 +52,16 @@ rtcp://<percent-encoded-bootstrap-url>@<did>[:port]/<target>
 bootstrap transport，不会错误地退回裸 TCP。bootstrap URL 为不带目标的 `rtcp://<relay>/`
 时，中继目标补为外层 `<did 主机名>:<生效端口>`。
 
+### 跨 Zone 直连地址
+
+发起方先按目标 Zone 的默认网关设备身份查找可复用的隧道。需要新建直连时，如果已确认目标属于外区、ZoneDocument 的 `sn` 非空，且默认网关的完整 DeviceDocument 声明 `net_id = "nat"`，则按以下规则选择地址。
+
+- 普通 A 记录可能指向目标 SN 的 HTTPS 中继。只保留解析结果中同时出现在默认网关设备的 `ips`、该网关的固定公网地址或 Zone 的 `gateway_ips` 里的 IPv4。文档中的地址不会单独触发拨号。
+- 没有可用的直连地址时单独查询 AAAA，保留 `2000::/3` 内的 IPv6 候选。IPv4 映射地址不能绕过筛选。DNS 不标注原生 IPv6 是否属于中继，连接仍须通过目标网关设备的身份校验。
+- 候选为空时，网关在 TCP 建连前返回 `ConnectError`。直连隧道重建业务流时，对重新解析的备选地址也做同样的筛选。
+
+同区、拓扑不明、按设备 DID 连接和显式 bootstrap 沿用原路径。`wan`、`wan_dyn`、`portmap` 都允许直连。以上规则只影响出站地址选择，RTCP v4 报文和对端认证要求保持不变。
+
 ## 2. 线协议
 
 ### 2.1 控制包
