@@ -29,6 +29,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::{Deserialize, Serialize};
+use std::fmt::{self, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -2658,32 +2659,26 @@ impl ProcessChainHttpServer {
             }
         };
 
-        // Capture request meta early so we can log it even if the process chain
-        // decides to drop/reject without forwarding the request.
-        let req_method = req.method().to_string();
-        let req_host = req
-            .headers()
-            .get("host")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("none")
-            .to_string();
-        let req_uri = loggable_url(&req.uri().to_string());
-        let req_remote = info.src_addr.as_deref().unwrap_or("unknown").to_string();
-        let req_version = Self::request_version(req.version());
-        let req_user_agent = Self::request_header_value(&req, "user-agent").to_string();
-        let req_referer = loggable_url(Self::request_header_value(&req, "referer"));
-        let req_x_forwarded_for = Self::request_header_value(&req, "x-forwarded-for").to_string();
+        // Keep the original target for later logs even if the chain rewrites it.
+        // HeaderValue and Uri can share their backing storage with the request.
+        let original_host = req.headers().get(http::header::HOST).cloned();
+        let original_uri = req.uri().clone();
+        let req_host = original_host
+            .as_ref()
+            .and_then(|host| host.to_str().ok())
+            .unwrap_or("none");
+        let req_remote = info.src_addr.as_deref().unwrap_or("unknown");
 
         info!(
             "{} - - \"{} {} {}\" host=\"{}\" ua=\"{}\" referer=\"{}\" xff=\"{}\" server=\"{}\"",
             req_remote,
-            req_method,
-            req_uri,
-            req_version,
+            req_info.method,
+            LoggableUrl(&original_uri),
+            Self::request_version(req.version()),
             req_host,
-            req_user_agent,
-            req_referer,
-            req_x_forwarded_for,
+            Self::request_header_value(&req, "user-agent"),
+            LoggableUrl(Self::request_header_value(&req, "referer")),
+            Self::request_header_value(&req, "x-forwarded-for"),
             self.id,
         );
 
@@ -2823,7 +2818,11 @@ impl ProcessChainHttpServer {
                 }
                 debug!(
                     "process_chain_reject server={} remote={} method={} host={} uri={}",
-                    self.id, req_remote, req_method, req_host, req_uri,
+                    self.id,
+                    req_remote,
+                    req_info.method,
+                    req_host,
+                    LoggableUrl(&original_uri),
                 );
                 let mut response =
                     http::Response::new(Full::new(Bytes::new()).map_err(|e| match e {}).boxed());
@@ -2849,7 +2848,12 @@ impl ProcessChainHttpServer {
                 }
                 debug!(
                     "process_chain_error server={} remote={} method={} host={} uri={} message={}",
-                    self.id, req_remote, req_method, req_host, req_uri, ret.value,
+                    self.id,
+                    req_remote,
+                    req_info.method,
+                    req_host,
+                    LoggableUrl(&original_uri),
+                    ret.value,
                 );
                 let mut response = http::Response::new(
                     Full::new(Bytes::from(ret.value.to_string()))
@@ -2939,7 +2943,7 @@ impl ProcessChainHttpServer {
                                     "server={} host={} uri={}: no http server {}",
                                     self.id,
                                     req_host,
-                                    req_uri,
+                                    LoggableUrl(&original_uri),
                                     server_id
                                 );
                             } else {
@@ -3388,10 +3392,37 @@ impl ServerFactory for ProcessChainHttpServerFactory {
 
 /// What the access log shows of a URL. A query can carry a capability (`bkt_` tokens,
 /// `/ndn/` hints, session tokens), so only its presence is kept.
-fn loggable_url(url: &str) -> String {
-    match url.split_once('?') {
-        Some((path, _)) => format!("{path}?<redacted>"),
-        None => url.to_string(),
+struct LoggableUrl<T>(T);
+
+impl<T: fmt::Display> fmt::Display for LoggableUrl<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Uri formats in pieces. Once we see '?', suppress every subsequent
+        // write, including a query delivered separately from the delimiter.
+        struct RedactQuery<'a> {
+            out: &'a mut dyn fmt::Write,
+            redacted: bool,
+        }
+
+        impl fmt::Write for RedactQuery<'_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if self.redacted {
+                    return Ok(());
+                }
+                if let Some((path, _)) = text.split_once('?') {
+                    self.redacted = true;
+                    self.out.write_str(path)?;
+                    self.out.write_str("?<redacted>")
+                } else {
+                    self.out.write_str(text)
+                }
+            }
+        }
+
+        let mut writer = RedactQuery {
+            out: f,
+            redacted: false,
+        };
+        write!(writer, "{}", self.0)
     }
 }
 

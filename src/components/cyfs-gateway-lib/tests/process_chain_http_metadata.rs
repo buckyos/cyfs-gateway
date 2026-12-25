@@ -47,6 +47,8 @@ impl HttpServer for Receiver {
         _: StreamInfo,
     ) -> ServerResult<Response<BoxBody<Bytes, ServerError>>> {
         assert_eq!(req.headers()["host"], "rewritten.example");
+        assert_eq!(req.uri(), "/rewritten");
+        assert_eq!(req.method(), "PATCH");
         assert!(!req.headers().contains_key("authorization"));
         let vars = req
             .extensions()
@@ -98,6 +100,8 @@ fn incoming(h2: bool) -> requests::Request {
     }
     req.headers_mut()
         .insert("authorization", "test-value".parse().unwrap());
+    req.headers_mut()
+        .insert("x-forwarded-for", "192.0.2.7".parse().unwrap());
     req.headers_mut().insert(
         "referer",
         "https://origin.example/?id=private-ref".parse().unwrap(),
@@ -112,8 +116,11 @@ async fn original_metadata_survives_header_changes_and_log_filtering() {
     manager
         .add_server(Server::Http(Arc::new(Receiver)))
         .unwrap();
-    let rewrite =
-        "map-remove REQ host; map-add REQ host rewritten.example; map-remove REQ authorization;";
+    let rewrite = concat!(
+        "map-remove REQ host; map-add REQ host rewritten.example; ",
+        "map-add REQ uri \"/rewritten\"; map-add REQ method PATCH; ",
+        "map-remove REQ authorization;",
+    );
     let send = requests::server(
         &manager,
         &format!(r#"{rewrite} export AUTH_principal=did:bns:bob; return "server receiver";"#),
@@ -173,14 +180,44 @@ async fn original_metadata_survives_header_changes_and_log_filtering() {
                     "{line}"
                 );
                 if line.contains(" - - ") {
-                    assert!(
-                        line.contains("https://origin.example/?<redacted>"),
-                        "{line}"
+                    let version = if h2 { "HTTP/2.0" } else { "HTTP/1.1" };
+                    assert_eq!(
+                        line,
+                        format!(
+                            r#"198.51.100.7:6001 - - "GET /m%61il?<redacted> {version}" host="Original.example" ua="pc-bench" referer="https://origin.example/?<redacted>" xff="192.0.2.7" server="bench""#
+                        )
                     );
+                } else if line.starts_with("process_chain_reject ") {
+                    assert!(line.contains("method=GET "), "{line}");
                 }
             }
         }
     }
+    let fixed = requests::server(&manager, requests::FIXED, false).await;
+    log::set_max_level(LevelFilter::Info);
+    for invalid in [false, true] {
+        let mut req = requests::request();
+        req.headers_mut().clear();
+        if invalid {
+            for name in ["host", "user-agent", "referer", "x-forwarded-for"] {
+                req.headers_mut()
+                    .insert(name, http::HeaderValue::from_bytes(&[0xff]).unwrap());
+            }
+        }
+        *req.uri_mut() = "http://example.com/request?private-query".parse().unwrap();
+        let response = fixed
+            .serve_request(req, StreamInfo::default())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 302);
+        assert_eq!(
+            std::mem::take(&mut *LOGS.0.lock().unwrap()),
+            [
+                r#"unknown - - "GET http://example.com/request?<redacted> HTTP/1.1" host="none" ua="-" referer="-" xff="-" server="bench""#
+            ]
+        );
+    }
+
     log::set_max_level(LevelFilter::Off);
     // A dispatch rejection reports the target before the script rewrites Host.
     // In HTTP/1.1 an absolute URI with a conflicting authority must still fail.

@@ -128,7 +128,26 @@ impl ExternalCommand for CheckArgs {
     }
 }
 
+// Measure the cost of rendering an access record without disk I/O. The
+// allocation benchmark owns its process and runs one case at a time.
+struct AccessLog;
+
+impl log::Log for AccessLog {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        meta.target().ends_with("::http_server")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            black_box(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() {
+    log::set_logger(&AccessLog).unwrap();
     log::set_max_level(log::LevelFilter::Off);
     let smoke = std::env::args().any(|s| s == "--test");
     let check = smoke || std::env::args().any(|s| s == "--check");
@@ -497,7 +516,7 @@ async fn run(runs: u32, check: bool) {
 
     // A normal redirect with query, credentials, compression and logging
     // metadata. Include building the request, just like http_return.
-    let rich = measure("http_rich_metadata", runs, async || {
+    let with_metadata = async || {
         let mut req = requests::request();
         *req.uri_mut() = "/api/node1/admin/dir/file?presence=yes&long=query-data-goes-here"
             .parse()
@@ -515,8 +534,11 @@ async fn run(runs: u32, check: bool) {
         assert_eq!(resp.status(), 302);
         assert_eq!(resp.headers()["location"], requests::LOCATION);
         resp
-    })
-    .await;
+    };
+    let rich = measure("http_rich_metadata", runs, &with_metadata).await;
+    log::set_max_level(log::LevelFilter::Info);
+    let logged = measure("http_rich_metadata_info", runs, &with_metadata).await;
+    log::set_max_level(log::LevelFilter::Off);
 
     let minimal = measure("http_no_addresses", runs, async || {
         fixed
@@ -542,10 +564,11 @@ async fn run(runs: u32, check: bool) {
     .await;
     if check {
         let standard = http_return.unwrap();
-        standard.check_budget("http_return", http_register, runs, 57);
-        minimal.check_budget("http_no_addresses", http_register, runs, 37);
+        standard.check_budget("http_return", http_register, runs, 51);
+        minimal.check_budget("http_no_addresses", http_register, runs, 31);
         full.check_budget("http_full_info", standard, runs, 37);
-        rich.check_budget("http_rich_metadata", standard, runs, 18);
+        rich.check_budget("http_rich_metadata", standard, runs, 12);
+        logged.check_budget("http_rich_metadata_info", rich, runs, 4);
     }
 
     for n in [1, 8, 32] {

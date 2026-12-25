@@ -1,10 +1,30 @@
 #[test]
 fn the_access_log_never_shows_a_query() {
-    use super::loggable_url;
-    assert_eq!(loggable_url("/ndn/cyfile:ab?hint=%7B%22token%22%3A%22bkt_secret%22%7D"), "/ndn/cyfile:ab?<redacted>");
-    assert_eq!(loggable_url("https://z.example/bucket/v1/a/b?token=bkt_secret&version=1"), "https://z.example/bucket/v1/a/b?<redacted>");
-    assert_eq!(loggable_url("/plain/path"), "/plain/path");
-    assert_eq!(loggable_url("-"), "-");
+    use super::LoggableUrl;
+
+    for input in [
+        "/ndn/cyfile:ab?hint=%7B%22token%22%3A%22bkt_secret%22%7D",
+        "https://z.example/bucket/v1/a/b?token=bkt_secret&version=1",
+        "/plain/path",
+        "/empty?",
+        "/more?secret?second",
+        "/encoded%3Fpart",
+        "example.com:443",
+        "*",
+    ] {
+        let expected = match input.split_once('?') {
+            Some((path, _)) => format!("{path}?<redacted>"),
+            None => input.to_owned(),
+        };
+        assert_eq!(LoggableUrl(input).to_string(), expected);
+        let uri = input.parse::<http::Uri>().unwrap();
+        assert_eq!(LoggableUrl(uri).to_string(), expected);
+    }
+    assert_eq!(LoggableUrl("-").to_string(), "-");
+    assert_eq!(
+        LoggableUrl(format_args!("{}?{}", "/path", "secret")).to_string(),
+        "/path?<redacted>"
+    );
 }
 
 use super::*;
