@@ -1,4 +1,4 @@
-use super::vars::HTTP_REQUEST_HEADER_VARS;
+use super::vars::register_http_request_header_vars;
 use crate::chain::EnvRef;
 use crate::collection::*;
 use hyper::{Uri, header::HeaderName};
@@ -43,17 +43,7 @@ impl HyperHttpRequestHeaderMap {
     pub async fn register_visitors(&self, env: &EnvRef) -> Result<(), String> {
         // First register visitors for var in header
         let coll = Arc::new(Box::new(self.clone()) as Box<dyn MapCollection>);
-        let mut wrapper = VariableVisitorWrapperForMapCollection::new(coll);
-
-        for item in HTTP_REQUEST_HEADER_VARS {
-            wrapper.add_variable(item.0, item.1, item.2);
-        }
-
-        let visitor = Arc::new(Box::new(wrapper) as Box<dyn VariableVisitor>);
-        for (id, _, _) in HTTP_REQUEST_HEADER_VARS {
-            env.create(id, CollectionValue::Visitor(Arc::clone(&visitor)))
-                .await?;
-        }
+        register_http_request_header_vars(env, coll).await?;
 
         // Url visitor
         let url_visitor = HyperHttpRequestUrlVisitor::new(self.request.clone(), false);

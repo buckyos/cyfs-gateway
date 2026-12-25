@@ -339,14 +339,19 @@ async fn run(runs: u32, check: bool) {
     }
     // Use the same input and request lifecycle as process_chain_load --threads.
     measure("http_request", runs, async || requests::request()).await;
-    measure("http_map", runs, async || {
+    let http_map = measure("http_map", runs, async || {
         requests::setup(&base, false).await
     })
     .await;
-    measure("http_register", runs, async || {
+    let http_register = measure("http_register", runs, async || {
         requests::setup(&base, true).await
     })
     .await;
+    if check {
+        // Full registration (five aliases, REQ_url and REQ) adds 26 calls.
+        // Rebuilding a HashMap of owned alias definitions would add 17 more.
+        http_register.check_budget("http_register", http_map, runs, 27);
+    }
     let manager = std::sync::Arc::new(ServerManager::new());
     for (name, script, post) in [
         ("http_return", requests::FIXED, false),

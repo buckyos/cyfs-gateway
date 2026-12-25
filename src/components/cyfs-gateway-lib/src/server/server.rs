@@ -5,9 +5,8 @@ use crate::{
 use as_any::AsAny;
 use buckyos_kit::AsyncStream;
 use cyfs_process_chain::{
-    CollectionValue, EnvRef, HTTP_REQUEST_HEADER_VARS, MapCollection,
-    MapCollectionTraverseCallBackRef, TraverseGuard, VariableVisitor,
-    VariableVisitorWrapperForMapCollection,
+    CollectionValue, EnvRef, MapCollection, MapCollectionTraverseCallBackRef, TraverseGuard,
+    VariableVisitor, register_http_request_header_vars,
 };
 use http::uri::{Parts, PathAndQuery};
 use http::{HeaderName, Method, Uri};
@@ -339,17 +338,7 @@ impl HttpRequestHeaderMap {
 
     pub async fn register_visitors(&self, env: &EnvRef) -> Result<(), String> {
         let coll = Arc::new(Box::new(self.clone()) as Box<dyn MapCollection>);
-        let mut wrapper = VariableVisitorWrapperForMapCollection::new(coll.clone());
-
-        for item in HTTP_REQUEST_HEADER_VARS {
-            wrapper.add_variable(item.0, item.1, item.2);
-        }
-
-        let visitor = Arc::new(Box::new(wrapper) as Box<dyn VariableVisitor>);
-        for (id, _, _) in HTTP_REQUEST_HEADER_VARS {
-            env.create(*id, CollectionValue::Visitor(visitor.clone()))
-                .await?;
-        }
+        register_http_request_header_vars(env, coll.clone()).await?;
 
         // Url visitor
         let url_visitor = HttpRequestUrlVisitor::new(self.request.clone(), false);
