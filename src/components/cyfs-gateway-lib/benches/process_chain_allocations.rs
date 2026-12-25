@@ -234,7 +234,8 @@ async fn run(runs: u32, check: bool) {
     let return_only = request("return_only", runs, &base).await;
     if check {
         var_hook.check_budget("var_hook", control, runs, 2);
-        return_only.check_budget("return_only", fork, runs, 6);
+        // Four calls beyond fork for the block, execution guards and output string.
+        return_only.check_budget("return_only", fork, runs, 4);
     }
     let mut expr = String::from("$HOST");
     for _ in 0..8 {
@@ -328,9 +329,10 @@ async fn run(runs: u32, check: bool) {
         let counts = request(case, runs, &exec).await;
         if check {
             match case {
-                "forward" | "flat_read" => counts.check_budget(case, return_only, runs, 1),
-                // Eight simple commands before the final return.
-                "many_lines" => counts.check_budget(case, return_only, runs, 9),
+                "forward" => counts.check_budget(case, fork, runs, 6),
+                "flat_read" => counts.check_budget(case, return_only, runs, 1),
+                // Eight literal comparisons before the same final return.
+                "many_lines" => counts.check_budget(case, return_only, runs, 0),
                 // A separate external command plus the same final return.
                 "static_args" => counts.check_budget(case, return_only, runs, 4),
                 _ => {}
@@ -338,7 +340,16 @@ async fn run(runs: u32, check: bool) {
         }
     }
     for (name, exec) in support::dispatch_cases(&env).await {
-        request(name, runs, &exec).await;
+        let counts = request(name, runs, &exec).await;
+        if check {
+            match name {
+                "dispatch_return" | "dispatch_accept" | "dispatch_eq8" | "dispatch_ne8"
+                | "dispatch_oneof8" => counts.check_budget(name, return_only, runs, 0),
+                // One owned string and one boxed async call per dynamic comparison.
+                "dispatch_dynamic_eq8" => counts.check_budget(name, return_only, runs, 16),
+                _ => {}
+            }
+        }
     }
 
     // Use the same input and request lifecycle as process_chain_load --threads.

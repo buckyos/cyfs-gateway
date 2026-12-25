@@ -1043,7 +1043,11 @@ impl BlockExecuter {
             )
         })?;
 
-        let ret = exec.exec(context).await.map_err(|e| {
+        let result = match exec.try_exec_ready(context) {
+            Some(result) => result,
+            None => exec.exec(context).await,
+        };
+        let ret = result.map_err(|e| {
             Self::wrap_runtime_error(
                 context,
                 ProcessChainErrorCode::RuntimeCommandExecute,

@@ -158,9 +158,9 @@ impl CommandExecutor for MatchCommandExecutor {
 // Match regex command, like: match-reg REQ_HEADER.host "^(.*)\.local$"
 // If capture is provided, it stores match results in a fresh List accessible by `name[i]`
 /*
-* match-reg some_input "^pattern$"
-* match-reg --capture name some_input "^pattern$"
-*/
+ * match-reg some_input "^pattern$"
+ * match-reg --capture name some_input "^pattern$"
+ */
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MatchCaptureTargets {
@@ -862,6 +862,11 @@ impl CommandParser for EQCommandParser {
         })?;
         let value2 = ComparisonOperand::new(&args[value_index2]);
 
+        if let (ComparisonOperand::Fixed(a), ComparisonOperand::Fixed(b)) = (&value1, &value2) {
+            let equal = EQCommandExecutor::compare_values(ignore_case, loose, a, b);
+            return Ok(constant_command(comparison_result(equal)));
+        }
+
         let cmd = EQCommandExecutor {
             ignore_case,
             loose,
@@ -879,6 +884,15 @@ pub struct EQCommandExecutor {
     pub loose: bool,       // Whether to use loose comparison across scalar types
     value1: ComparisonOperand,
     value2: ComparisonOperand,
+}
+
+fn comparison_result(matched: bool) -> CommandResult {
+    let value = CollectionValue::Bool(matched);
+    if matched {
+        CommandResult::success_with_value(value)
+    } else {
+        CommandResult::error_with_value(value)
+    }
 }
 
 impl EQCommandExecutor {
@@ -963,44 +977,19 @@ impl EQCommandExecutor {
             Self::compare_strict_with_options(ignore_case, left, right)
         }
     }
-
-    fn compare_strict(&self, left: &CollectionValue, right: &CollectionValue) -> bool {
-        Self::compare_strict_with_options(self.ignore_case, left, right)
-    }
-
-    fn compare_loose(&self, left: &CollectionValue, right: &CollectionValue) -> bool {
-        Self::compare_loose_with_options(self.ignore_case, left, right)
-    }
 }
 
 #[async_trait::async_trait]
 impl CommandExecutor for EQCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        // Evaluate both values
         let value1 = self.value1.evaluate(context).await?;
         let value2 = self.value2.evaluate(context).await?;
-
-        let is_eq = if self.loose {
-            self.compare_loose(&value1, &value2)
-        } else {
-            self.compare_strict(&value1, &value2)
-        };
-
-        /*
-        info!(
-            "EQ command: comparing '{}' with '{}' (ignore_case: {})",
-            value1, value2, self.ignore_case
-        );
-        */
-        if is_eq {
-            Ok(CommandResult::success_with_value(CollectionValue::Bool(
-                true,
-            )))
-        } else {
-            Ok(CommandResult::error_with_value(CollectionValue::Bool(
-                false,
-            )))
-        }
+        Ok(comparison_result(Self::compare_values(
+            self.ignore_case,
+            self.loose,
+            &value1,
+            &value2,
+        )))
     }
 }
 
@@ -1100,6 +1089,11 @@ impl CommandParser for NECommandParser {
         })?;
         let value2 = ComparisonOperand::new(&args[value_index2]);
 
+        if let (ComparisonOperand::Fixed(a), ComparisonOperand::Fixed(b)) = (&value1, &value2) {
+            let equal = EQCommandExecutor::compare_values(ignore_case, loose, a, b);
+            return Ok(constant_command(comparison_result(!equal)));
+        }
+
         let cmd = NECommandExecutor {
             ignore_case,
             loose,
@@ -1126,15 +1120,7 @@ impl CommandExecutor for NECommandExecutor {
 
         let eq = EQCommandExecutor::compare_values(self.ignore_case, self.loose, &value1, &value2);
 
-        if !eq {
-            Ok(CommandResult::success_with_value(CollectionValue::Bool(
-                true,
-            )))
-        } else {
-            Ok(CommandResult::error_with_value(CollectionValue::Bool(
-                false,
-            )))
-        }
+        Ok(comparison_result(!eq))
     }
 }
 
@@ -1243,7 +1229,19 @@ impl CommandParser for OneOfCommandParser {
                 msg
             })?
             .map(|index| ComparisonOperand::new(&args[index]))
-            .collect();
+            .collect::<Vec<_>>();
+
+        if let ComparisonOperand::Fixed(lhs) = &value
+            && candidates
+                .iter()
+                .all(|arg| matches!(arg, ComparisonOperand::Fixed(_)))
+        {
+            let found = candidates.iter().any(|arg| {
+                matches!(arg, ComparisonOperand::Fixed(rhs)
+                    if EQCommandExecutor::compare_values(ignore_case, loose, lhs, rhs))
+            });
+            return Ok(constant_command(comparison_result(found)));
+        }
 
         let cmd = OneOfCommandExecutor {
             ignore_case,
@@ -1276,15 +1274,11 @@ impl CommandExecutor for OneOfCommandExecutor {
                 &value,
                 &candidate_value,
             ) {
-                return Ok(CommandResult::success_with_value(CollectionValue::Bool(
-                    true,
-                )));
+                return Ok(comparison_result(true));
             }
         }
 
-        Ok(CommandResult::error_with_value(CollectionValue::Bool(
-            false,
-        )))
+        Ok(comparison_result(false))
     }
 }
 

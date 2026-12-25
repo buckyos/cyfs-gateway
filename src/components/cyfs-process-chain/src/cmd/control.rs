@@ -4,6 +4,7 @@ use super::exec::{
 use super::types::*;
 use crate::block::{BlockExecuter, CommandArg, CommandArgs, Expression};
 use crate::chain::{Context, ParserContext};
+use crate::collection::CollectionValue;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -410,6 +411,19 @@ EXAMPLES:
     }
 }
 
+// A missing control argument returns the empty string. List/map literals,
+// variables and substitutions still need a fresh evaluation per invocation.
+fn constant_control(
+    arg: Option<&CommandArg>,
+    make: impl FnOnce(CollectionValue) -> CommandResult,
+) -> Option<CommandExecutorRef> {
+    let value = match arg {
+        None => CollectionValue::String(String::new()),
+        Some(arg) => arg.literal_value()?,
+    };
+    Some(constant_command(make(value)))
+}
+
 impl CommandParser for ReturnCommandParser {
     fn group(&self) -> CommandGroup {
         CommandGroup::Control
@@ -447,9 +461,15 @@ impl CommandParser for ReturnCommandParser {
         })?;
 
         // Get the optional return value
-        let value = matches.index_of("value").map(|index| args[index].clone());
+        let value = matches.index_of("value").map(|index| &args[index]);
 
-        let cmd = ReturnCommandExecutor::new(from_level, value);
+        if let Some(command) =
+            constant_control(value, |v| CommandResult::return_with_value(from_level, v))
+        {
+            return Ok(command);
+        }
+
+        let cmd = ReturnCommandExecutor::new(from_level, value.cloned());
         Ok(Arc::new(Box::new(cmd)))
     }
 }
@@ -588,9 +608,15 @@ impl CommandParser for ErrorCommandParser {
         })?;
 
         // Get the optional error value
-        let value = matches.index_of("value").map(|index| args[index].clone());
+        let value = matches.index_of("value").map(|index| &args[index]);
 
-        let cmd = ErrorCommandExecutor::new(from_level, value);
+        if let Some(command) = constant_control(value, |v| {
+            CommandResult::return_error_with_value(from_level, v)
+        }) {
+            return Ok(command);
+        }
+
+        let cmd = ErrorCommandExecutor::new(from_level, value.cloned());
         Ok(Arc::new(Box::new(cmd)))
     }
 }
@@ -687,9 +713,13 @@ impl CommandParser for ExitCommandParser {
             })?;
 
         // Get the optional exit value
-        let value = matches.index_of("value").map(|index| args[index].clone());
+        let value = matches.index_of("value").map(|index| &args[index]);
 
-        let cmd = ExitCommandExecutor::new(value);
+        if let Some(command) = constant_control(value, CommandResult::exit_chain_with_value) {
+            return Ok(command);
+        }
+
+        let cmd = ExitCommandExecutor::new(value.cloned());
         Ok(Arc::new(Box::new(cmd)))
     }
 }
@@ -785,9 +815,13 @@ impl CommandParser for BreakCommandParser {
             })?;
 
         // Get the optional break value
-        let value = matches.index_of("value").map(|index| args[index].clone());
+        let value = matches.index_of("value").map(|index| &args[index]);
 
-        let cmd = BreakCommandExecutor::new(value);
+        if let Some(command) = constant_control(value, CommandResult::break_with_value) {
+            return Ok(command);
+        }
+
+        let cmd = BreakCommandExecutor::new(value.cloned());
         Ok(Arc::new(Box::new(cmd)))
     }
 }

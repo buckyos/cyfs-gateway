@@ -420,7 +420,33 @@ impl CommandResult {
 // CommandExecutor is the trait for executing a command
 #[async_trait::async_trait]
 pub trait CommandExecutor: Send + Sync {
+    /// Optional synchronous execution for an already linked command. Return
+    /// None without side effects to run exec instead. Some (including an
+    /// error) completes the invocation and must have the same semantics as exec.
+    fn try_exec_ready(&self, _context: &Context) -> Option<Result<CommandResult, String>> {
+        None
+    }
+
     async fn exec(&self, context: &Context) -> Result<CommandResult, String>;
 }
 
 pub type CommandExecutorRef = Arc<Box<dyn CommandExecutor>>;
+
+// Only use for context-free commands with immutable scalar results. Keep
+// the regular async entry point for callers outside the block interpreter.
+struct ConstantCommand(CommandResult);
+
+pub(super) fn constant_command(result: CommandResult) -> CommandExecutorRef {
+    Arc::new(Box::new(ConstantCommand(result)))
+}
+
+#[async_trait::async_trait]
+impl CommandExecutor for ConstantCommand {
+    fn try_exec_ready(&self, _: &Context) -> Option<Result<CommandResult, String>> {
+        Some(Ok(self.0.clone()))
+    }
+
+    async fn exec(&self, _: &Context) -> Result<CommandResult, String> {
+        Ok(self.0.clone())
+    }
+}
