@@ -191,6 +191,85 @@ fn report(c: Config, run: Run, high: u64, placement: &Placement, intervals: [Opt
     }
 }
 
+fn connection_details(
+    out: &mut dyn std::io::Write,
+    config: Config,
+    run: &Run,
+    high: u64,
+) -> std::io::Result<()> {
+    let proto = if config.h2 { "h2" } else { "h1" };
+    let sched = config.schedule;
+    let stop = ns(sched.due(sched.runs));
+    let burst = sched.burst.unwrap_or(0);
+    for conn in 0..config.connections {
+        let samples = || run.samples.iter().skip(conn).step_by(config.connections);
+        let events: Vec<_> = samples()
+            .map(|s| Completion {
+                due: ns(s.due - run.start),
+                end: ns(s.end - run.start),
+            })
+            .collect();
+        let mut peak = &events[0];
+        let mut streak = 0;
+        let mut longest = 0;
+        for e in &events {
+            if e.end - e.due > peak.end - peak.due {
+                peak = e;
+            }
+            streak = if e.end - e.due > high { streak + 1 } else { 0 };
+            longest = longest.max(streak);
+        }
+        let rtt = rate::percentiles(samples().map(|s| ns(s.end - s.sent)).collect());
+        let over = samples().filter(|s| ns(s.end - s.sent) > high).count();
+        let total = rate::percentiles(events.iter().map(|e| e.end - e.due).collect());
+        let pending = backlog(&events, stop, high);
+        let drain = events
+            .iter()
+            .map(|e| e.end)
+            .max()
+            .unwrap()
+            .saturating_sub(stop);
+        write!(
+            out,
+            "{},{proto},{},{},{},{burst},{conn},{},{high},{},{},{},{},{},{},{longest},{},{over},{drain}",
+            config.case,
+            config.connections,
+            config.limit(),
+            sched.rate,
+            events.len(),
+            total[2],
+            peak.end - peak.due,
+            peak.due,
+            pending.peak,
+            pending.recovery.len(),
+            pending.censored,
+            rtt[2]
+        )?;
+        if config.h2 {
+            writeln!(out, ",,,,,,,,")?;
+        } else {
+            let p = backlog::serial_peak(
+                samples().map(|s| [s.due, s.queued, s.sent, s.end].map(|t| ns(t - run.start))),
+                high,
+            );
+            assert_eq!(p.elapsed, p.producer + p.submit + p.roundtrip);
+            writeln!(
+                out,
+                ",{},{},{},{},{},{},{},{}",
+                p.count,
+                p.elapsed,
+                p.producer,
+                p.submit,
+                p.roundtrip,
+                p.longest_roundtrip,
+                p.capped_peak,
+                p.immediate_peak
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     log::set_max_level(log::LevelFilter::Off);
     let number = |name: &'static str| {
@@ -275,6 +354,12 @@ fn main() {
                 .help("Age of oldest pending request, recovery at half this age"),
         )
         .arg(
+            Arg::new("connection-details")
+                .long("connection-details")
+                .value_name("NEW_CSV")
+                .help("Save per-connection queue and serial H1 peak statistics after each run"),
+        )
+        .arg(
             Arg::new("no-handler-timing")
                 .long("no-handler-timing")
                 .action(ArgAction::SetTrue)
@@ -320,6 +405,14 @@ fn main() {
         )
         .exit();
     }
+    use std::io::Write;
+    let mut details = args.get_one::<String>("connection-details").map(|path| {
+        let mut file = std::fs::File::create_new(path).unwrap_or_else(|e| {
+            app.error(clap::error::ErrorKind::Io,format!("cannot create {path}: {e}")).exit()
+        });
+        writeln!(file,"case,protocol,connections,streams,rate,burst_rate,connection,requests,threshold_ns,total_p999_ns,max_total_ns,peak_due_ns,peak_outstanding,recovered,censored,longest_over_threshold,roundtrip_p999_ns,roundtrip_over_threshold,drain_ns,busy_requests,busy_ns,busy_producer_ns,busy_submit_ns,busy_roundtrip_ns,busy_max_roundtrip_ns,capped_rtt_peak_ns,immediate_submit_peak_ns").unwrap();
+        file
+    });
     print!(
         "case,protocol,connections,streams,workers,clients,requests,rate,burst_rate,requests_per_sec,max_inflight_per_conn"
     );
@@ -350,13 +443,12 @@ fn main() {
                     clients: value("clients"),
                     schedule: Schedule { runs, rate, burst },
                 };
-                report(
-                    config,
-                    connections::measure(config, &placement, intervals),
-                    value("threshold-us") as u64 * 1000,
-                    &placement,
-                    intervals,
-                );
+                let run = connections::measure(config, &placement, intervals);
+                let high = value("threshold-us") as u64 * 1000;
+                if let Some(file) = &mut details {
+                    connection_details(file, config, &run, high).expect("write connection details");
+                }
+                report(config, run, high, &placement, intervals);
             }
         }
     }

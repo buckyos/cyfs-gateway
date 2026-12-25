@@ -337,3 +337,30 @@ fn placements_use_distinct_allowed_cpus_and_leave_the_caller_alone() {
         }
     }
 }
+
+#[test]
+fn serial_peak_separates_accumulation_from_one_late_response() {
+    let cases = [
+        [0, 1, 3, 14],
+        [10, 13, 15, 28], // producer lateness hidden by previous response
+        [20, 30, 31, 45], // only two more ns of exposed producer lateness
+        [60, 60, 61, 73], // new busy period
+    ];
+    let p = backlog::serial_peak(cases.into_iter(), 10);
+    assert_eq!(p.count, 3);
+    assert_eq!(p.elapsed, 45);
+    assert_eq!((p.producer, p.submit, p.roundtrip), (3, 4, 38));
+    assert_eq!(p.longest_roundtrip, 14);
+    assert_eq!(p.capped_peak, 21);
+    assert_eq!(p.immediate_peak, 24);
+    let no_cap = backlog::serial_peak(cases.into_iter(), 100);
+    assert_eq!(no_cap.capped_peak, 25);
+}
+
+#[test]
+fn serial_peak_resets_at_an_idle_boundary_but_replays_the_whole_connection() {
+    let cases = [[0, 0, 0, 12], [12, 12, 12, 37], [40, 50, 57, 59]];
+    let p = backlog::serial_peak(cases.into_iter(), 3);
+    assert_eq!((p.count, p.elapsed, p.roundtrip), (1, 25, 25));
+    assert_eq!((p.capped_peak, p.immediate_peak), (19, 25));
+}

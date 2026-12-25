@@ -91,3 +91,56 @@ pub fn cooldown(samples: &[Completion], start: u64, stop: u64, low: u64) -> Opti
     }
     Some(now - start)
 }
+
+// A non-pipelined H1 connection has exactly one predecessor. Attribute only
+// work that isn't hidden behind that predecessor to the next request.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SerialPeak {
+    pub count: usize,
+    pub elapsed: u64,
+    pub producer: u64,
+    pub submit: u64,
+    pub roundtrip: u64,
+    pub longest_roundtrip: u64,
+    pub capped_peak: u64,
+    pub immediate_peak: u64,
+}
+
+// Input is (planned, enqueued, submitted, complete), in ns since run start.
+// Two independent replays keep arrivals fixed and either limit each RTT or
+// remove the client gap after the previous response. Neither predicts a new
+// throughput: they hold the other measured costs fixed.
+pub fn serial_peak(samples: impl Iterator<Item = [u64; 4]>, cap: u64) -> SerialPeak {
+    let mut current = SerialPeak::default();
+    let mut peak = SerialPeak::default();
+    let (mut capped_peak, mut immediate_peak) = (0u64, 0u64);
+    let (mut previous, mut start, mut largest) = (0, 0, 0);
+    let (mut capped, mut immediate) = (0u64, 0u64);
+    for [due, queued, sent, end] in samples {
+        assert!(due <= queued && queued <= sent && previous <= sent && sent <= end);
+        if previous <= due {
+            current = SerialPeak::default();
+            start = due;
+        }
+        let submit = sent - previous.max(queued);
+        let rtt = end - sent;
+        current.count += 1;
+        current.elapsed = end - start;
+        current.producer += queued.saturating_sub(previous.max(due));
+        current.submit += submit;
+        current.roundtrip += rtt;
+        current.longest_roundtrip = current.longest_roundtrip.max(rtt);
+        if end - due > largest || peak.count == 0 {
+            largest = end - due;
+            peak = current;
+        }
+        previous = end;
+        capped = capped.max(queued) + submit + rtt.min(cap);
+        immediate = immediate.max(queued) + rtt;
+        capped_peak = capped_peak.max(capped - due);
+        immediate_peak = immediate_peak.max(immediate - due);
+    }
+    peak.capped_peak = capped_peak;
+    peak.immediate_peak = immediate_peak;
+    peak
+}
