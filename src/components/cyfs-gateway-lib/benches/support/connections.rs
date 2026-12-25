@@ -1,4 +1,6 @@
 //! Persistent loopback clients and the gateway use independent Tokio runtimes.
+#[path = "placement.rs"]
+pub mod placement;
 use super::{backlog::Schedule, requests};
 use cyfs_gateway_lib::{
     HttpServer, ServerError, ServerManager, ServerResult, StreamInfo, hyper_serve_http,
@@ -11,15 +13,16 @@ use hyper::{
     client::conn::{http1, http2},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use placement::{Placement, Pools, Snapshot, Workers, bind, delta, read_schedstat, schedstat_path};
 use std::{
     hint::spin_loop,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     thread::ThreadId,
     time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    runtime::{Builder, Handle},
+    runtime::Handle,
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
@@ -104,46 +107,13 @@ pub struct Sample {
     pub end: Instant,
 }
 
-// Sample the gateway threads only at the edges of the measured interval.
-// Linux schedstat gives CPU time and runnable time waiting for a CPU.
-// Unsupported or incomplete counters stay absent instead of reporting zero.
-#[derive(Default, Clone)]
-pub struct GatewayThreads(Arc<Mutex<Vec<std::path::PathBuf>>>);
-
-impl GatewayThreads {
-    fn register(&self) {
-        if cfg!(target_os = "linux")
-            && let Ok(thread) = std::fs::read_link("/proc/thread-self")
-        {
-            self.0
-                .lock()
-                .unwrap()
-                .push(std::path::Path::new("/proc").join(thread).join("schedstat"));
-        }
-    }
-
-    fn snapshot(&self, workers: usize) -> Option<[u64; 2]> {
-        let paths = self.0.lock().unwrap();
-        if paths.len() != workers {
-            return None;
-        }
-        let mut total = [0u64; 2];
-        for path in paths.iter() {
-            let data = std::fs::read_to_string(path).ok()?;
-            let mut fields = data.split_whitespace();
-            for sum in &mut total {
-                *sum = sum.checked_add(fields.next()?.parse().ok()?)?;
-            }
-        }
-        Some(total)
-    }
-}
-
 pub struct Run {
     pub start: Instant,
     pub samples: Vec<Sample>,
     pub max_inflight: usize,
-    pub gateway_time: Option<[u64; 2]>,
+    pub gateway: Snapshot,
+    pub client: Snapshot,
+    pub producer: Option<[u64; 2]>,
 }
 
 enum Client {
@@ -279,7 +249,7 @@ async fn drive(
 pub async fn run_connections(
     config: Config,
     gateway: Handle,
-    threads: &GatewayThreads,
+    pools: &Pools,
     inner: Arc<dyn HttpServer>,
     location: &'static str,
     post: bool,
@@ -354,8 +324,14 @@ pub async fn run_connections(
     }
     // One dedicated producer. Never stop the clock when a client has no
     // free stream. All jobs are bounded by the requested sample count.
-    let before = threads.snapshot(config.workers);
-    let start = tokio::task::spawn_blocking(move || {
+    let client = Handle::current();
+    let gateway_before = pools.gateway.snapshot(&gateway);
+    let client_before = pools.client.snapshot(&client);
+    let producer = pools.producer.clone();
+    let (start, producer) = tokio::task::spawn_blocking(move || {
+        bind(&producer).expect("producer CPU placement failed");
+        let path = schedstat_path();
+        let before = path.as_deref().and_then(read_schedstat);
         let start = Instant::now() + Duration::from_millis(3);
         for id in 0..total {
             let due = start + config.schedule.due(id);
@@ -370,7 +346,8 @@ pub async fn run_connections(
                 })
                 .unwrap();
         }
-        start
+        let after = path.as_deref().and_then(read_schedstat);
+        (start, delta(before, after))
     })
     .await
     .unwrap();
@@ -381,12 +358,8 @@ pub async fn run_connections(
         max_inflight = max_inflight.max(peak);
         samples.append(&mut part);
     }
-    let gateway_time = before.and_then(|start| {
-        let end = threads.snapshot(config.workers)?;
-        let cpu = end[0].checked_sub(start[0])?;
-        let wait = end[1].checked_sub(start[1])?;
-        (cpu > 0).then_some([cpu, wait])
-    });
+    let gateway = pools.gateway.snapshot(&gateway).since(gateway_before);
+    let client = pools.client.snapshot(&client).since(client_before);
     while let Some(result) = drivers.join_next().await {
         result.unwrap().unwrap();
     }
@@ -398,24 +371,27 @@ pub async fn run_connections(
         start,
         samples,
         max_inflight,
-        gateway_time,
+        gateway,
+        client,
+        producer,
     }
 }
 
-pub fn measure(config: Config) -> Run {
-    let threads = GatewayThreads::default();
-    let tracker = threads.clone();
-    let gateway = Builder::new_multi_thread()
-        .worker_threads(config.workers)
-        .on_thread_start(move || tracker.register())
-        .enable_all()
-        .build()
-        .unwrap();
-    let clients = Builder::new_multi_thread()
-        .worker_threads(config.clients)
-        .enable_all()
-        .build()
-        .unwrap();
+pub fn measure(config: Config, placement: &Placement, intervals: [Option<u32>; 2]) -> Run {
+    let (gateway, server_threads) =
+        Workers::start("pc-gateway", 0, config.workers, placement, intervals[0]);
+    let (clients, client_threads) = Workers::start(
+        "pc-client",
+        config.workers,
+        config.clients,
+        placement,
+        intervals[1],
+    );
+    let pools = Pools {
+        gateway: server_threads,
+        client: client_threads,
+        producer: placement.producer().to_vec(),
+    };
     let manager = Arc::new(ServerManager::new());
     let (_, script, post, location) = *requests::HANDLERS
         .iter()
@@ -429,7 +405,7 @@ pub fn measure(config: Config) -> Run {
             run_connections(
                 config,
                 gateway.handle().clone(),
-                &threads,
+                &pools,
                 server,
                 location,
                 post,

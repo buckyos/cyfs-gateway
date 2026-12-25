@@ -13,14 +13,14 @@ mod requests;
 
 use backlog::{Completion, Schedule, backlog, cooldown};
 use clap::{Arg, ArgAction, Command, value_parser};
-use connections::{Config, Run};
+use connections::{Config, Run, placement::Placement};
 use std::{collections::HashMap, time::Duration};
 
 fn ns(d: Duration) -> u64 {
     d.as_nanos().try_into().unwrap()
 }
 
-fn report(c: Config, run: Run, high: u64) {
+fn report(c: Config, run: Run, high: u64, placement: &Placement, intervals: [Option<u32>; 2]) {
     let samples = &run.samples;
     let schedule = c.schedule;
     let stop = ns(schedule.due(schedule.runs));
@@ -157,15 +157,31 @@ fn report(c: Config, run: Run, high: u64) {
         }
     }
     print!(",{}", u8::from(c.handler_timing));
-    if let Some([cpu, wait]) = run.gateway_time {
-        println!(
-            ",{},{}",
-            cpu / samples.len() as u64,
-            wait / samples.len() as u64
-        );
-    } else {
-        println!(",,");
+    let n = samples.len() as u64;
+    for stats in [run.gateway.scheduler, run.client.scheduler, run.producer] {
+        if let Some([cpu, wait]) = stats {
+            print!(",{},{}", cpu / n, wait / n);
+        } else {
+            print!(",,");
+        }
     }
+    for stats in [run.gateway.tokio, run.client.tokio] {
+        if let Some([busy, parks]) = stats {
+            print!(",{},{}", busy / n, parks);
+        } else {
+            print!(",,");
+        }
+    }
+    let order = placement
+        .order
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join("|");
+    let [gateway, client] = intervals.map(|i| i.map(|x| x.to_string()).unwrap_or_default());
+    print!(",{},{order},{gateway},{client}", placement.mode);
+    print_quant(quant(|s| s.end - s.sent));
+    println!();
 }
 
 fn main() {
@@ -217,6 +233,19 @@ fn main() {
                 .help("Client Tokio workers"),
         )
         .arg(
+            Arg::new("affinity").long("affinity")
+                .value_parser(["free", "producer", "group", "worker"])
+                .default_value("free")
+                .help("Linux CPU placement: free, separate producer, separate pools, or pin each worker"),
+        )
+        .arg(
+            Arg::new("cpu-order").long("cpu-order")
+                .value_parser(value_parser!(usize)).value_delimiter(',')
+                .help("One distinct allowed CPU per gateway worker, then client workers, then producer. Defaults to the first allowed CPUs"),
+        )
+        .arg(number("gateway-interval").help("Gateway Tokio event_interval in tasks (default: runtime setting)"))
+        .arg(number("client-interval").help("Client Tokio event_interval in tasks (default: runtime setting)"))
+        .arg(
             number("runs")
                 .default_value("32768")
                 .help("Measured requests per case"),
@@ -263,6 +292,18 @@ fn main() {
     } else {
         value("runs")
     };
+    let cpus = args
+        .get_many::<usize>("cpu-order")
+        .map(|it| it.copied().collect())
+        .unwrap_or_default();
+    let mode = args.get_one::<String>("affinity").unwrap();
+    let placement =
+        Placement::new(mode, cpus, value("workers"), value("clients")).unwrap_or_else(|msg| {
+            app.error(clap::error::ErrorKind::ValueValidation, msg)
+                .exit()
+        });
+    let intervals =
+        ["gateway-interval", "client-interval"].map(|k| args.get_one::<u32>(k).copied());
     let connections = value("connections");
     let burst = args.get_one::<u32>("burst-rate").copied();
     if runs < connections || (burst.is_some() && runs < 3) {
@@ -286,7 +327,7 @@ fn main() {
         print!(",{field}_p50_ns,{field}_p99_ns,{field}_p999_ns");
     }
     println!(
-        ",threshold_ns,over_threshold,tail_count,tail_conn_peak_pct,tail_worker_peak_pct,peak_outstanding,recovered,censored,recovery_p50_ns,recovery_p90_ns,recovery_max_ns,drain_ns,cooldown_ns,cooldown_censored,before_p999_ns,burst_p999_ns,after_p999_ns,burst_completions_per_sec,outstanding_at_cooldown,tail_producer_pct,tail_client_queue_pct,tail_ingress_pct,tail_handler_pct,tail_response_pct,handler_timing,gateway_cpu_ns_per_req,gateway_runqueue_ns_per_req"
+        ",threshold_ns,over_threshold,tail_count,tail_conn_peak_pct,tail_worker_peak_pct,peak_outstanding,recovered,censored,recovery_p50_ns,recovery_p90_ns,recovery_max_ns,drain_ns,cooldown_ns,cooldown_censored,before_p999_ns,burst_p999_ns,after_p999_ns,burst_completions_per_sec,outstanding_at_cooldown,tail_producer_pct,tail_client_queue_pct,tail_ingress_pct,tail_handler_pct,tail_response_pct,handler_timing,gateway_cpu_ns_per_req,gateway_runqueue_ns_per_req,client_cpu_ns_per_req,client_runqueue_ns_per_req,producer_cpu_ns_per_req,producer_runqueue_ns_per_req,gateway_busy_ns_per_req,gateway_parks,client_busy_ns_per_req,client_parks,affinity,cpu_order,gateway_interval,client_interval,roundtrip_p50_ns,roundtrip_p99_ns,roundtrip_p999_ns"
     );
     for name in args.get_many::<String>("case").unwrap() {
         let case = requests::HANDLERS.iter().find(|h| h.0 == name).unwrap().0;
@@ -304,8 +345,10 @@ fn main() {
                 };
                 report(
                     config,
-                    connections::measure(config),
+                    connections::measure(config, &placement, intervals),
                     value("threshold-us") as u64 * 1000,
+                    &placement,
+                    intervals,
                 );
             }
         }

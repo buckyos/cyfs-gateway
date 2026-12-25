@@ -10,7 +10,11 @@ mod rate;
 mod requests;
 
 use backlog::{Completion, Schedule, backlog, cooldown};
-use connections::{Config, run_connections};
+use connections::{
+    Config,
+    placement::{Placement, Pools, delta},
+    run_connections,
+};
 use cyfs_gateway_lib::{HttpServer, ServerError, ServerManager, ServerResult, StreamInfo};
 use http::{Response, Version};
 use http_body_util::combinators::BoxBody;
@@ -119,10 +123,14 @@ fn post_load_drain_is_not_recovery_under_load() {
 fn persistent_routes_preserve_host_post_headers_and_timing() {
     for h2 in [false, true] {
         let cfg = config(h2);
-        let run = connections::measure(cfg);
+        let run = connections::measure(
+            cfg,
+            &Placement::new("free", vec![], cfg.workers, cfg.clients).unwrap(),
+            [None, None],
+        );
         assert_eq!(run.samples.len(), cfg.schedule.runs);
         assert!((1..=cfg.limit()).contains(&run.max_inflight));
-        if let Some([cpu, _]) = run.gateway_time {
+        if let Some([cpu, _]) = run.gateway.scheduler {
             assert!(cpu > 0);
         }
         for (i, s) in run.samples.iter().enumerate() {
@@ -142,7 +150,11 @@ fn uninstrumented_connections_still_validate_responses_and_collect_client_times(
             handler_timing: false,
             ..config(h2)
         };
-        let run = connections::measure(cfg);
+        let run = connections::measure(
+            cfg,
+            &Placement::new("free", vec![], cfg.workers, cfg.clients).unwrap(),
+            [None, None],
+        );
         assert_eq!(run.samples.len(), cfg.schedule.runs);
         for s in run.samples {
             assert!(s.handler.is_none());
@@ -202,7 +214,7 @@ async fn two_http2_streams_reach_the_server_on_one_socket() {
         run_connections(
             cfg,
             tokio::runtime::Handle::current(),
-            &connections::GatewayThreads::default(),
+            &Pools::default(),
             server.clone(),
             requests::HOST_LOCATION,
             false,
@@ -215,4 +227,63 @@ async fn two_http2_streams_reach_the_server_on_one_socket() {
         server.calls.load(Ordering::Relaxed),
         connections::WARMUP + cfg.schedule.runs
     );
+}
+
+#[test]
+fn scheduler_deltas_do_not_turn_missing_or_reset_counters_into_zero() {
+    assert_eq!(delta(Some([8, 11]), Some([13, 11])), Some([5, 0]));
+    assert_eq!(delta(None, Some([13, 11])), None);
+    assert_eq!(delta(Some([8, 11]), Some([13, 10])), None);
+    assert_eq!(delta(Some([8, 11]), Some([7, 15])), None);
+    assert_eq!(delta(Some([8, 11]), Some([8, 11])), None);
+    assert!(Placement::new("free", vec![0], 1, 1).is_err());
+    assert!(Placement::new("unknown", vec![], 1, 1).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn placements_use_distinct_allowed_cpus_and_leave_the_caller_alone() {
+    use connections::placement::allowed_cpus;
+    let allowed = allowed_cpus().unwrap();
+    assert!(Placement::new("worker", vec![allowed[0]; 3], 1, 1).is_err());
+    assert!(Placement::new("worker", vec![allowed[0]], 1, 1).is_err());
+    assert!(Placement::new("group", vec![usize::MAX, 0, 1], 1, 1).is_err());
+    if allowed.len() < 4 {
+        return;
+    }
+    let order: Vec<_> = allowed.iter().rev().take(4).copied().collect();
+    for mode in ["producer", "group", "worker"] {
+        let layout = Placement::new(mode, order.clone(), 2, 1).unwrap();
+        assert_eq!(layout.mode, mode);
+        assert_eq!(layout.producer(), &order[3..]);
+        match mode {
+            "producer" => {
+                assert_eq!(layout.mask(0, 2, 0), &order[..3]);
+                assert_eq!(layout.mask(2, 1, 0), &order[..3]);
+            }
+            "group" => {
+                assert_eq!(layout.mask(0, 2, 1), &order[..2]);
+                assert_eq!(layout.mask(2, 1, 0), &order[2..3]);
+            }
+            _ => {
+                assert_eq!(layout.mask(0, 2, 1), &order[1..2]);
+                assert_eq!(layout.mask(2, 1, 0), &order[2..3]);
+            }
+        }
+        let cfg = Config {
+            clients: 1,
+            ..config(mode == "worker")
+        };
+        let run = connections::measure(cfg, &layout, [Some(8), Some(17)]);
+        assert_eq!(run.samples.len(), cfg.schedule.runs);
+        assert_eq!(allowed_cpus().unwrap(), allowed);
+        for snapshot in [run.gateway, run.client] {
+            if let Some([busy, _]) = snapshot.tokio {
+                assert!(busy > 0);
+            }
+        }
+        if let Some([cpu, _]) = run.producer {
+            assert!(cpu > 0);
+        }
+    }
 }
