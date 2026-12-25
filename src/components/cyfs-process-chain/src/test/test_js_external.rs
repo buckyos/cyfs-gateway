@@ -569,3 +569,57 @@ async fn js_scope_preserves_live_context_and_owned_maps_but_expires_old_fork() -
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn js_scope_linked_command_survives_registration_owner() -> Result<(), String> {
+    let (owner, exec) = js_scope_fixture(
+        r#"call probe && return --from lib "ok";"#,
+        "let n = 0; function probe(ctx) { return ++n <= 2; }",
+    )
+    .await?;
+    drop(owner);
+    for _ in 0..2 {
+        assert_eq!(exec.fork().execute_lib().await?.value(), "ok");
+    }
+    Ok(())
+}
+
+#[test]
+fn js_worker_leaves_tokio_blocking_pool_available() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (_owner, _exec) = js_scope_fixture("call probe;", "function probe(ctx) {return true;}")
+            .await
+            .unwrap();
+        // A permanent blocking join on the live JS worker would prevent this
+        // independent task from starting until the environment is dropped.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::task::spawn_blocking(|| ()),
+        )
+        .await
+        .expect("blocking pool occupied by JS executor")
+        .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn js_worker_explicit_finalize_stops_linked_commands() -> Result<(), String> {
+    let factory = ExternalCommandFactory::new();
+    factory
+        .register_js_external_command("probe", "function probe(ctx) {return true;}".into())
+        .await?;
+    let hook = HookPoint::new("js-stop");
+    hook.load_process_chain_lib("js", 0, r#"<root><process_chain id="route"><block id="entry">call probe;</block></process_chain></root>"#).await?;
+    let env = HookPointEnv::new("js-stop", std::env::temp_dir());
+    env.register_external_command("probe", factory.get_command("probe").unwrap())?;
+    let exec = env.link_hook_point(&hook).await?.prepare_exec_lib("js")?;
+    exec.fork().execute_lib().await?;
+    factory.finalize();
+    assert!(exec.fork().execute_lib().await.is_err());
+    Ok(())
+}

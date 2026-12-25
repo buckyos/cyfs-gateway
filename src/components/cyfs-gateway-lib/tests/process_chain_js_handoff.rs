@@ -53,6 +53,7 @@ async fn js_scalar_command_releases_request_for_handoff() {
     .await
     .unwrap();
     let server = gateway(&manager, &js, "call allow_host $REQ_host || reject;", None).await;
+    drop(js);
     let response = server
         .serve_request(requests::request(), requests::info())
         .await
@@ -93,6 +94,7 @@ async fn js_header_maps_expire_after_handoff_even_if_saved() {
         Some(r#"call stamp $RESP "RESP" "x-post";"#),
     )
     .await;
+    drop(js);
     for host in ["one.example", "two.example", "three.example"] {
         let mut req = requests::request();
         req.headers_mut().insert("host", host.parse().unwrap());
