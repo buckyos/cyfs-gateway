@@ -486,6 +486,38 @@ async fn run(runs: u32, check: bool) {
     // the cost of constructing StreamInfo, just like the regular handlers.
     let fixed =
         requests::checked_handler(&manager, requests::FIXED, false, requests::LOCATION).await;
+    // The outer boxed future reserves enough space for the largest suspended
+    // branch. Track it separately from allocator requests inside that future.
+    let future = fixed.serve_request(requests::request(), requests::info());
+    eprintln!(
+        "future_bytes http_serve={}",
+        size_of_val(future.as_ref().get_ref())
+    );
+    drop(future);
+
+    // A normal redirect with query, credentials, compression and logging
+    // metadata. Include building the request, just like http_return.
+    let rich = measure("http_rich_metadata", runs, async || {
+        let mut req = requests::request();
+        *req.uri_mut() = "/api/node1/admin/dir/file?presence=yes&long=query-data-goes-here"
+            .parse()
+            .unwrap();
+        for (name, value) in [
+            ("user-agent", "Example browser agent with a longer name"),
+            ("referer", "https://origin.example/path?token=dummy"),
+            ("authorization", "example"),
+            ("x-forwarded-for", "192.0.2.1"),
+            ("accept-encoding", "gzip, br"),
+        ] {
+            req.headers_mut().insert(name, value.parse().unwrap());
+        }
+        let resp = fixed.serve_request(req, requests::info()).await.unwrap();
+        assert_eq!(resp.status(), 302);
+        assert_eq!(resp.headers()["location"], requests::LOCATION);
+        resp
+    })
+    .await;
+
     let minimal = measure("http_no_addresses", runs, async || {
         fixed
             .serve_request(requests::request(), Default::default())
@@ -513,6 +545,7 @@ async fn run(runs: u32, check: bool) {
         standard.check_budget("http_return", http_register, runs, 57);
         minimal.check_budget("http_no_addresses", http_register, runs, 37);
         full.check_budget("http_full_info", standard, runs, 37);
+        rich.check_budget("http_rich_metadata", standard, runs, 18);
     }
 
     for n in [1, 8, 32] {
