@@ -724,6 +724,23 @@ cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_rate -- --wo
 - 观察总延迟达到或超过 p99.9 的全部请求。记录样本数 `tail_count`、按线程编号排序的计数 `tail_by_worker` 和单个线程的最高占比 `tail_peak_pct`。并列值全部计入。单轮样本少时，集中度不适合用于判断调度问题。
 - 比较时交叉轮换版本顺序，记录 CPU 范围、中位数、分散程度和异常轮次。高负载下若吞吐变好而总延迟变差，延长采样窗口，核对等待分布和线程集中度。该测试不含网络，也不能代替生产流量回放。参见 [HTTP 初始化和尾延迟对照](../../../../doc/process_chain_http_initialization.md)。
 
+### 15.6 真实 HTTP 长连接积压与恢复
+
+```bash
+cd src
+cargo test --locked -p cyfs-gateway-lib --test process_chain_http_connections -- --test-threads=1
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --test --burst-rate 100000
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --protocol h1 --connections 16 --runs 32768 --rate 75000,110000,140000
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --protocol h2 --connections 2 --streams 8 --runs 32768 --rate 50000,75000,100000
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --protocol h2 --connections 2 --streams 8 --runs 49152 --rate 40000 --burst-rate 115000 --case http_route,http_dynamic_return,http_dot_route
+```
+
+- 真实 TCP 回环使用临时端口和预热后的同一批连接。HTTP/1.1 每连接一个在途请求，HTTP/2 使用明文先验协议，每连接最多 `--streams` 个并发流。网关和客户端各用独立 Tokio 运行时，默认 4 和 3 个线程，另有一个忙等发压线程。请根据可用 CPU 和负载扫描确定普通、临界和过载档，示例速率仅供复现。
+- `--runs` 为每个场景的**总请求数**。固定轮转投递，累积等待并追赶所有计划到达。默认匀速，指定 `--burst-rate` 后只改变中间三分之一请求的到达速率。每轮单独保存 CSV。先确认协议、在途数、全程和突发期间的实际完成速率和发压延迟，再对照不同连接数、流数和脚本。
+- `total` 从计划到达到收完并校验响应。对同一批总延迟达到 p99.9 的请求，比较 `tail_client_queue_pct` 等各段累计时间占比，结合连接与网关线程集中度解读。不要相加不同阶段的分位数。Linux 有可用计数器时另报网关线程 CPU 和可运行等待时间。
+- 对每个关键档位追加一次 `--no-handler-timing`，去掉请求标识和服务端计时包装。此时 `handler_timing=0`，处理器、入口、响应三段及网关线程集中度留空，客户端计时及回环响应验证仍保留。不要混合两个模式的样本。
+- 默认以最老未完成请求年龄 1 ms 为积压起点，降至 0.5 ms 计为恢复。分别记录逐连接峰值到恢复的 p90、全局降速到恢复的 `cooldown_ns`、窗口结束时未恢复数及停压后排空时间 `drain_ns`。未恢复样本的时长留空。跨轮同时检查恢复比例和时长。用相同总并发上限、相同到达计划交替测试两个版本。见[长连接实测和原型评估](../../../../doc/process_chain_http_connections.md)。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：
