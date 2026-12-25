@@ -361,7 +361,10 @@ async fn run(runs: u32, check: bool) {
             let extra = match name {
                 "dispatch_forward" | "dispatch_call" | "dispatch_return" | "dispatch_accept"
                 | "dispatch_eq8" | "dispatch_ne8" | "dispatch_oneof8" => 0,
-                "dispatch_dynamic_return" | "dispatch_root_missing" => 1,
+                // A missing root borrows its name and returns an empty string.
+                // Only a hit needs to allocate storage for the nonempty result.
+                "dispatch_root_missing" => 0,
+                "dispatch_dynamic_return" => 1,
                 "dispatch_root_route" => 5,
                 // Two template matches before the fixed forward.
                 "dispatch_route" => 4,

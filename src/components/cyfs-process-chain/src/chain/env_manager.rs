@@ -944,10 +944,11 @@ impl EnvManager {
         coll.insert(key, value).await
     }
 
-    // Let callers that already distinguish paths read a root without carrying
-    // the state of get_inner (including complex collection traversal).
-    pub(crate) fn simple_root_scope(&self, key: &str, level: Option<EnvLevel>) -> Option<&Env> {
-        Self::is_simple_root_key(key).then(|| self.get_env(self.resolve_level(key, level)).as_ref())
+    // The caller has classified the key, but its binding can change between
+    // calls (including after a local assignment in the current block).
+    pub(crate) fn simple_root_scope(&self, key: &str, level: Option<EnvLevel>) -> &Env {
+        debug_assert!(Self::is_simple_root_key(key));
+        self.get_env(self.resolve_level(key, level))
     }
 
     pub async fn get(
@@ -955,8 +956,8 @@ impl EnvManager {
         key: &str,
         level: Option<EnvLevel>,
     ) -> Result<Option<CollectionValue>, String> {
-        if let Some(env) = self.simple_root_scope(key, level) {
-            return env.get(key).await;
+        if Self::is_simple_root_key(key) {
+            return self.simple_root_scope(key, level).get(key).await;
         }
 
         let key_list = Self::parse_var(key);

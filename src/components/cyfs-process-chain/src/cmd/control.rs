@@ -2,7 +2,7 @@ use super::exec::{
     ExecScope, InvokeArgSpec, InvokeCommandExecutor, parse_exec_scope_and_target, parse_invoke_args,
 };
 use super::types::*;
-use crate::block::{BlockExecuter, CommandArg, CommandArgs, Expression};
+use crate::block::{BlockExecuter, CommandArg, CommandArgs, Expression, LinkedRootVar};
 use crate::chain::{Context, ParserContext};
 use crate::collection::CollectionValue;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
@@ -417,19 +417,38 @@ fn control_command(
     arg: Option<&CommandArg>,
     make: impl Fn(CollectionValue) -> CommandResult + Send + Sync + 'static,
 ) -> CommandExecutorRef {
-    let value = match arg {
-        None => CollectionValue::String(String::new()),
-        Some(arg) => match arg.literal_value() {
-            Some(value) => value,
-            None => {
-                return Arc::new(Box::new(DynamicControl {
-                    arg: arg.clone(),
-                    make,
-                }));
-            }
-        },
+    let Some(arg) = arg else {
+        return constant_command(make(CollectionValue::String(String::new())));
     };
-    constant_command(make(value))
+    if let Some(value) = arg.literal_value() {
+        return constant_command(make(value));
+    }
+    if let Some(root) = LinkedRootVar::prepare(arg) {
+        return Arc::new(Box::new(RootControl { root, make }));
+    }
+    Arc::new(Box::new(DynamicControl {
+        arg: arg.clone(),
+        make,
+    }))
+}
+
+// A separate executor keeps the generic argument evaluator's future out of
+// simple returns while retaining Env::get's normal asynchronous semantics.
+struct RootControl<F> {
+    root: LinkedRootVar,
+    make: F,
+}
+
+#[async_trait::async_trait]
+impl<F> CommandExecutor for RootControl<F>
+where
+    F: Fn(CollectionValue) -> CommandResult + Send + Sync,
+{
+    async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
+        let missing = context.env().missing_var_policy();
+        let value = self.root.lookup(context).await?;
+        Ok((self.make)(self.root.resolve(value, missing)?))
+    }
 }
 
 struct DynamicControl<F> {

@@ -4,7 +4,7 @@ use super::types::{
     Block, CaseStatement, CommandArg, CommandItem, Expression, ForStatement, IfStatement, Line,
     MatchResultStatement, Statement,
 };
-use crate::chain::{Context, MissingVarPolicy, ParserContextRef};
+use crate::chain::{Context, EnvManager, MissingVarPolicy, ParserContextRef};
 use crate::cmd::CommandParserFactory;
 use crate::collection::{CollectionValue, MemoryListCollection, MemoryMapCollection};
 use std::borrow::Cow;
@@ -324,6 +324,47 @@ impl LinkedVarPaths {
         if let Ok(segments) = CommandArgEvaluator::parse_var_path(var) {
             self.0.insert(var.to_owned(), segments.into_boxed_slice());
         }
+    }
+}
+
+// Only the validated name survives linking. Never retain a scope, value,
+// visitor or policy from the executor that happened to link the command.
+pub(crate) struct LinkedRootVar(Box<str>);
+
+impl LinkedRootVar {
+    fn is_simple(key: &str) -> bool {
+        !key.contains("??") && EnvManager::is_simple_root_key(key)
+    }
+
+    pub(crate) fn prepare(arg: &CommandArg) -> Option<Self> {
+        let CommandArg::Var(key) = arg else {
+            return None;
+        };
+        Self::is_simple(key).then(|| Self(key.as_str().into()))
+    }
+
+    // Return the Env future directly so the executor only stores one await.
+    pub(crate) fn lookup(
+        &self,
+        context: &Context,
+    ) -> impl Future<Output = Result<Option<CollectionValue>, String>> {
+        let key = &*self.0;
+        debug!("Resolving variable: {}", key);
+        context.env().simple_root_scope(key, None).get(key)
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        value: Option<CollectionValue>,
+        missing: MissingVarPolicy,
+    ) -> Result<CollectionValue, String> {
+        let key = &*self.0;
+        let value = match value {
+            Some(value) => value,
+            None => CommandArgEvaluator::missing_var(key, missing)?,
+        };
+        debug!("Evaluated command arg: Var({:?}), result: {:?}", key, value);
+        Ok(value)
     }
 }
 
@@ -981,14 +1022,30 @@ impl CommandArgEvaluator {
         context: &Context,
     ) -> Result<VarEvalResult, String> {
         let var = var.trim();
-        if !var.contains("??")
-            && let Some(scope) = context.env().simple_root_scope(var, None)
-        {
+        if LinkedRootVar::is_simple(var) {
+            let scope = context.env().simple_root_scope(var, None);
             return Ok(Self::root_result(var, scope.get(var).await?));
         }
         // Paths and coalescing may evaluate nested expressions. Keep their
         // state out of the future embedded by every ordinary argument.
         Box::pin(Self::evaluate_complex_var(var, context)).await
+    }
+
+    fn missing_var(key: &str, policy: MissingVarPolicy) -> Result<CollectionValue, String> {
+        match policy {
+            MissingVarPolicy::Lenient => {
+                warn!(
+                    "Variable '{}' not found in context, using empty string",
+                    key
+                );
+                Ok(CollectionValue::String(String::new()))
+            }
+            MissingVarPolicy::Strict => {
+                let msg = format!("Variable '{}' not found in context", key);
+                error!("{}", msg);
+                Err(msg)
+            }
+        }
     }
 
     fn root_result(key: &str, value: Option<CollectionValue>) -> VarEvalResult {
@@ -1069,20 +1126,7 @@ impl CommandArgEvaluator {
                             // Explicit optional access (?. / ?[]) suppresses strict missing-var errors.
                             CollectionValue::String(String::new())
                         } else {
-                            match policy.missing_var {
-                                MissingVarPolicy::Lenient => {
-                                    warn!(
-                                        "Variable '{}' not found in context, using empty string",
-                                        key
-                                    );
-                                    CollectionValue::String(String::new())
-                                }
-                                MissingVarPolicy::Strict => {
-                                    let msg = format!("Variable '{}' not found in context", key);
-                                    error!("{}", msg);
-                                    return Err(msg);
-                                }
-                            }
+                            Self::missing_var(&key, policy.missing_var)?
                         }
                     }
                 }
@@ -1107,6 +1151,30 @@ impl CommandArgEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_simple_variable_arguments_can_link_as_roots() {
+        for name in ["HOST", "REQ_host", "__value", "变量"] {
+            let root = LinkedRootVar::prepare(&CommandArg::Var(name.into())).unwrap();
+            assert_eq!(&*root.0, name);
+            assert!(LinkedRootVar::prepare(&CommandArg::StringLiteral(name.into())).is_none());
+        }
+        for expr in [
+            "",
+            " HOST ",
+            "REQ.host",
+            "REQ?.host",
+            "REQ[$field]",
+            "a\\.b",
+            "REQ.(key)",
+            "missing??$HOST",
+        ] {
+            assert!(
+                LinkedRootVar::prepare(&CommandArg::Var(expr.into())).is_none(),
+                "{expr}"
+            );
+        }
+    }
 
     #[test]
     fn linked_paths_only_reuse_static_syntax() {
