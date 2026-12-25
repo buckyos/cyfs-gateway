@@ -2367,18 +2367,41 @@ impl ProcessChainHttpServer {
         sources
     }
 
-    async fn create_source_env_vars(
-        global_env: &EnvRef,
-        sources: &RequestSourceInfo,
-    ) -> ServerResult<()> {
-        for (name, value) in [
+    fn source_env_vars(sources: &RequestSourceInfo) -> [(&'static str, Option<&String>); 6] {
+        [
             ("REQ_remote_ip", sources.source_ip.as_ref()),
             ("REQ_remote_port", sources.source_port.as_ref()),
             ("REQ_conn_remote_ip", sources.conn_source_ip.as_ref()),
             ("REQ_conn_remote_port", sources.conn_source_port.as_ref()),
             ("REQ_real_remote_ip", sources.real_source_ip.as_ref()),
             ("REQ_real_remote_port", sources.real_source_port.as_ref()),
-        ] {
+        ]
+    }
+
+    // Capacity only. Count individual IP and port fields since a restored
+    // source may have no port. An invalid destination can overestimate by
+    // two entries. Parsing and registration still happen exactly once.
+    fn stream_var_count(info: Option<&StreamInfo>, sources: Option<&RequestSourceInfo>) -> usize {
+        let source_count = sources.map_or(0, |s| {
+            Self::source_env_vars(s)
+                .iter()
+                .filter(|(_, v)| v.is_some())
+                .count()
+        });
+        source_count
+            + info.map_or(0, |i| {
+                2 * usize::from(i.dst_addr.is_some())
+                    + usize::from(i.source_mac.is_some())
+                    + usize::from(i.source_hostname.is_some())
+                    + usize::from(i.source_online_secs.is_some())
+            })
+    }
+
+    async fn create_source_env_vars(
+        global_env: &EnvRef,
+        sources: &RequestSourceInfo,
+    ) -> ServerResult<()> {
+        for (name, value) in Self::source_env_vars(sources) {
             if let Some(value) = value {
                 global_env
                     .create(name, CollectionValue::String(value.clone()))
@@ -2406,6 +2429,8 @@ impl ProcessChainHttpServer {
 
         let resp_map = HttpResponseHeaderMap::new(resp);
         let global_env = post_executor.global_env();
+        // The post hook also binds RESP.
+        global_env.init_local_with_capacity(1 + Self::stream_var_count(info, sources));
         if let Some(sources) = sources {
             Self::create_source_env_vars(global_env, sources).await?;
         }
@@ -2666,6 +2691,12 @@ impl ProcessChainHttpServer {
         let executor = self.executor.fork();
 
         let global_env = executor.global_env();
+        // Header aliases, REQ, REQ_url and the available stream fields.
+        global_env.init_local_with_capacity(
+            cyfs_process_chain::HTTP_REQUEST_HEADER_VARS.len()
+                + 2
+                + Self::stream_var_count(Some(&info), Some(&sources)),
+        );
         process_chain_vars.req_remote_ip = sources.source_ip.clone();
         process_chain_vars.req_remote_port = sources.source_port.clone();
         process_chain_vars.req_conn_remote_ip = sources.conn_source_ip.clone();

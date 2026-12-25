@@ -861,13 +861,17 @@ fn bench_command_arguments(c: &mut Criterion) {
                 b.iter(|| criterion::black_box(ctx.fork_chain()))
             });
             let keys: Vec<_> = (0..18).map(|i| format!("field{i}")).collect();
-            for count in [1, 11, 18] {
-                group.bench_function(format!("env_create_{count}"), |b| {
+            for (count, reserved) in [(1, false), (11, false), (18, false), (11, true)] {
+                let suffix = if reserved { "_reserved" } else { "" };
+                group.bench_function(format!("env_create_{count}{suffix}"), |b| {
                     b.to_async(&rt).iter(|| async {
                         let env = cyfs_process_chain::Env::new(
                             cyfs_process_chain::EnvLevel::Global,
                             None,
                         );
+                        if reserved {
+                            env.init_local_with_capacity(count);
+                        }
                         for key in &keys[..count] {
                             assert!(
                                 env.create(key, cyfs_process_chain::CollectionValue::Null)

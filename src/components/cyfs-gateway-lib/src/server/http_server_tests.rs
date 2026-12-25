@@ -1366,6 +1366,23 @@ async fn test_process_chain_http_server_concurrent_pre_and_post_isolation() {
     assert!(retired.upgrade().is_none());
 }
 
+#[test]
+fn test_stream_var_count_with_partial_sources() {
+    let count = ProcessChainHttpServer::stream_var_count;
+    assert_eq!(count(None, None), 0);
+    let info = StreamInfo {
+        conn_src_addr: Some("127.0.0.1:4000".into()),
+        source_hostname: Some("edge".into()),
+        ..Default::default()
+    };
+    let mut sources = RequestSourceInfo::from_stream_info(&info);
+    sources.set_real_source("203.0.113.7");
+    // A restored bare IP supplies two IPs without the two matching ports.
+    assert_eq!(count(None, Some(&sources)), 4);
+    assert_eq!(count(Some(&info), None), 1);
+    assert_eq!(count(Some(&info), Some(&sources)), 5);
+}
+
 #[tokio::test]
 async fn test_request_and_post_variables_with_full_and_empty_stream_info() {
     let manager = Arc::new(ServerManager::new());
@@ -1394,6 +1411,11 @@ async fn test_request_and_post_variables_with_full_and_empty_stream_info() {
         source_online_secs: Some("123".into()),
         ..Default::default()
     };
+    let sources = RequestSourceInfo::from_stream_info(&full);
+    assert_eq!(
+        ProcessChainHttpServer::stream_var_count(Some(&full), Some(&sources)),
+        11
+    );
     let malformed = StreamInfo {
         dst_addr: Some("not-a-socket".into()),
         ..Default::default()

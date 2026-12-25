@@ -100,6 +100,17 @@ impl Env {
         }
     }
 
+    /// Hint how many bindings this scope is about to create. A racing writer
+    /// or an already initialized scope wins without losing any bindings.
+    /// This never reserves in parent scopes and does not limit future growth.
+    pub fn init_local_with_capacity(&self, capacity: usize) {
+        if capacity > 0 {
+            self.values.get_or_init(|| {
+                MemoryMapCollection::from_map(OrderedStringMap::with_capacity(capacity))
+            });
+        }
+    }
+
     fn writable_values(&self) -> &MemoryMapCollection {
         self.values.get_or_init(MemoryMapCollection::new)
     }
@@ -220,6 +231,42 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 
+    #[tokio::test]
+    async fn initial_capacity_is_local_and_preserves_bindings() {
+        let parent = Arc::new(Env::new(EnvLevel::Global, None));
+        let child = parent.create_child_env(EnvLevel::Chain);
+        child.init_local_with_capacity(0);
+        assert!(child.values.get().is_none());
+        child.init_local_with_capacity(11);
+        assert!(child.writable_values().data().read().await.capacity() >= 11);
+        assert!(parent.values.get().is_none());
+
+        assert!(
+            parent
+                .create("shared", CollectionValue::Bool(true))
+                .await
+                .unwrap()
+        );
+        assert!(child.create("shared", CollectionValue::Null).await.unwrap());
+        child.init_local_with_capacity(64);
+        assert_eq!(
+            child.get("shared").await.unwrap(),
+            Some(CollectionValue::Null)
+        );
+        for i in 0..64 {
+            let key = format!("key{i}");
+            assert!(child.create(&key, CollectionValue::Null).await.unwrap());
+        }
+        assert_eq!(
+            child.remove("shared").await.unwrap(),
+            Some(CollectionValue::Null)
+        );
+        assert_eq!(
+            child.get("shared").await.unwrap(),
+            Some(CollectionValue::Bool(true))
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_create_in_a_fresh_env_has_one_winner() {
         let env = Arc::new(Env::new(EnvLevel::Global, None));
@@ -230,6 +277,9 @@ mod tests {
             let gate = gate.clone();
             jobs.spawn(async move {
                 gate.wait().await;
+                if i % 2 == 0 {
+                    env.init_local_with_capacity(11);
+                }
                 let value = CollectionValue::String(i.to_string());
                 let first = env.create("shared", value.clone()).await.unwrap();
                 assert!(env.create(&format!("key{i}"), value.clone()).await.unwrap());

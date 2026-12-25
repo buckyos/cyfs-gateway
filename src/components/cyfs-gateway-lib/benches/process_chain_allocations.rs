@@ -210,18 +210,33 @@ async fn run(runs: u32, check: bool) {
         fork
     })
     .await;
-    // Fresh, request-sized batch, with caller-owned keys and scalar values.
-    let keys: Vec<_> = (0..11).map(|i| format!("field{i}")).collect();
-    let batch = measure("env_create_11", runs, async || {
-        let env = cyfs_process_chain::Env::new(cyfs_process_chain::EnvLevel::Global, None);
-        for key in &keys {
-            assert!(env.create(key, CollectionValue::Null).await.unwrap());
+    // Start with the usual 11 HTTP bindings. Additional script variables can
+    // outgrow that hint. Measure both paths with the same prebuilt keys.
+    let keys: Vec<_> = (0..64).map(|i| format!("field{i}")).collect();
+    for (name, count, hint, limit) in [
+        ("env_create_11", 11, 0, 19),
+        ("env_create_11_reserved", 11, 11, 15),
+        ("env_create_14", 14, 0, 22),
+        ("env_create_14_reserved", 14, 11, 19),
+        ("env_create_18", 18, 0, 28),
+        ("env_create_18_reserved", 18, 11, 25),
+        ("env_create_64", 64, 0, 78),
+        ("env_create_64_reserved", 64, 11, 75),
+    ] {
+        let batch = measure(name, runs, async || {
+            let env = cyfs_process_chain::Env::new(cyfs_process_chain::EnvLevel::Global, None);
+            if hint > 0 {
+                env.init_local_with_capacity(hint);
+            }
+            for key in &keys[..count] {
+                assert!(env.create(key, CollectionValue::Null).await.unwrap());
+            }
+            env
+        })
+        .await;
+        if check {
+            batch.check_budget(name, control, runs, limit);
         }
-        env
-    })
-    .await;
-    if check {
-        batch.check_budget("env_create_11", control, runs, 19);
     }
 
     for (name, scope, key) in [
@@ -452,9 +467,9 @@ async fn run(runs: u32, check: bool) {
                 // Each of the first four reads REQ.path once. The last
                 // also reads REQ.method and REQ.host.
                 "http_route" => 8,
-                "http_pre_post" => 46,
+                "http_pre_post" => 44,
                 "http_root_route" => 26,
-                "http_root_pre_post" => 64,
+                "http_root_pre_post" => 62,
                 "http_dot_route" => 18,
                 _ => panic!("missing HTTP allocation budget for {name}"),
             };
@@ -495,9 +510,9 @@ async fn run(runs: u32, check: bool) {
     .await;
     if check {
         let standard = http_return.unwrap();
-        standard.check_budget("http_return", http_register, runs, 61);
-        minimal.check_budget("http_no_addresses", standard, runs, 0);
-        full.check_budget("http_full_info", standard, runs, 39);
+        standard.check_budget("http_return", http_register, runs, 57);
+        minimal.check_budget("http_no_addresses", http_register, runs, 37);
+        full.check_budget("http_full_info", standard, runs, 37);
     }
 
     for n in [1, 8, 32] {
