@@ -25,7 +25,7 @@ struct Counts {
 
 impl Counts {
     // Use a control in the same process to absorb changes to the common
-    // interpreter cost. Allow one extra call per request for measurement noise.
+    // interpreter cost. Each case sets its own allowance per request.
     fn check_budget(self, name: &str, control: Counts, runs: u32, extra: u64) {
         let calls = self.alloc + self.realloc;
         let limit = control.alloc + control.realloc + u64::from(runs) * extra;
@@ -342,16 +342,19 @@ async fn run(runs: u32, check: bool) {
     for (name, exec) in support::dispatch_cases(&env).await {
         let counts = request(name, runs, &exec).await;
         if check {
-            match name {
-                "dispatch_forward" | "dispatch_call" => {
-                    counts.check_budget(name, return_only, runs, 0);
-                }
-                "dispatch_return" | "dispatch_accept" | "dispatch_eq8" | "dispatch_ne8"
-                | "dispatch_oneof8" => counts.check_budget(name, return_only, runs, 0),
+            let extra = match name {
+                "dispatch_forward" | "dispatch_call" | "dispatch_return" | "dispatch_accept"
+                | "dispatch_eq8" | "dispatch_ne8" | "dispatch_oneof8" => 0,
+                "dispatch_dynamic_return" => 1,
+                // Two template matches before the fixed forward.
+                "dispatch_route" => 4,
+                // Includes evaluating the target and parsing the URL at runtime.
+                "dispatch_dynamic_forward" => 14,
                 // One owned string and one boxed async call per dynamic comparison.
-                "dispatch_dynamic_eq8" => counts.check_budget(name, return_only, runs, 16),
-                _ => {}
-            }
+                "dispatch_dynamic_eq8" => 16,
+                _ => panic!("missing allocation budget for {name}"),
+            };
+            counts.check_budget(name, return_only, runs, extra);
         }
     }
 
