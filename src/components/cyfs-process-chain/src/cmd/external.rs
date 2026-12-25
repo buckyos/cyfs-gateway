@@ -29,6 +29,19 @@ pub trait ExternalCommand: Send + Sync {
         Ok(None)
     }
 
+    /// Optional fast path for calls with fixed scalar arguments. The block
+    /// interpreter calls this at execution time, after prepare. Some (including
+    /// an error) completes the call. None must leave all state untouched so
+    /// exec can run exactly once. Direct callers of exec retain the async API.
+    fn try_exec_ready(
+        &self,
+        _context: &Context,
+        _args: &[CollectionValue],
+        _origin_args: &CommandArgs,
+    ) -> Option<Result<CommandResult, String>> {
+        None
+    }
+
     async fn exec(
         &self,
         context: &Context,
@@ -252,10 +265,29 @@ impl ExternalCommandExecutor {
             fixed_values,
         }
     }
+
+    fn finish(&self, result: Result<CommandResult, String>) -> Result<CommandResult, String> {
+        let ret = result.map_err(|e| {
+            let msg = format!("Failed to execute external command: {}", e);
+            error!("{}", msg);
+            msg
+        })?;
+        debug!(
+            "Executed external command: {}, args: {:?}, result: {:?}",
+            self.name, self.args, ret
+        );
+        Ok(ret)
+    }
 }
 
 #[async_trait::async_trait]
 impl CommandExecutor for ExternalCommandExecutor {
+    fn try_exec_ready(&self, context: &Context) -> Option<Result<CommandResult, String>> {
+        let args = self.fixed_values.as_deref()?;
+        let result = self.command.try_exec_ready(context, args, &self.args)?;
+        Some(self.finish(result))
+    }
+
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
         let evaluated;
         let args = if let Some(fixed) = &self.fixed_values {
@@ -271,22 +303,6 @@ impl CommandExecutor for ExternalCommandExecutor {
             &evaluated
         };
 
-        // Execute the command with the provided arguments
-        let ret = self
-            .command
-            .exec(context, args, &self.args)
-            .await
-            .map_err(|e| {
-                let msg = format!("Failed to execute external command: {}", e);
-                error!("{}", msg);
-                msg
-            })?;
-
-        debug!(
-            "Executed external command: {}, args: {:?}, result: {:?}",
-            self.name, self.args, ret
-        );
-
-        Ok(ret)
+        self.finish(self.command.exec(context, args, &self.args).await)
     }
 }

@@ -143,3 +143,95 @@ async fn async_plugin_is_lazy_and_runs_once_per_nested_call() {
     }
     assert_eq!(calls.load(Ordering::Relaxed), 5);
 }
+
+struct ReadyProbe {
+    completed: Arc<AtomicUsize>,
+    fallback: AsyncProbe,
+}
+
+#[async_trait::async_trait]
+impl ExternalCommand for ReadyProbe {
+    fn check(&self, _: &CommandArgs) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn try_exec_ready(
+        &self,
+        _: &Context,
+        args: &[CollectionValue],
+        origin: &CommandArgs,
+    ) -> Option<Result<CommandResult, String>> {
+        assert!(origin.is_literal());
+        assert_eq!(args.len(), origin.len());
+        if args[1].as_str() == Some("wait") {
+            return None;
+        }
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        Some(if args[1].as_str() == Some("fail") {
+            Err("probe failed".into())
+        } else {
+            Ok(CommandResult::success_with_value(args[1].clone()))
+        })
+    }
+
+    async fn exec(
+        &self,
+        context: &Context,
+        args: &[CollectionValue],
+        origin: &CommandArgs,
+    ) -> Result<CommandResult, String> {
+        self.fallback.exec(context, args, origin).await
+    }
+}
+
+#[tokio::test]
+async fn fixed_external_arguments_opt_in_and_fallback_exactly_once() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let completed = Arc::new(AtomicUsize::new(0));
+    let fallback = Arc::new(AtomicUsize::new(0));
+    env.register_external_command(
+        "probe",
+        Arc::new(Box::new(ReadyProbe {
+            completed: completed.clone(),
+            fallback: AsyncProbe(fallback.clone()),
+        })),
+    )
+    .unwrap();
+    let exec = link(
+        r#"
+        eq 1 2 && probe "fail";
+        eq $(probe true) true || reject;
+        eq $(call probe "wait") "wait" || reject;
+        return --from lib $(probe $v);
+    "#,
+        &env,
+    )
+    .await;
+    assert_eq!(completed.load(Ordering::Relaxed), 0);
+    assert_eq!(fallback.load(Ordering::Relaxed), 0);
+    for v in ["a", "b"] {
+        let fork = exec.fork();
+        fork.global_env()
+            .create("v", CollectionValue::String(v.into()))
+            .await
+            .unwrap();
+        assert_eq!(fork.execute_lib().await.unwrap().value(), v);
+    }
+    assert_eq!(completed.load(Ordering::Relaxed), 2);
+    assert_eq!(fallback.load(Ordering::Relaxed), 4);
+
+    // The complete command/line/chain diagnostic must be identical.
+    let plain = HookPointEnv::new("dispatch", std::env::temp_dir());
+    plain
+        .register_external_command(
+            "probe",
+            Arc::new(Box::new(AsyncProbe(Arc::new(AtomicUsize::new(0))))),
+        )
+        .unwrap();
+    let script = "eq 1 1;\ncall probe \"fail\";";
+    let expected = link(script, &plain).await.execute_lib().await.unwrap_err();
+    let actual = link(script, &env).await.execute_lib().await.unwrap_err();
+    assert_eq!(actual, expected);
+    assert_eq!(completed.load(Ordering::Relaxed), 3);
+    assert_eq!(fallback.load(Ordering::Relaxed), 4);
+}

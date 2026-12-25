@@ -951,23 +951,37 @@ impl ExternalCommand for Forward {
         }))))
     }
 
+    fn try_exec_ready(
+        &self,
+        _context: &Context,
+        args: &[CollectionValue],
+        origin_args: &CommandArgs,
+    ) -> Option<Result<CommandResult, String>> {
+        let Some(ForwardCall::Single { spec, decision }) = &self.prepared else {
+            return None;
+        };
+        if origin_args.len() != 2 || !matches!(args, [_, CollectionValue::String(url)] if url == spec)
+        {
+            return None;
+        }
+        Some(Ok(CommandResult::return_with_string(
+            CommandControlLevel::Lib,
+            decision.clone(),
+        )))
+    }
+
     async fn exec(
         &self,
         context: &Context,
         args: &[CollectionValue],
         origin_args: &CommandArgs,
     ) -> Result<CommandResult, String> {
+        // Direct async callers must apply the same single-target guard.
+        if let Some(result) = self.try_exec_ready(context, args, origin_args) {
+            return result;
+        }
         let runtime;
         let (matches, inline) = match &self.prepared {
-            Some(ForwardCall::Single { spec, decision })
-                if origin_args.len() == 2
-                    && matches!(args, [_, CollectionValue::String(url)] if url == spec) =>
-            {
-                return Ok(CommandResult::return_with_string(
-                    CommandControlLevel::Lib,
-                    decision.clone(),
-                ));
-            }
             Some(ForwardCall::General(p)) if p.accepts(args, origin_args) => {
                 (&p.matches, p.inline.as_ref())
             }
@@ -1164,6 +1178,11 @@ mod tests {
                 CollectionValue::String("forward".into()),
                 CollectionValue::String(url.into()),
             ];
+            let ready = prepared.try_exec_ready(exec.context(), &values, &args);
+            assert_eq!(ready.is_some(), url == FIRST_UPSTREAM);
+            if let Some(result) = ready {
+                assert_eq!(result.unwrap().value(), format!(r#"forward "{url}""#));
+            }
             let ret = prepared.exec(exec.context(), &values, &args).await.unwrap();
             assert!(ret.as_control().unwrap().is_return_from_lib());
             assert_eq!(ret.value(), format!(r#"forward "{url}""#));

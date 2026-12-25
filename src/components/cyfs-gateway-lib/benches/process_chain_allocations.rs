@@ -329,7 +329,7 @@ async fn run(runs: u32, check: bool) {
         let counts = request(case, runs, &exec).await;
         if check {
             match case {
-                "forward" => counts.check_budget(case, fork, runs, 6),
+                "forward" => counts.check_budget(case, return_only, runs, 0),
                 "flat_read" => counts.check_budget(case, return_only, runs, 1),
                 // Eight literal comparisons before the same final return.
                 "many_lines" => counts.check_budget(case, return_only, runs, 0),
@@ -343,6 +343,9 @@ async fn run(runs: u32, check: bool) {
         let counts = request(name, runs, &exec).await;
         if check {
             match name {
+                "dispatch_forward" | "dispatch_call" => {
+                    counts.check_budget(name, return_only, runs, 0);
+                }
                 "dispatch_return" | "dispatch_accept" | "dispatch_eq8" | "dispatch_ne8"
                 | "dispatch_oneof8" => counts.check_budget(name, return_only, runs, 0),
                 // One owned string and one boxed async call per dynamic comparison.
