@@ -757,6 +757,19 @@ cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections 
 - 先对照相同到达计划、连接数和并发上限下的总 p99.9、`roundtrip_p999_ns`（提交至收到并校验响应）、实际完成速率与降速恢复率。按角色比较 CPU 时间、可运行等待及 Tokio 忙碌时间和停放次数。缺失字段留空。若需检查 I/O 调度，可单独改变 `--gateway-interval` 或 `--client-interval`，对应各自 Tokio 运行时的 `event_interval`，默认沿用 Tokio 设置。
 - 上述命令只演示单次运行。正式复测请交替顺序、轮换 CPU 归属，在不同的客户端和网关线程预算下复核。分段打点与 perf 采样另跑。详见[调度隔离与积压恢复研究](../../../../doc/process_chain_http_isolation.md)。
 
+### 15.8 HTTP 请求元数据与内存分配
+
+```bash
+cd src
+cargo test --locked --release -p cyfs-gateway-lib --test process_chain_http_metadata -- --test-threads=1
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_allocations -- --check
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_load -- --http4
+```
+
+- 在独立测试进程里核对 HTTP/1.1 Host 和 HTTP/2 authority。脚本改写请求头后，访问、拒绝与错误日志应保持原始值并隐藏查询参数。校验内部服务收到的来源字段、派发目标、原始凭据，以及派发拒绝响应中的目标。
+- 联合比较 `http_return`、`http_rich_metadata`、`http_no_addresses`、`http_full_info` 和前后置钩子。统计 alloc 与 realloc 之和、每次操作申请字节和单次最大申请。标准错误上的 `future_bytes http_serve` 是入口 Future 实际大小，可用于识别未执行的异步分支影响。大小与架构、编译器、特性有关，不设跨平台字节阈值。
+- 依据 15.6 和 15.7 复测长连接高负载。硬件计数单独运行，按角色汇总用户态事件，除以完成并校验的请求数。每种布局保留未恢复的轮次，分开报告固定路由、动态返回和内部转交。详见[请求元数据与环境初始化对照](../../../../doc/process_chain_http_metadata.md)。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：

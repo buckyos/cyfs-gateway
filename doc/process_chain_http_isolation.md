@@ -2,6 +2,8 @@
 
 2026-12-25，P3.5.3。基于 `codex/process-chain-perf` 的 `f5584c90`，承接[真实 HTTP/1.1 长连接与 HTTP/2 并发流实验](process_chain_http_connections.md)。[长连接基准](../src/components/cyfs-gateway-lib/benches/process_chain_http_connections.rs)增加可选分核、分角色统计与 Tokio 事件轮询间隔。网关和解释器的运行逻辑未改。替换执行路径与分组原型均在隔离副本中运行。
 
+后续的[请求元数据、执行环境与内存分配研究](process_chain_http_metadata.md)用相同的线程布局比较了六个原型。
+
 ## 结论和优先级
 
 1. **保留分核作为基准能力，线上继续使用当前调度。** 逐线程绑核在四档持续到达中各有 6/8 轮总 p99.9 改善，但突发恢复部分变慢。单独修改 Tokio 的事件检查间隔也依赖于客户端布局。
