@@ -4,6 +4,8 @@
 
 **保留原子快照方案。** 解释器的策略读取耗时降低 65.3%，网关分派基准的动态返回吞吐提高 5.9%。把两种策略放入同一二进制后，动态返回仍提高 4.0%，单线程 HTTP 吞吐变化在 −0.4% 至 +0.6% 之间。本轮没有复现上轮组合原型中连续多批的单线程 HTTP 回退。建议按 HTTP 基本持平估计容量，继续观察多线程尾延迟。
 
+后续的 [P3.3.2 简单根变量预编译](process_chain_root_performance.md) 继续验证了多线程 HTTP 路由、p99 和 p99.9。
+
 ## 策略语义与并发
 
 [EnvManager](../src/components/cyfs-process-chain/src/chain/env_manager.rs) 的请求作用域和 [HookPointEnv](../src/components/cyfs-process-chain/src/hook_point/env.rs) 的链接默认值使用同一套内部实现。缺失变量处理有两种选择，类型转换有三种选择，各自占用一个和两个比特。编码由显式匹配产生，默认值取自 `ExecutionPolicy::default()`，只存在于内存里。公开类型和接口保持不变。
