@@ -282,10 +282,13 @@ impl ExternalCommandExecutor {
 
 #[async_trait::async_trait]
 impl CommandExecutor for ExternalCommandExecutor {
-    fn try_exec_ready(&self, context: &Context) -> Option<Result<CommandResult, String>> {
-        let args = self.fixed_values.as_deref()?;
-        let result = self.command.try_exec_ready(context, args, &self.args)?;
-        Some(self.finish(result))
+    fn dispatch<'a>(&'a self, context: &'a Context) -> CommandExecution<'a> {
+        if let Some(args) = self.fixed_values.as_deref()
+            && let Some(result) = self.command.try_exec_ready(context, args, &self.args)
+        {
+            return CommandExecution::Ready(self.finish(result));
+        }
+        CommandExecution::Async(self.exec(context))
     }
 
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {

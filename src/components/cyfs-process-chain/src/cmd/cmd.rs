@@ -417,14 +417,20 @@ impl CommandResult {
     }
 }
 
+/// A linked command either finishes immediately or returns the same boxed
+/// future as its async entry point. Choose once, before polling anything.
+pub enum CommandExecution<'a> {
+    Ready(Result<CommandResult, String>),
+    Async(futures::future::BoxFuture<'a, Result<CommandResult, String>>),
+}
+
 // CommandExecutor is the trait for executing a command
 #[async_trait::async_trait]
 pub trait CommandExecutor: Send + Sync {
-    /// Optional synchronous execution for an already linked command. Return
-    /// None without side effects to run exec instead. Some (including an
-    /// error) completes the invocation and must have the same semantics as exec.
-    fn try_exec_ready(&self, _context: &Context) -> Option<Result<CommandResult, String>> {
-        None
+    /// The interpreter uses this entry point to avoid a second virtual call
+    /// for dynamic commands. Overrides must preserve the semantics of exec.
+    fn dispatch<'a>(&'a self, context: &'a Context) -> CommandExecution<'a> {
+        CommandExecution::Async(self.exec(context))
     }
 
     async fn exec(&self, context: &Context) -> Result<CommandResult, String>;
@@ -442,8 +448,8 @@ pub(super) fn constant_command(result: CommandResult) -> CommandExecutorRef {
 
 #[async_trait::async_trait]
 impl CommandExecutor for ConstantCommand {
-    fn try_exec_ready(&self, _: &Context) -> Option<Result<CommandResult, String>> {
-        Some(Ok(self.0.clone()))
+    fn dispatch<'a>(&'a self, _: &'a Context) -> CommandExecution<'a> {
+        CommandExecution::Ready(Ok(self.0.clone()))
     }
 
     async fn exec(&self, _: &Context) -> Result<CommandResult, String> {

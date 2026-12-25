@@ -3,7 +3,7 @@ use super::types::{
     Line, MatchResultBranch, MatchResultControlBranch, MatchResultStatement, Operator, Statement,
 };
 use crate::chain::{Context, EnvLevel, ProcessChainError, ProcessChainErrorCode};
-use crate::cmd::{CommandControl, CommandResult};
+use crate::cmd::{CommandControl, CommandExecution, CommandResult};
 use crate::collection::{
     CollectionValue, ListCollectionTraverseCallBack, MapCollectionTraverseCallBack,
     MemorySetCollection, MultiMapCollectionKeyTraverseCallBack,
@@ -1043,9 +1043,9 @@ impl BlockExecuter {
             )
         })?;
 
-        let result = match exec.try_exec_ready(context) {
-            Some(result) => result,
-            None => exec.exec(context).await,
+        let result = match exec.dispatch(context) {
+            CommandExecution::Ready(result) => result,
+            CommandExecution::Async(future) => future.await,
         };
         let ret = result.map_err(|e| {
             Self::wrap_runtime_error(
