@@ -770,6 +770,26 @@ cargo bench --locked -p cyfs-gateway-lib --bench process_chain_load -- --http4
 - 联合比较 `http_return`、`http_rich_metadata`、`http_no_addresses`、`http_full_info` 和前后置钩子。统计 alloc 与 realloc 之和、每次操作申请字节和单次最大申请。标准错误上的 `future_bytes http_serve` 是入口 Future 实际大小，可用于识别未执行的异步分支影响。大小与架构、编译器、特性有关，不设跨平台字节阈值。
 - 依据 15.6 和 15.7 复测长连接高负载。硬件计数单独运行，按角色汇总用户态事件，除以完成并校验的请求数。每种布局保留未恢复的轮次，分开报告固定路由、动态返回和内部转交。详见[请求元数据与环境初始化对照](../../../../doc/process_chain_http_metadata.md)。
 
+### 15.9 请求日志与按需派发目标的回归
+
+```bash
+cd src
+cargo test --release --locked -p cyfs-gateway-lib --test process_chain_http_metadata -- --test-threads=1
+cargo test --release --locked -p cyfs-gateway-lib --lib -- the_access_log_never_shows_a_query named_inbox --test-threads=1
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_allocations -- --check
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --case http_route --protocol h1 --connections 16 --streams 1 --workers 4 --clients 3 --affinity worker --runs 131072 --rate 140000 --no-handler-timing
+for n in 2 4
+do
+    cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --case http_dynamic_return --protocol h2 --connections "$n" --streams "$((16 / n))" --workers 4 --clients 3 --affinity worker --runs 49152 --rate 40000 --burst-rate 115000 --no-handler-timing
+done
+```
+
+- 用 `http_rich_metadata_info` 与 `http_rich_metadata` 对照日志打开和关闭的分配。前者完整格式化访问记录，不写磁盘。日常固定返回与 `http_host_with_port`、`http_principal_redirect`、`http_dispatch_reject` 一起看。前两种对照分别覆盖带端口的 Host 和已验证主体的普通重定向，最后一种需要规范化原始目标。
+- 上面命令用于复跑单个负载点。版本对照请先构建各版本，再按 15.7 的方法串行计时，交替版本顺序、轮换 CPU，保留所有窗口。H1 同时检查计划到达至完成和提交至完成的 p99.9、线程可运行等待和停压排空时间。H2 两种布局都要报告降速时未完成请求数、恢复时间、未恢复轮数和 100 ms 内恢复率。100 ms 仅用于诊断，尚未设定产品 SLA。
+- H1 复核窗口可将 `--runs` 分别设为 65536 和 524288，其他参数保持一致。H2 如需定位往返长尾，单独移除 `--no-handler-timing` 再测。该模式会增加请求 ID 与计时成本，与无插桩结果分开报告。
+- CSV 末尾的 `roundtrip_tail_count` 包含所有提交至完成时间达到往返 p99.9 的请求，含并列值。`roundtrip_tail_ingress_pct`、`roundtrip_tail_handler_pct`、`roundtrip_tail_response_pct` 分别为这批请求在进入处理器前、处理器内、返回客户端校验完成前的累计时间占比。无处理器时间戳时仅输出计数。原有 `tail_*` 仍按计划到达至完成选择尾部请求，两个集合可能不同。
+- 见[按需日志与派发目标实测](../../../../doc/process_chain_http_lazy_targets.md)，包括分步验证和 24 轮同机对照。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：
