@@ -337,6 +337,10 @@ async fn run(runs: u32, check: bool) {
             }
         }
     }
+    for (name, exec) in support::dispatch_cases(&env).await {
+        request(name, runs, &exec).await;
+    }
+
     // Use the same input and request lifecycle as process_chain_load --threads.
     measure("http_request", runs, async || requests::request()).await;
     let http_map = measure("http_map", runs, async || {

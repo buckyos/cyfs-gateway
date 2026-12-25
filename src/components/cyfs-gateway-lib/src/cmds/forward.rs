@@ -1152,6 +1152,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_single_rechecks_the_supplied_value() {
+        let exec = link_forward("return dummy;").await;
+        let args = CommandArgs::new(vec![
+            CommandArg::Literal("forward".into()),
+            CommandArg::StringLiteral(FIRST_UPSTREAM.into()),
+        ]);
+        let prepared = Forward::new().prepare(&args).unwrap().unwrap();
+        for url in [FIRST_UPSTREAM, SECOND_UPSTREAM, FIRST_UPSTREAM] {
+            let values = [
+                CollectionValue::String("forward".into()),
+                CollectionValue::String(url.into()),
+            ];
+            let ret = prepared.exec(exec.context(), &values, &args).await.unwrap();
+            assert!(ret.as_control().unwrap().is_return_from_lib());
+            assert_eq!(ret.value(), format!(r#"forward "{url}""#));
+        }
+    }
+
+    #[tokio::test]
     async fn linked_single_forward_preserves_action_weight_and_original_url() {
         let url = "http://EXAMPLE.test:8080/a%20b?q=1";
         for script in [

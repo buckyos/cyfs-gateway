@@ -1,5 +1,6 @@
 //! Closed-loop service times without allocator instrumentation.
 //! Default: Tokio task load. --threads: dedicated workers and HTTP handlers.
+//! --dispatch: time literal and dynamic commands on a single dedicated worker.
 //! --scale extends --threads to 1/2/4/8/16. --loopback opts into local sockets.
 #[path = "support/http1.rs"]
 mod http1;
@@ -157,12 +158,21 @@ fn main() {
     let flag = |name| std::env::args().any(|s| s == name);
     let smoke = flag("--test");
     println!("case,workers,requests,requests_per_sec,p50_ns,p99_ns");
-    if flag("--threads") || flag("--scale") || flag("--loopback") || smoke {
+    if flag("--threads") || flag("--scale") || flag("--loopback") || flag("--dispatch") || smoke {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
+                if flag("--dispatch") || smoke {
+                    let dir = tempfile::tempdir().unwrap();
+                    let env = support::environment(&dir).await;
+                    for (name, exec) in support::dispatch_cases(&env).await {
+                        threads(name, 1, if smoke { 32 } else { 40_000 }, async || {
+                            exec.fork().execute_lib().await.unwrap()
+                        });
+                    }
+                }
                 if flag("--threads") || flag("--scale") || smoke {
                     run_threads(smoke, flag("--scale")).await;
                     http1::measure(smoke, false).await;
