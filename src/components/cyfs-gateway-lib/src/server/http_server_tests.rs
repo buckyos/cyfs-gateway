@@ -1367,6 +1367,54 @@ async fn test_process_chain_http_server_concurrent_pre_and_post_isolation() {
 }
 
 #[tokio::test]
+async fn test_request_and_post_variables_with_full_and_empty_stream_info() {
+    let manager = Arc::new(ServerManager::new());
+    let chains = |script: &str| -> ProcessChainConfigs {
+        serde_yaml_ng::from_str(&format!(
+            "- id: main\n  priority: 1\n  blocks:\n    - id: entry\n      block: |\n        {script}\n"
+        )).unwrap()
+    };
+    let server = ProcessChainHttpServer::builder()
+        .id("stream-fields")
+        .version("HTTP/1.1")
+        .hook_point(chains(r#"return --from lib "redirect https://${REQ_host}/${REQ_remote_port}/${REQ_target_port}/${REQ_source_hostname}";"#))
+        .post_hook_point(chains(r#"map-add RESP x-sources "src-${REQ_conn_remote_port}-${REQ_real_remote_port}-${REQ_target_port}-${REQ_source_mac}-${REQ_source_hostname}-${REQ_source_online_secs}";"#))
+        .tunnel_manager(TunnelManager::new())
+        .server_mgr(Arc::downgrade(&manager))
+        .build()
+        .await
+        .unwrap();
+    let full = StreamInfo {
+        src_addr: Some("198.51.100.7:6001".into()),
+        conn_src_addr: Some("127.0.0.1:9000".into()),
+        real_src_addr: Some("198.51.100.7:6001".into()),
+        dst_addr: Some("[::1]:8080".into()),
+        source_mac: Some("ab:cd".into()),
+        source_hostname: Some("edge".into()),
+        source_online_secs: Some("123".into()),
+        ..Default::default()
+    };
+    let malformed = StreamInfo {
+        dst_addr: Some("not-a-socket".into()),
+        ..Default::default()
+    };
+    for (info, path, header) in [
+        (full, "6001/8080/edge", "src-9000-6001-8080-ab:cd-edge-123"),
+        (StreamInfo::default(), "//", "src------"),
+        (malformed, "//", "src------"),
+    ] {
+        let request = source_vars_request(&[("host", "example.com")]);
+        let resp = server.serve_request(request, info).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            header_str(&resp, "location"),
+            format!("https://example.com/{path}")
+        );
+        assert_eq!(header_str(&resp, "x-sources"), header);
+    }
+}
+
+#[tokio::test]
 async fn test_post_hook_point_adds_header() {
     let mock_server_mgr = Arc::new(ServerManager::new());
     let chains = r#"

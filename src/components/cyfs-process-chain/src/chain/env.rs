@@ -220,6 +220,85 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_create_in_a_fresh_env_has_one_winner() {
+        let env = Arc::new(Env::new(EnvLevel::Global, None));
+        let gate = Arc::new(tokio::sync::Barrier::new(32));
+        let mut jobs = tokio::task::JoinSet::new();
+        for i in 0..32 {
+            let env = env.clone();
+            let gate = gate.clone();
+            jobs.spawn(async move {
+                gate.wait().await;
+                let value = CollectionValue::String(i.to_string());
+                let first = env.create("shared", value.clone()).await.unwrap();
+                assert!(env.create(&format!("key{i}"), value.clone()).await.unwrap());
+                (first, value)
+            });
+        }
+        let mut winner = None;
+        while let Some(result) = jobs.join_next().await {
+            let (first, value) = result.unwrap();
+            if first {
+                assert!(winner.replace(value).is_none());
+            }
+        }
+        assert_eq!(env.get("shared").await.unwrap().unwrap(), winner.unwrap());
+        for i in 0..32 {
+            assert_eq!(
+                env.get(&format!("key{i}")).await.unwrap(),
+                Some(CollectionValue::String(i.to_string()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_waits_for_the_lock_and_cancellation_leaves_no_entry() {
+        let env = Env::new(EnvLevel::Global, None);
+        let read = env.writable_values().data().read().await;
+        {
+            let mut cancelled = std::pin::pin!(env.create("key", CollectionValue::Null));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        let mut create = std::pin::pin!(env.create("key", CollectionValue::Bool(true)));
+        assert!(futures::poll!(&mut create).is_pending());
+        drop(read);
+        assert!(create.await.unwrap());
+        assert!(!env.create("key", CollectionValue::Null).await.unwrap());
+        assert_eq!(
+            env.get("key").await.unwrap(),
+            Some(CollectionValue::Bool(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_reentrant_writes_during_traversal() {
+        use crate::{MapCollection, MapCollectionTraverseCallBack};
+
+        struct TryCreate(Arc<Env>);
+
+        #[async_trait::async_trait]
+        impl MapCollectionTraverseCallBack for TryCreate {
+            async fn call(&self, _: &str, _: &CollectionValue) -> Result<bool, String> {
+                self.0.create("new", CollectionValue::Null).await
+            }
+        }
+
+        let env = Arc::new(Env::new(EnvLevel::Global, None));
+        assert!(env.create("old", CollectionValue::Null).await.unwrap());
+        let visit = env
+            .writable_values()
+            .traverse(Arc::new(Box::new(TryCreate(env.clone()))));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), visit)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            "Cannot insert new key 'new' during traversal"
+        );
+        assert!(env.create("new", CollectionValue::Null).await.unwrap());
+    }
+
     #[tokio::test]
     async fn root_control_waits_for_a_writer_and_keeps_its_policy_snapshot() {
         use crate::{

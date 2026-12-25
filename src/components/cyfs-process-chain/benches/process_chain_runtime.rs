@@ -860,6 +860,41 @@ fn bench_command_arguments(c: &mut Criterion) {
             group.bench_function("fork_chain", |b| {
                 b.iter(|| criterion::black_box(ctx.fork_chain()))
             });
+            let keys: Vec<_> = (0..18).map(|i| format!("field{i}")).collect();
+            for count in [1, 11, 18] {
+                group.bench_function(format!("env_create_{count}"), |b| {
+                    b.to_async(&rt).iter(|| async {
+                        let env = cyfs_process_chain::Env::new(
+                            cyfs_process_chain::EnvLevel::Global,
+                            None,
+                        );
+                        for key in &keys[..count] {
+                            assert!(
+                                env.create(key, cyfs_process_chain::CollectionValue::Null)
+                                    .await
+                                    .unwrap()
+                            );
+                        }
+                        criterion::black_box(env)
+                    })
+                });
+            }
+            let duplicate =
+                cyfs_process_chain::Env::new(cyfs_process_chain::EnvLevel::Global, None);
+            assert!(
+                rt.block_on(duplicate.create("held", cyfs_process_chain::CollectionValue::Null))
+                    .unwrap()
+            );
+            group.bench_function("env_create_duplicate", |b| {
+                b.to_async(&rt).iter(|| async {
+                    assert!(
+                        !duplicate
+                            .create("held", cyfs_process_chain::CollectionValue::Null)
+                            .await
+                            .unwrap()
+                    );
+                })
+            });
             group.bench_function("env_read", |b| {
                 b.to_async(&rt).iter(|| async {
                     criterion::black_box(ctx.chain_env().get("HOST").await.unwrap().unwrap())

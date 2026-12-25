@@ -210,6 +210,20 @@ async fn run(runs: u32, check: bool) {
         fork
     })
     .await;
+    // Fresh, request-sized batch, with caller-owned keys and scalar values.
+    let keys: Vec<_> = (0..11).map(|i| format!("field{i}")).collect();
+    let batch = measure("env_create_11", runs, async || {
+        let env = cyfs_process_chain::Env::new(cyfs_process_chain::EnvLevel::Global, None);
+        for key in &keys {
+            assert!(env.create(key, CollectionValue::Null).await.unwrap());
+        }
+        env
+    })
+    .await;
+    if check {
+        batch.check_budget("env_create_11", control, runs, 30);
+    }
+
     for (name, scope, key) in [
         ("env_direct", base.hook_point_env().unwrap(), "TARGET"),
         ("env_parent", ctx.chain_env(), "TARGET"),
@@ -451,6 +465,39 @@ async fn run(runs: u32, check: bool) {
                 extra,
             );
         }
+    }
+
+    // Exercise both ends of the request variable count distribution. Include
+    // the cost of constructing StreamInfo, just like the regular handlers.
+    let fixed =
+        requests::checked_handler(&manager, requests::FIXED, false, requests::LOCATION).await;
+    let minimal = measure("http_no_addresses", runs, async || {
+        fixed
+            .serve_request(requests::request(), Default::default())
+            .await
+            .unwrap()
+    })
+    .await;
+    let full = measure("http_full_info", runs, async || {
+        let info = cyfs_gateway_lib::StreamInfo {
+            conn_src_addr: Some("127.0.0.1:9000".into()),
+            real_src_addr: Some("198.51.100.7:6001".into()),
+            source_mac: Some("ab:cd".into()),
+            source_hostname: Some("edge".into()),
+            source_online_secs: Some("123".into()),
+            ..requests::info()
+        };
+        fixed
+            .serve_request(requests::request(), info)
+            .await
+            .unwrap()
+    })
+    .await;
+    if check {
+        let standard = http_return.unwrap();
+        standard.check_budget("http_return", http_register, runs, 66);
+        minimal.check_budget("http_no_addresses", standard, runs, 0);
+        full.check_budget("http_full_info", standard, runs, 60);
     }
 
     for n in [1, 8, 32] {

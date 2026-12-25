@@ -111,5 +111,9 @@ harness = false
 name = "process_chain_load"
 harness = false
 
+[[bench]]
+name = "process_chain_http_rate"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage,coverage_nightly)'] }
