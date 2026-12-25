@@ -67,7 +67,7 @@ pub struct HookPointExecutor {
     id: String,
     process_chain_manager: ProcessChainLinkedManagerRef,
     hook_point_env: EnvRef,
-    pipe: CommandPipe,
+    pipe: Arc<CommandPipe>,
     execution_policy: ExecutionPolicy,
 }
 
@@ -83,7 +83,7 @@ impl HookPointExecutor {
             id: id.into(),
             process_chain_manager,
             hook_point_env,
-            pipe,
+            pipe: Arc::new(pipe),
             execution_policy,
         }
     }
@@ -112,7 +112,7 @@ impl HookPointExecutor {
         })?;
 
         let process_chain_manager = self.process_chain_manager.clone();
-        let exec = ProcessChainLibExecutor::new(
+        let exec = ProcessChainLibExecutor::with_shared_pipe(
             lib,
             process_chain_manager,
             Some(self.hook_point_env.clone()),

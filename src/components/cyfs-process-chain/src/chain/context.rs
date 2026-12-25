@@ -23,7 +23,9 @@ pub struct Context {
     process_chain_manager: ProcessChainLinkedManagerRef,
     env: EnvManager,
     goto_counter: GotoCounterRef, // Counter for goto command executions
-    pipe: CommandPipe,            // Pipe for command execution
+    // Forks use all three streams together. Keep their individual refcounts
+    // off the hot path even when the script never touches the pipe.
+    pipe: Arc<CommandPipe>,
 }
 
 impl Context {
@@ -32,6 +34,15 @@ impl Context {
         global_env: EnvRef,
         goto_counter: GotoCounterRef,
         pipe: CommandPipe,
+    ) -> Self {
+        Self::with_shared_pipe(process_chain_manager, global_env, goto_counter, Arc::new(pipe))
+    }
+
+    pub(super) fn with_shared_pipe(
+        process_chain_manager: ProcessChainLinkedManagerRef,
+        global_env: EnvRef,
+        goto_counter: GotoCounterRef,
+        pipe: Arc<CommandPipe>,
     ) -> Self {
         let chain_env = Arc::new(Env::new(EnvLevel::Chain, Some(global_env.clone())));
         let env_manager = EnvManager::new(global_env, chain_env);
@@ -276,6 +287,10 @@ impl Context {
         &self.pipe
     }
 
+    pub(super) fn shared_pipe(&self) -> Arc<CommandPipe> {
+        self.pipe.clone()
+    }
+
     pub fn fork_block(&self) -> Self {
         // Create a new block environment that inherits from the chain environment
 
@@ -363,6 +378,7 @@ mod tests {
         let block = request.context().fork_chain().fork_block();
         let other = template.fork();
         for pipe in [request.pipe(), block.pipe(), other.pipe()] {
+            assert!(std::ptr::eq(pipe, template.pipe()));
             assert!(Arc::ptr_eq(&pipe.stdin, &template.pipe().stdin));
             assert!(Arc::ptr_eq(&pipe.stdout, &template.pipe().stdout));
             assert!(Arc::ptr_eq(&pipe.stderr, &template.pipe().stderr));

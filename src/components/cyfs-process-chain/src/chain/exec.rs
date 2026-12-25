@@ -145,9 +145,23 @@ impl ProcessChainLibExecutor {
         hook_point_env: Option<EnvRef>,
         pipe: CommandPipe,
     ) -> Self {
+        Self::with_shared_pipe(
+            process_chain_lib,
+            process_chain_manager,
+            hook_point_env,
+            Arc::new(pipe),
+        )
+    }
+
+    pub(crate) fn with_shared_pipe(
+        process_chain_lib: ProcessChainLibRef,
+        process_chain_manager: ProcessChainLinkedManagerRef,
+        hook_point_env: Option<EnvRef>,
+        pipe: Arc<CommandPipe>,
+    ) -> Self {
         let counter = Arc::new(GotoCounter::new());
         let global_env = Arc::new(Env::new(EnvLevel::Global, hook_point_env));
-        let context = Context::new(process_chain_manager, global_env, counter, pipe.clone());
+        let context = Context::with_shared_pipe(process_chain_manager, global_env, counter, pipe);
 
         Self {
             process_chain_lib,
@@ -188,22 +202,14 @@ impl ProcessChainLibExecutor {
     /// Fork the executor to create a new context to execute the process chain lib or chain.
     /// The new executor will have a new global environment(include global/chain/block envs) and share the same hook point env.
     pub fn fork(&self) -> Self {
-        let counter = Arc::new(GotoCounter::new());
-
-        let hook_point_env = self.context.global_env().parent().cloned();
-        let global_env = Arc::new(Env::new(EnvLevel::Global, hook_point_env));
-        let context = Context::new(
+        let fork = Self::with_shared_pipe(
+            self.process_chain_lib.clone(),
             self.context.process_chain_manager().clone(),
-            global_env,
-            counter,
-            self.context.pipe().clone(),
+            self.hook_point_env().cloned(),
+            self.context.shared_pipe(),
         );
-        context.env().set_policy(self.context.env().policy());
-
-        Self {
-            process_chain_lib: self.process_chain_lib.clone(),
-            context,
-        }
+        fork.context.env().set_policy(self.context.env().policy());
+        fork
     }
 
     /// Consume the executor and execute the process chain lib
