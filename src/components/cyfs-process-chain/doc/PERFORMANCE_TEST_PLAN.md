@@ -818,6 +818,24 @@ cargo bench --locked -p cyfs-gateway-lib --bench process_chain_allocations -- --
 - 延用 15.10 的命令，同一组 CPU 上交替运行新旧版本，每组至少覆盖一轮 CPU 布局及其相反版本顺序。H1 每秒 14 万次、每轮 524,288 请求，分别测 16 和 24 条连接。H2 对照 2×8 和 4×4 两组连接数与每连接流数，额外去掉 `--burst-rate` 并改成 `--runs 32768` 测稳定到达。新一轮换用不同的明细文件名。
 - H1 同时看总 p99.9、实际往返 p99.9、峰值未完成数、最长连续慢请求数和停压排空。H2 分开比较实际往返 p99.9、降载时未完成数、恢复时间和未恢复轮数。不得将 `cooldown_censored=1` 记作 0 或把收尾排空时间当作降载恢复时间。见[来源共享实测](../../../../doc/process_chain_http_sources.md)。
 
+### 15.12 JS 外部命令的注册、调用和 HTTP 转交
+
+```bash
+cd src
+cargo test --locked --release -p cyfs-process-chain -- --test-threads=1
+cargo test --locked --release -p cyfs-gateway-lib --test process_chain_js_handoff --test process_chain_http_sources --test process_chain_http_metadata -- --test-threads=1
+cargo bench --locked -p cyfs-process-chain --bench process_chain_runtime -- 'phase3/js_' --noplot
+cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --test
+cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --runs 8192 --clients 1,8
+cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --clients 8 --runs 262144 --case native,registered
+cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --clients 8 --runs 65536 --case bool,env,glob
+cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --clients 8 --runs 16384 --case equal,rotate8,rotate64
+```
+
+- 先用 Release 复核链接后释放注册环境、显式停止、阻塞线程池、脚本异常、跨 fork 旧句柄和 HTTP 前后置转交。Criterion 的 `js_register_only`、`js_execute_hot` 分别测冷注册和热调用。Map/Set 结果的转换与单个布尔值分开看。
+- 新基准的 `--case` 支持逗号分隔。先看 `native` 和 `registered` 两组同一条内置规则，再单独看 JS 的 `bool`、`equal`、`env`、`glob`、`rotate8` 和 `rotate64`。每组预热 128 次，`--runs` 是各组所有客户端合计的计时样本数。每个客户端至多 1 个未完成请求，每次重新 fork 并校验返回值。四个 Tokio 工作线程共享同一 JS 执行线程。
+- 交替运行各版可执行文件，至少覆盖一轮正逆序。保留每窗吞吐、p50、p99、p99.9 和最大值，报告各窗中位数及同轮变化。闭环包含跨线程排队与唤醒，不能外推固定到达率的恢复时间。用 `perf stat` 单独测编译好的可执行文件，固定一种 case 和并发数，注明启动、预热与采样范围。见 [JS 使用盘点和实测](../../../../doc/process_chain_js.md)。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：

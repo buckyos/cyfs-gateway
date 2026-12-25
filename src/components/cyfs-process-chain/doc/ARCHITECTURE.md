@@ -214,6 +214,8 @@
 
 - `HookPointEnv::register_js_external_command(name, source)`。
 - JS 执行器运行在独立线程（boa runtime）。
+- 首次注册时启动工作线程。同一个执行器下的命令串行运行，每个命令各有一个 Boa 上下文。命令保留自己的 JS 全局变量和最多 16 个 `shExpMatch` 编译结果。链接后的命令可在注册环境释放后继续执行，`finalize` 会显式停止执行器。
+- `ctx`、`ctx.env()` 和 HTTP 请求、响应头视图只引用仍存活的宿主对象。宿主释放后再读写会抛出失效错误。跨请求需要保留的数据应显式复制，普通内存集合仍可由 JS 持有。详见 [JS 生命周期与基准](../../../../doc/process_chain_js.md)。
 - JS 命令支持可选 `help`、`check`、`exec`（当前 `check` 预留未接入主流程）。
 
 ## 8. HookPoint 与配置加载
