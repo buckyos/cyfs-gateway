@@ -64,6 +64,52 @@ async fn literal_control_results_retain_type_and_scope() {
 }
 
 #[tokio::test]
+async fn literal_collections_return_fresh_values_for_each_request() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let exec = link(r#"return --from lib {key: [true]};"#, &env).await;
+    let first = exec.fork().execute_lib().await.unwrap();
+    let first_map = first.value_ref().as_map().unwrap();
+    first_map
+        .insert("key", CollectionValue::Null)
+        .await
+        .unwrap();
+    let second = exec.fork().execute_lib().await.unwrap();
+    let second_map = second.value_ref().as_map().unwrap();
+    let items = second_map.get("key").await.unwrap().unwrap();
+    assert_eq!(
+        items.as_list().unwrap().get(0).await.unwrap(),
+        Some(CollectionValue::Bool(true))
+    );
+}
+
+#[tokio::test]
+async fn unlinked_command_keeps_both_error_codes_and_the_original_cause() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let exec = link("accept;", &env).await;
+    let cmd = CommandItem::new("unlinked".into(), CommandArgs::new_empty());
+    let source = format!("{:?}", cmd.command);
+    let ctx = exec.context();
+    let inner = ProcessChainError::new(
+        ProcessChainErrorCode::RuntimeCommandNotLinked,
+        "Command not linked",
+        ctx,
+    )
+    .with_command(&source)
+    .with_cause(format!("Command not linked: {cmd:?}"));
+    let expected = ProcessChainError::new(
+        ProcessChainErrorCode::RuntimeCommandExecute,
+        "Failed to execute command expression",
+        ctx,
+    )
+    .with_command(&source)
+    .with_cause(inner.to_string());
+    let err = BlockExecuter::execute_expression(&Expression::Command(cmd), ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(err, expected.to_string());
+}
+
+#[tokio::test]
 async fn dynamic_control_values_are_evaluated_on_each_fork() {
     let env = HookPointEnv::new("dispatch", std::env::temp_dir());
     for script in [
@@ -168,6 +214,7 @@ async fn async_plugin_is_lazy_and_runs_once_per_nested_call() {
     let exec = link("eq 1 1;\ncall probe \"fail\";", &env).await;
     let err = exec.execute_lib().await.unwrap_err();
     for fragment in [
+        "[PC-RUNTIME-0104] Failed to execute command expression",
         "[PC-RUNTIME-0104] Command execution failed",
         "lib=dispatch chain=main block=entry line=2",
         r#"source=call probe "fail";"#,

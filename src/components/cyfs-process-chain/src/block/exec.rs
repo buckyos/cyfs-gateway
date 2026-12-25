@@ -280,6 +280,7 @@ impl BlockExecuter {
         Ok(result)
     }
 
+    #[cold]
     fn wrap_runtime_error(
         context: &Context,
         code: ProcessChainErrorCode,
@@ -393,20 +394,38 @@ impl BlockExecuter {
     ) -> Result<CommandResult, String> {
         match expr {
             Expression::Command(cmd) => {
-                let result = Self::execute_command(cmd, context, line_no, source)
-                    .await
-                    .map_err(|e| {
-                        Self::wrap_runtime_error(
-                            context,
-                            ProcessChainErrorCode::RuntimeCommandExecute,
-                            "Failed to execute command expression",
-                            line_no,
-                            source,
-                            Some(&format!("{:?}", cmd.command)),
-                            e,
-                        )
-                    })?;
-                Ok(result)
+                trace!("Executing command: {:?}", cmd);
+                let exec = cmd.executor.as_ref().ok_or_else(|| {
+                    let msg = format!("Command not linked: {:?}", cmd);
+                    error!("{}", msg);
+                    Self::command_error(
+                        cmd,
+                        context,
+                        line_no,
+                        source,
+                        ProcessChainErrorCode::RuntimeCommandNotLinked,
+                        "Command not linked",
+                        msg,
+                    )
+                })?;
+
+                let result = match exec.dispatch(context) {
+                    CommandExecution::Ready(result) => result,
+                    CommandExecution::Async(future) => future.await,
+                };
+                let ret = result.map_err(|e| {
+                    Self::command_error(
+                        cmd,
+                        context,
+                        line_no,
+                        source,
+                        ProcessChainErrorCode::RuntimeCommandExecute,
+                        "Command execution failed",
+                        e,
+                    )
+                })?;
+                trace!("Command executed: {:?}, result: {:?}", cmd, ret);
+                Ok(ret)
             }
             Expression::Group(exprs) => {
                 Box::pin(Self::execute_expression_chain(
@@ -1021,45 +1040,36 @@ impl BlockExecuter {
         }
     }
 
-    async fn execute_command(
+    // Preserve both diagnostic layers without an extra async frame on every
+    // command. Formatting walks nested commands, so only do it on failure.
+    #[cold]
+    fn command_error(
         cmd: &CommandItem,
         context: &Context,
         line_no: Option<usize>,
         source: Option<&str>,
-    ) -> Result<CommandResult, String> {
-        trace!("Executing command: {:?}", cmd);
-        // Debug formatting walks nested commands, including short-circuited branches.
-        let exec = cmd.executor.as_ref().ok_or_else(|| {
-            let msg = format!("Command not linked: {:?}", cmd);
-            error!("{}", msg);
-            Self::wrap_runtime_error(
-                context,
-                ProcessChainErrorCode::RuntimeCommandNotLinked,
-                "Command not linked",
-                line_no,
-                source,
-                Some(&format!("{:?}", cmd.command)),
-                msg,
-            )
-        })?;
-
-        let result = match exec.dispatch(context) {
-            CommandExecution::Ready(result) => result,
-            CommandExecution::Async(future) => future.await,
-        };
-        let ret = result.map_err(|e| {
-            Self::wrap_runtime_error(
-                context,
-                ProcessChainErrorCode::RuntimeCommandExecute,
-                "Command execution failed",
-                line_no,
-                source,
-                Some(&format!("{:?}", cmd.command)),
-                e,
-            )
-        })?;
-        trace!("Command executed: {:?}, result: {:?}", cmd, ret);
-
-        Ok(ret)
+        code: ProcessChainErrorCode,
+        message: &str,
+        cause: String,
+    ) -> String {
+        let command = format!("{:?}", cmd.command);
+        let cause = Self::wrap_runtime_error(
+            context,
+            code,
+            message,
+            line_no,
+            source,
+            Some(&command),
+            cause,
+        );
+        Self::wrap_runtime_error(
+            context,
+            ProcessChainErrorCode::RuntimeCommandExecute,
+            "Failed to execute command expression",
+            line_no,
+            source,
+            Some(&command),
+            cause,
+        )
     }
 }
