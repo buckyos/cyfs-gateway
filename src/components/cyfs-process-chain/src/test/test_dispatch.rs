@@ -144,6 +144,43 @@ async fn dynamic_control_values_are_evaluated_on_each_fork() {
 }
 
 #[tokio::test]
+async fn empty_sequences_succeed_and_nonempty_ones_keep_the_last_result() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let exec = link("accept;", &env).await;
+    let mut block = Block::new("empty");
+    for statements in [
+        None,
+        Some(vec![]),
+        Some(vec![Statement::new_expressions(vec![])]),
+    ] {
+        if let Some(statements) = statements {
+            block.lines.push(Line {
+                source: String::new(),
+                statements,
+            });
+        }
+        let ret = BlockExecuter::run_block("empty", &block, exec.context())
+            .await
+            .unwrap();
+        assert!(ret.is_success());
+        assert_eq!(ret.value_ref().as_str(), Some(""));
+    }
+
+    for (script, expected) in [
+        ("eq 1 2; eq 1 1;", true),
+        ("eq 1 1;\neq 1 2;", false),
+        ("eq 1 2 || eq 2 2;", true),
+        ("eq 1 1 && eq 2 3;", false),
+        ("eq 1 2 && reject;", false),
+        ("eq 1 1 || reject;", true),
+    ] {
+        let result = link(script, &env).await.execute_lib().await.unwrap();
+        assert_eq!(result.is_success(), expected, "{script}");
+        assert_eq!(result.value_ref().as_bool(), Some(expected), "{script}");
+    }
+}
+
+#[tokio::test]
 async fn constant_comparisons_preserve_boolean_result_and_short_circuit() {
     let env = HookPointEnv::new("dispatch", std::env::temp_dir());
     for (script, expected) in [

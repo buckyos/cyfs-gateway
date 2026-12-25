@@ -227,10 +227,9 @@ impl BlockExecuter {
             block.lines.len()
         );
 
-        let mut current_line = 0;
-        let mut result = CommandResult::success();
-        while current_line < block.lines.len() {
-            let line = &block.lines[current_line];
+        // Only a control result or the last result escapes a sequence. Avoid
+        // carrying the previous command's value across the next await.
+        for (current_line, line) in block.lines.iter().enumerate() {
             let line_no = current_line + 1;
             log!(
                 context.env().get_log_level(),
@@ -271,13 +270,12 @@ impl BlockExecuter {
                 return Ok(line_result);
             }
 
-            result = line_result;
-            // Continue to the next line
-
-            current_line += 1;
+            if line_no == block.lines.len() {
+                return Ok(line_result);
+            }
         }
 
-        Ok(result)
+        Ok(CommandResult::success())
     }
 
     #[cold]
@@ -307,18 +305,15 @@ impl BlockExecuter {
         line_no: usize,
         context: &Context,
     ) -> Result<CommandResult, String> {
-        // We execute each statement in the line sequentially, and got the result of the last statement
-        let mut result = CommandResult::success();
-        for statement in line.statements.iter() {
-            result =
+        for (index, statement) in line.statements.iter().enumerate() {
+            let result =
                 Self::execute_statement(statement, line_no, line.source.as_str(), context).await?;
-            if result.is_control() {
-                // If the result is an action (exit/goto/return), we return it immediately
+            if result.is_control() || index + 1 == line.statements.len() {
                 return Ok(result);
             }
         }
 
-        Ok(result)
+        Ok(CommandResult::success())
     }
 
     // Execute a single statement
@@ -444,11 +439,9 @@ impl BlockExecuter {
         allow_control: bool,
         control_error_message: &str,
     ) -> Result<CommandResult, String> {
-        let mut result = CommandResult::success();
-
-        for (prefix_op, expr, post_op) in expressions {
+        for (index, (prefix_op, expr, post_op)) in expressions.iter().enumerate() {
             debug!("Executing expression: {:?}", expr);
-            result = Self::execute_expression_with_location(expr, context, line_no, source)
+            let result = Self::execute_expression_with_location(expr, context, line_no, source)
                 .await
                 .map_err(|e| {
                     Self::wrap_runtime_error(
@@ -462,7 +455,7 @@ impl BlockExecuter {
                     )
                 })?;
 
-            result = match prefix_op {
+            let result = match prefix_op {
                 Some(Operator::Not) => result.try_not().map_err(|e| {
                     Self::wrap_runtime_error(
                         context,
@@ -501,11 +494,12 @@ impl BlockExecuter {
             match *post_op {
                 Some(Operator::And) if !result.is_success() => return Ok(result),
                 Some(Operator::Or) if result.is_success() => return Ok(result),
+                _ if index + 1 == expressions.len() => return Ok(result),
                 _ => continue,
             }
         }
 
-        Ok(result)
+        Ok(CommandResult::success())
     }
 
     async fn execute_nested_lines(
