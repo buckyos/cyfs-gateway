@@ -32,6 +32,7 @@ const INDEX: &str = "x-bench-id";
 pub struct Config {
     pub case: &'static str,
     pub h2: bool,
+    pub handler_timing: bool,
     pub connections: usize,
     pub streams: usize,
     pub workers: usize,
@@ -99,7 +100,7 @@ pub struct Sample {
     pub due: Instant,
     pub queued: Instant,
     pub sent: Instant,
-    pub handler: Handler,
+    pub handler: Option<Handler>,
     pub end: Instant,
 }
 
@@ -227,7 +228,7 @@ async fn drive(
     location: &'static str,
     post: Option<u16>,
     ready: oneshot::Sender<()>,
-    timed: Arc<Timed>,
+    timed: Option<Arc<Timed>>,
 ) -> (Vec<Sample>, usize) {
     let mut results = Vec::with_capacity(config.schedule.runs.div_ceil(config.connections));
     for _ in 0..WARMUP {
@@ -243,9 +244,12 @@ async fn drive(
             biased;
             Some((job, sent, end)) = pending.next(), if !pending.is_empty() => {
                 let job: Job = job;
-                let handler = *timed.stamps[job.id].get().expect("missing handler timestamp");
-                assert!(job.due <= job.queued && job.queued <= sent && sent <= handler.start);
-                assert!(handler.start <= handler.end && handler.end <= end);
+                assert!(job.due <= job.queued && job.queued <= sent && sent <= end);
+                let handler = timed.as_ref().map(|server| {
+                    let stamp = *server.stamps[job.id].get().expect("missing handler timestamp");
+                    assert!(sent <= stamp.start && stamp.start <= stamp.end && stamp.end <= end);
+                    stamp
+                });
                 results.push(Sample {
                     id: job.id,
                     due: job.due,
@@ -260,7 +264,7 @@ async fn drive(
                     open = false;
                     continue;
                 };
-                let req = request(config.h2, Some(job.id));
+                let req = request(config.h2, config.handler_timing.then_some(job.id));
                 client.ready().await;
                 let sent = Instant::now();
                 let response = client.send(req, location, post);
@@ -281,14 +285,22 @@ pub async fn run_connections(
     post: bool,
 ) -> Run {
     let total = config.schedule.runs;
-    let timed = Arc::new(Timed {
-        inner,
-        stamps: (0..total).map(|_| OnceLock::new()).collect(),
-    });
+    // Keep the uninstrumented control free of the extra header, handler
+    // wrapper, timestamp storage and per-request server clock reads.
+    let mut timed = None;
+    let server: Arc<dyn HttpServer> = if config.handler_timing {
+        let wrapper = Arc::new(Timed {
+            inner,
+            stamps: (0..total).map(|_| OnceLock::new()).collect(),
+        });
+        timed = Some(wrapper.clone());
+        wrapper
+    } else {
+        inner
+    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = timed.clone();
     let serving = gateway.spawn(async move {
         let listener = TcpListener::from_std(listener).unwrap();
         let mut tasks = JoinSet::new();

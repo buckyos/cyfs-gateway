@@ -27,6 +27,7 @@ fn config(h2: bool) -> Config {
     Config {
         case: "http_root_pre_post",
         h2,
+        handler_timing: true,
         workers: 2,
         clients: 2,
         streams: 4,
@@ -126,9 +127,26 @@ fn persistent_routes_preserve_host_post_headers_and_timing() {
         }
         for (i, s) in run.samples.iter().enumerate() {
             assert_eq!(s.due, run.start + cfg.schedule.due(i));
-            assert!(s.queued >= s.due && s.sent >= s.queued && s.handler.start >= s.sent);
-            assert!(s.handler.end >= s.handler.start && s.end >= s.handler.end);
-            let _worker = s.handler.worker;
+            let handler = s.handler.unwrap();
+            assert!(s.queued >= s.due && s.sent >= s.queued && handler.start >= s.sent);
+            assert!(handler.end >= handler.start && s.end >= handler.end);
+            let _worker = handler.worker;
+        }
+    }
+}
+
+#[test]
+fn uninstrumented_connections_still_validate_responses_and_collect_client_times() {
+    for h2 in [false, true] {
+        let cfg = Config {
+            handler_timing: false,
+            ..config(h2)
+        };
+        let run = connections::measure(cfg);
+        assert_eq!(run.samples.len(), cfg.schedule.runs);
+        for s in run.samples {
+            assert!(s.handler.is_none());
+            assert!(s.due <= s.queued && s.queued <= s.sent && s.sent <= s.end);
         }
     }
 }
