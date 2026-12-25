@@ -709,6 +709,21 @@ cargo bench -p cyfs-process-chain --bench process_chain_runtime -- --baseline ma
 - 是否使用 `cargo bench` 还是 `cargo criterion`，可以按本地工具链决定
 - 但 baseline 名称和报告格式需要统一
 
+### 15.5 网关 HTTP 路由长期对照
+
+```bash
+cd src
+cargo test --locked -p cyfs-gateway-lib --test process_chain_http_rate -- --test-threads=1
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_allocations -- --check
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_load -- --http4
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_rate -- --workers 4 --runs 24000 --rate 200000,320000,380000 --case http_route,http_dynamic_return,http_dot_route
+```
+
+- 先用 `--http4` 记录闭环吞吐和分位数。再对两个版本使用相同到达率，保留每轮 CSV。首轮可用 `--test` 试跑，正式比较至少覆盖普通负载与接近饱和的负载。到达率是所有线程的总和，`--runs` 是每个线程的请求数。
+- `process_chain_http_rate` 在进程内按计划到达时间分派，每个工作线程独立排队，空闲时忙等。同一请求的实际开始时间减计划时间得到 `wait`，执行与释放耗时为 `service`，两者之和为 `total`。三组分位数分别计算。记录实际完成速率和总耗时超过 100 µs 的请求数。
+- 观察总延迟达到或超过 p99.9 的全部请求。记录样本数 `tail_count`、按线程编号排序的计数 `tail_by_worker` 和单个线程的最高占比 `tail_peak_pct`。并列值全部计入。单轮样本少时，集中度不适合用于判断调度问题。
+- 比较时交叉轮换版本顺序，记录 CPU 范围、中位数、分散程度和异常轮次。高负载下若吞吐变好而总延迟变差，延长采样窗口，核对等待分布和线程集中度。该测试不含网络，也不能代替生产流量回放。参见 [HTTP 初始化和尾延迟对照](../../../../doc/process_chain_http_initialization.md)。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：
