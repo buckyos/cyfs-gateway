@@ -1,6 +1,7 @@
 //! Closed-loop service times without allocator instrumentation.
 //! Default: Tokio task load. --threads: dedicated workers and HTTP handlers.
 //! --http / --http4: longer, isolated HTTP handlers with one or four workers.
+//! --duplex: isolated HTTP/1.1 routes over persistent in-process connections.
 //! --dispatch: time literal and dynamic commands on a single dedicated worker.
 //! --scale extends --threads to 1/2/4/8/16. --loopback opts into local sockets.
 #[path = "support/http1.rs"]
@@ -163,6 +164,7 @@ fn main() {
     if flag("--threads")
         || flag("--scale")
         || flag("--loopback")
+        || flag("--duplex")
         || flag("--dispatch")
         || flag("--http")
         || flag("--http4")
@@ -184,10 +186,15 @@ fn main() {
                 }
                 if flag("--threads") || flag("--scale") || smoke {
                     run_threads(smoke, flag("--scale")).await;
-                    http1::measure(smoke, false).await;
+                    if !flag("--duplex") {
+                        http1::measure(smoke, false).await;
+                    }
                 } else if flag("--http") || flag("--http4") {
                     let workers = if flag("--http4") { 4 } else { 1 };
                     run_handlers(&Arc::new(ServerManager::new()), &[workers], 32_000).await;
+                }
+                if flag("--duplex") {
+                    http1::measure_duplex(if smoke { 8 } else { 64_000 }).await;
                 }
                 if flag("--loopback") {
                     http1::measure(smoke, true).await;

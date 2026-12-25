@@ -19,8 +19,8 @@ pub const ROUTE: &str = r#"match-host $REQ_host "{service}-{env}.example.com" ||
 const DYNAMIC: &str = r#"return --from lib "redirect https://${REQ_host}/path";"#;
 // The template above takes the generic path. These routes actually execute a
 // simple variable return, with a new block-local binding for every request.
-const ROOT_ROUTE: &str = r#"match-host $REQ_host "{service}-{env}.example.com" || reject; match-path $REQ.path "/api/{node}/{plane}/**" || reject; local destination="redirect https://${REQ_host}/path"; return --from lib $destination;"#;
-const HOST_LOCATION: &str = "https://api-prod.Example.com/path";
+pub const ROOT_ROUTE: &str = r#"match-host $REQ_host "{service}-{env}.example.com" || reject; match-path $REQ.path "/api/{node}/{plane}/**" || reject; local destination="redirect https://${REQ_host}/path"; return --from lib $destination;"#;
+pub const HOST_LOCATION: &str = "https://api-prod.Example.com/path";
 pub const HANDLERS: &[(&str, &str, bool, &str)] = &[
     ("http_return", FIXED, false, LOCATION),
     ("http_route", ROUTE, false, LOCATION),
