@@ -17,16 +17,17 @@ pub const ROUTE: &str = r#"match-host $REQ_host "{service}-{env}.example.com" ||
 
 // Share scripts and expected responses between latency and allocation runs.
 const DYNAMIC: &str = r#"return --from lib "redirect https://${REQ_host}/path";"#;
+// The template above takes the generic path. These routes actually execute a
+// simple variable return, with a new block-local binding for every request.
+const ROOT_ROUTE: &str = r#"match-host $REQ_host "{service}-{env}.example.com" || reject; match-path $REQ.path "/api/{node}/{plane}/**" || reject; local destination="redirect https://${REQ_host}/path"; return --from lib $destination;"#;
+const HOST_LOCATION: &str = "https://api-prod.Example.com/path";
 pub const HANDLERS: &[(&str, &str, bool, &str)] = &[
     ("http_return", FIXED, false, LOCATION),
     ("http_route", ROUTE, false, LOCATION),
     ("http_pre_post", ROUTE, true, LOCATION),
-    (
-        "http_dynamic_return",
-        DYNAMIC,
-        false,
-        "https://api-prod.Example.com/path",
-    ),
+    ("http_dynamic_return", DYNAMIC, false, HOST_LOCATION),
+    ("http_root_route", ROOT_ROUTE, false, HOST_LOCATION),
+    ("http_root_pre_post", ROOT_ROUTE, true, HOST_LOCATION),
 ];
 
 pub fn request() -> Request {
@@ -90,13 +91,16 @@ pub async fn checked_handler(
     let resp = server.serve_request(request(), info()).await.unwrap();
     assert_eq!(resp.status(), 302);
     assert_eq!(resp.headers()["location"], location);
-    if script == DYNAMIC {
+    if matches!(script, DYNAMIC | ROOT_ROUTE) {
         let mut req = request();
         req.headers_mut()
-            .insert("host", "other.example".parse().unwrap());
+            .insert("host", "other-test.example.com".parse().unwrap());
         let other = server.serve_request(req, info()).await.unwrap();
         assert_eq!(other.status(), 302);
-        assert_eq!(other.headers()["location"], "https://other.example/path");
+        assert_eq!(
+            other.headers()["location"],
+            "https://other-test.example.com/path"
+        );
     }
     if post {
         assert_eq!(resp.headers()["x-target"], "18080");

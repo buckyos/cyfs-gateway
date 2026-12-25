@@ -57,6 +57,12 @@ pub async fn dispatch_cases(env: &HookPointEnv) -> Vec<(&'static str, ProcessCha
             "return --from lib $HOST;",
             "api-prod.Example.com",
         ),
+        ("dispatch_root_missing", "return --from lib $ABSENT;", ""),
+        (
+            "dispatch_root_route",
+            r#"match-host $HOST "{service}-{env}.example.com" || reject; match-path $PATH "/api/{node}/{plane}/**" || reject; return --from lib $HOST;"#,
+            "api-prod.Example.com",
+        ),
         ("dispatch_forward", SINGLE, DECISION),
         (
             "dispatch_call",

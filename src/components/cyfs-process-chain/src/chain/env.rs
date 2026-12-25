@@ -220,6 +220,55 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 
+    #[tokio::test]
+    async fn root_control_waits_for_a_writer_and_keeps_its_policy_snapshot() {
+        use crate::{
+            COMMAND_PARSER_FACTORY, CommandArg, CommandArgs, HookPoint, HookPointEnv,
+            MissingVarPolicy,
+        };
+        let env = HookPointEnv::new("root", std::env::temp_dir());
+        let hook = HookPoint::new("root");
+        hook.load_process_chain_lib(
+            "root", 0,
+            r#"<root><process_chain id="main"><block id="entry"><![CDATA[return --from lib $key;]]></block></process_chain></root>"#,
+        ).await.unwrap();
+        let exec = env
+            .link_hook_point(&hook)
+            .await
+            .unwrap()
+            .prepare_exec_lib("root")
+            .unwrap();
+        let values = env.hook_point_env().writable_values().data();
+        let mut guard = values.write().await;
+        let mut pending = std::pin::pin!(exec.fork().execute_lib());
+        assert!(futures::poll!(&mut pending).is_pending());
+        guard.insert("key".into(), CollectionValue::String("new".into()));
+        drop(guard);
+        assert_eq!(pending.await.unwrap().value(), "new");
+
+        let args = CommandArgs::new(vec![
+            CommandArg::Literal("return".into()),
+            CommandArg::Var("missing".into()),
+        ]);
+        let cmd = COMMAND_PARSER_FACTORY
+            .get_parser("return")
+            .unwrap()
+            .parse_origin(env.parser_context(), &args)
+            .unwrap();
+        let ctx = exec.context();
+        ctx.env().set_missing_var_policy(MissingVarPolicy::Strict);
+        let guard = values.write().await;
+        let mut pending = cmd.exec(ctx);
+        assert!(futures::poll!(&mut pending).is_pending());
+        ctx.env().set_missing_var_policy(MissingVarPolicy::Lenient);
+        drop(guard);
+        assert_eq!(
+            pending.await.unwrap_err(),
+            "Variable 'missing' not found in context"
+        );
+        assert_eq!(cmd.exec(ctx).await.unwrap().value(), "");
+    }
+
     #[derive(Clone, Default)]
     struct TestExternalEnv {
         values: Arc<RwLock<HashMap<String, CollectionValue>>>,

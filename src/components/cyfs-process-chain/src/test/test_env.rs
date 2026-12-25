@@ -112,7 +112,7 @@ async fn test_env() {
 
 // This provider owns "hidden" even when it has no value. A parent lookup
 // must stop there and must propagate provider errors unchanged.
-struct ShadowingProvider;
+pub(super) struct ShadowingProvider;
 
 #[async_trait::async_trait]
 impl EnvExternal for ShadowingProvider {

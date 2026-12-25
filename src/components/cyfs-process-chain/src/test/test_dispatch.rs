@@ -375,3 +375,191 @@ async fn fixed_external_arguments_opt_in_and_fallback_exactly_once() {
     assert_eq!(completed.load(Ordering::Relaxed), 3);
     assert_eq!(fallback.load(Ordering::Relaxed), 4);
 }
+
+// Exercise the command entry points directly as well as linked scripts. This
+// lets a single command observe updates to the same context between calls.
+fn variable_command(env: &HookPointEnv, name: &str, key: &str) -> CommandExecutorRef {
+    let args = CommandArgs::new(vec![
+        CommandArg::Literal(name.into()),
+        CommandArg::Var(key.into()),
+    ]);
+    COMMAND_PARSER_FACTORY
+        .get_parser(name)
+        .unwrap()
+        .parse_origin(env.parser_context(), &args)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn control_reads_current_binding_and_preserves_value_types() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let exec = link("accept;", &env).await;
+    let ctx = exec.context();
+    let command = variable_command(&env, "return", "key");
+    for (level, value) in [
+        (EnvLevel::Global, CollectionValue::String("global".into())),
+        (EnvLevel::Chain, CollectionValue::Bool(true)),
+        (EnvLevel::Block, CollectionValue::Null),
+        (EnvLevel::Global, CollectionValue::String("updated".into())),
+    ] {
+        ctx.env()
+            .set("key", value.clone(), Some(level))
+            .await
+            .unwrap();
+        let result = command.exec(ctx).await.unwrap();
+        assert_eq!(result.value_ref(), &value);
+    }
+}
+
+struct CountingVisitor(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl VariableVisitor for CountingVisitor {
+    async fn get(&self, id: &str) -> Result<CollectionValue, String> {
+        assert_eq!(id, "dynamic");
+        self.0.fetch_add(1, Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        Ok(CollectionValue::Bool(false))
+    }
+
+    async fn set(&self, _: &str, _: CollectionValue) -> Result<Option<CollectionValue>, String> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn all_control_commands_await_visitors_exactly_once() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let exec = link("accept;", &env).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    exec.global_env()
+        .create(
+            "dynamic",
+            CollectionValue::Visitor(Arc::new(Box::new(CountingVisitor(calls.clone())))),
+        )
+        .await
+        .unwrap();
+    for (i, name) in ["return", "error", "exit", "break"].into_iter().enumerate() {
+        let command = variable_command(&env, name, "dynamic");
+        let CommandExecution::Async(mut pending) = command.dispatch(exec.context()) else {
+            panic!("variable lookup must stay asynchronous");
+        };
+        assert_eq!(calls.load(Ordering::Relaxed), i);
+        assert!(futures::poll!(&mut pending).is_pending());
+        let result = pending.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), i + 1);
+        let control = result.as_control().unwrap();
+        assert!(matches!(
+            (name, control),
+            ("return", CommandControl::Return(_))
+                | ("error", CommandControl::Error(_))
+                | ("exit", CommandControl::Exit(_))
+                | ("break", CommandControl::Break(_))
+        ));
+        assert_eq!(control.value(), &CollectionValue::Bool(false));
+    }
+}
+
+#[tokio::test]
+async fn root_provider_claims_and_errors_stop_parent_lookup() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    for key in ["hidden", "broken"] {
+        env.hook_point_env()
+            .create(key, CollectionValue::String("parent".into()))
+            .await
+            .unwrap();
+    }
+    let exec = link("return --from lib $hidden;", &env).await;
+    let fork = exec.fork();
+    let ctx = fork.context();
+    ctx.env()
+        .add_env_external(
+            EnvLevel::Global,
+            "mask",
+            Arc::new(Box::new(super::test_env::ShadowingProvider)),
+        )
+        .await
+        .unwrap();
+    let broken = variable_command(&env, "return", "broken");
+    assert_eq!(broken.exec(ctx).await.unwrap_err(), "provider failed");
+    let hidden = variable_command(&env, "return", "hidden");
+    assert_eq!(hidden.exec(ctx).await.unwrap().value(), "");
+    ctx.env().set_missing_var_policy(MissingVarPolicy::Strict);
+    assert_eq!(
+        hidden.exec(ctx).await.unwrap_err(),
+        "Variable 'hidden' not found in context"
+    );
+    let err = fork.execute_lib().await.unwrap_err();
+    for fragment in [
+        "Variable 'hidden' not found in context",
+        "lib=dispatch chain=main block=entry line=1",
+        "source=return --from lib $hidden;",
+    ] {
+        assert!(err.contains(fragment), "{err}");
+    }
+    assert_eq!(exec.fork().execute_lib().await.unwrap().value(), "parent");
+}
+
+#[tokio::test]
+async fn control_variable_expressions_agree_with_generic_evaluation() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let exec = link("accept;", &env).await;
+    let ctx = exec.context();
+    ctx.env().set_missing_var_policy(MissingVarPolicy::Strict);
+    for name in ["HOST", "key", "变量"] {
+        exec.global_env()
+            .create(name, CollectionValue::String("host".into()))
+            .await
+            .unwrap();
+    }
+    let req = MemoryMapCollection::new_ref();
+    req.insert("host", CollectionValue::Bool(false))
+        .await
+        .unwrap();
+    exec.global_env()
+        .create("REQ", CollectionValue::Map(req))
+        .await
+        .unwrap();
+    for var in [
+        "HOST",
+        "变量",
+        " HOST ",
+        "REQ.host",
+        "REQ[$key]",
+        "REQ?.absent",
+        "ABSENT??$HOST",
+        "ABSENT",
+        "REQ[",
+        "a\\.b",
+    ] {
+        let expected = CommandArg::Var(var.into()).evaluate(ctx).await;
+        let actual = variable_command(&env, "return", var)
+            .exec(ctx)
+            .await
+            .map(|r| r.value_ref().clone());
+        assert_eq!(actual, expected, "{var}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_root_bindings_are_isolated_across_forks() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let exec = link(r#"local target=$input; return --from lib $target;"#, &env).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..32 {
+        let fork = exec.fork();
+        tasks.spawn(async move {
+            let value = i.to_string();
+            for (key, text) in [("input", value.as_str()), ("target", "shadowed")] {
+                fork.global_env()
+                    .create(key, CollectionValue::String(text.into()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(fork.execute_lib().await.unwrap().value(), value);
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}

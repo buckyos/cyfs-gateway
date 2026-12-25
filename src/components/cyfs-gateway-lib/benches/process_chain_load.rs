@@ -1,6 +1,6 @@
 //! Closed-loop service times without allocator instrumentation.
 //! Default: Tokio task load. --threads: dedicated workers and HTTP handlers.
-//! --http: longer, isolated single-worker HTTP handlers (suitable for taskset).
+//! --http / --http4: longer, isolated HTTP handlers with one or four workers.
 //! --dispatch: time literal and dynamic commands on a single dedicated worker.
 //! --scale extends --threads to 1/2/4/8/16. --loopback opts into local sockets.
 #[path = "support/http1.rs"]
@@ -57,12 +57,13 @@ async fn measure(name: &str, exec: Arc<ProcessChainLibExecutor>, workers: usize,
 fn report(name: &str, workers: usize, mut samples: Vec<u64>, elapsed: std::time::Duration) {
     let rate = samples.len() as f64 / elapsed.as_secs_f64();
     samples.sort_unstable();
-    let percentile = |n: usize| samples[(samples.len() * n).div_ceil(100) - 1];
+    let per_mille = |n: usize| samples[(samples.len() * n).div_ceil(1000) - 1];
     println!(
-        "{name},{workers},{},{rate:.0},{},{}",
+        "{name},{workers},{},{rate:.0},{},{},{}",
         samples.len(),
-        percentile(50),
-        percentile(99)
+        per_mille(500),
+        per_mille(990),
+        per_mille(999)
     );
 }
 
@@ -158,12 +159,13 @@ fn main() {
     log::set_max_level(log::LevelFilter::Off);
     let flag = |name| std::env::args().any(|s| s == name);
     let smoke = flag("--test");
-    println!("case,workers,requests,requests_per_sec,p50_ns,p99_ns");
+    println!("case,workers,requests,requests_per_sec,p50_ns,p99_ns,p999_ns");
     if flag("--threads")
         || flag("--scale")
         || flag("--loopback")
         || flag("--dispatch")
         || flag("--http")
+        || flag("--http4")
         || smoke
     {
         tokio::runtime::Builder::new_current_thread()
@@ -183,8 +185,9 @@ fn main() {
                 if flag("--threads") || flag("--scale") || smoke {
                     run_threads(smoke, flag("--scale")).await;
                     http1::measure(smoke, false).await;
-                } else if flag("--http") {
-                    run_handlers(&Arc::new(ServerManager::new()), &[1], 32_000).await;
+                } else if flag("--http") || flag("--http4") {
+                    let workers = if flag("--http4") { 4 } else { 1 };
+                    run_handlers(&Arc::new(ServerManager::new()), &[workers], 32_000).await;
                 }
                 if flag("--loopback") {
                     http1::measure(smoke, true).await;

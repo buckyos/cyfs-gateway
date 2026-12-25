@@ -605,6 +605,12 @@ fn bench_command_arguments(c: &mut Criterion) {
             r#"return --from lib $HOST;"#,
             "api-prod.Example.com",
         ),
+        ("root_missing", "return --from lib $ABSENT;", ""),
+        (
+            "root_route",
+            r#"match-host $HOST "{service}-{env}.example.com" || reject; match-path $PATH "/api/{node}/{plane}/**" || reject; return --from lib $HOST;"#,
+            "api-prod.Example.com",
+        ),
         (
             "path_read",
             r#"return --from lib $REQ.host;"#,

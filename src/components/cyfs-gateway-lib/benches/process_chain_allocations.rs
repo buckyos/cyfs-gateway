@@ -361,7 +361,8 @@ async fn run(runs: u32, check: bool) {
             let extra = match name {
                 "dispatch_forward" | "dispatch_call" | "dispatch_return" | "dispatch_accept"
                 | "dispatch_eq8" | "dispatch_ne8" | "dispatch_oneof8" => 0,
-                "dispatch_dynamic_return" => 1,
+                "dispatch_dynamic_return" | "dispatch_root_missing" => 1,
+                "dispatch_root_route" => 5,
                 // Two template matches before the fixed forward.
                 "dispatch_route" => 4,
                 // Includes evaluating the target and parsing the URL at runtime.
@@ -437,6 +438,8 @@ async fn run(runs: u32, check: bool) {
                 "http_dynamic_return" => 7,
                 "http_route" => 10,
                 "http_pre_post" => 53,
+                "http_root_route" => 28,
+                "http_root_pre_post" => 71,
                 _ => panic!("missing HTTP allocation budget for {name}"),
             };
             counts.check_budget(
