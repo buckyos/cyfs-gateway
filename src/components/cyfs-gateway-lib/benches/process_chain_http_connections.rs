@@ -1,0 +1,294 @@
+//! Fixed-rate HTTP over persistent TCP loopback connections with optional bursts.
+//! cargo bench -p cyfs-gateway-lib --bench process_chain_http_connections -- --help
+#[path = "support/backlog.rs"]
+mod backlog;
+#[path = "support/connections.rs"]
+mod connections;
+#[allow(dead_code)]
+#[path = "support/rate.rs"]
+mod rate;
+#[allow(dead_code)]
+#[path = "support/requests.rs"]
+mod requests;
+
+use backlog::{Completion, Schedule, backlog, cooldown};
+use clap::{Arg, ArgAction, Command, value_parser};
+use connections::{Config, Run};
+use std::{collections::HashMap, time::Duration};
+
+fn ns(d: Duration) -> u64 {
+    d.as_nanos().try_into().unwrap()
+}
+
+fn report(c: Config, run: Run, high: u64) {
+    let samples = &run.samples;
+    let schedule = c.schedule;
+    let stop = ns(schedule.due(schedule.runs));
+    let last = samples.iter().map(|s| ns(s.end - run.start)).max().unwrap();
+    let completions: Vec<_> = samples
+        .iter()
+        .map(|s| Completion {
+            due: ns(s.due - run.start),
+            end: ns(s.end - run.start),
+        })
+        .collect();
+    let mut recovery = Vec::new();
+    let mut censored = 0;
+    for conn in 0..c.connections {
+        let stream: Vec<_> = completions
+            .iter()
+            .skip(conn)
+            .step_by(c.connections)
+            .copied()
+            .collect();
+        let events = backlog(&stream, stop, high);
+        recovery.extend(events.recovery);
+        censored += events.censored;
+    }
+    let peak = backlog(&completions, stop, high).peak;
+    let recovery_count = recovery.len();
+    let mut recovery_stat = [String::new(), String::new(), String::new()];
+    if !recovery.is_empty() {
+        recovery.sort_unstable();
+        recovery_stat =
+            [50, 90, 100].map(|p| recovery[(recovery_count * p).div_ceil(100) - 1].to_string());
+    }
+    let mut burst_fields = String::from(",,,,,,");
+    if let Some(t) = schedule.cooldown() {
+        let cleared = cooldown(&completions, ns(t), stop, high / 2);
+        let third = samples.len() / 3;
+        let from = ns(schedule.due(third));
+        let until = ns(t);
+        let finished = completions
+            .iter()
+            .filter(|r| (from..until).contains(&r.end))
+            .count();
+        let burst_rps = finished as f64 * 1e9 / (until - from) as f64;
+        let pending = completions[..2 * third]
+            .iter()
+            .filter(|r| r.end >= until)
+            .count();
+        let tail =
+            |a: &[Completion]| rate::percentiles(a.iter().map(|r| r.end - r.due).collect())[2];
+        burst_fields = format!(
+            "{},{},{},{},{},{burst_rps:.0},{pending}",
+            cleared.map_or(String::new(), |n| n.to_string()),
+            u8::from(cleared.is_none()),
+            tail(&completions[..third]),
+            tail(&completions[third..2 * third]),
+            tail(&completions[2 * third..])
+        );
+    }
+    let total = rate::percentiles(completions.iter().map(|r| r.end - r.due).collect());
+    let mut conn_counts = vec![0usize; c.connections];
+    let mut worker_counts = HashMap::new();
+    // Decompose the same tail requests, never add independent percentiles.
+    let mut tail_time = [0u128; 5];
+    let mut over = 0;
+    let mut count = 0;
+    for (s, r) in samples.iter().zip(&completions) {
+        let elapsed = r.end - r.due;
+        over += usize::from(elapsed > high);
+        if elapsed >= total[2] {
+            count += 1;
+            let stages = [
+                s.due,
+                s.queued,
+                s.sent,
+                s.handler.start,
+                s.handler.end,
+                s.end,
+            ];
+            for (sum, pair) in tail_time.iter_mut().zip(stages.windows(2)) {
+                *sum += (pair[1] - pair[0]).as_nanos();
+            }
+            conn_counts[s.id % c.connections] += 1;
+            *worker_counts.entry(s.handler.worker).or_insert(0usize) += 1;
+        }
+    }
+    let share = |max: usize| 100.0 * max as f64 / count as f64;
+    let protocol = if c.h2 { "h2" } else { "h1" };
+    let actual = samples.len() as f64 * 1e9 / last as f64;
+    print!(
+        "{},{protocol},{},{},{},{},{},{},{},{actual:.0},{}",
+        c.case,
+        c.connections,
+        c.limit(),
+        c.workers,
+        c.clients,
+        samples.len(),
+        schedule.rate,
+        schedule.burst.unwrap_or(0),
+        run.max_inflight
+    );
+    let quant = |f: fn(&connections::Sample) -> Duration| {
+        rate::percentiles(samples.iter().map(|s| ns(f(s))).collect())
+    };
+    for [p50, p99, p999] in [
+        quant(|s| s.queued - s.due),
+        quant(|s| s.sent - s.queued),
+        quant(|s| s.handler.start - s.sent),
+        quant(|s| s.handler.end - s.handler.start),
+        quant(|s| s.end - s.handler.end),
+        total,
+    ] {
+        print!(",{p50},{p99},{p999}");
+    }
+    print!(
+        ",{high},{over},{count},{:.2},{:.2},{peak},{recovery_count},{censored},{},{},{burst_fields}",
+        share(*conn_counts.iter().max().unwrap()),
+        share(*worker_counts.values().max().unwrap()),
+        recovery_stat.join(","),
+        last.saturating_sub(stop)
+    );
+    let sum: u128 = tail_time.iter().sum();
+    for stage in tail_time {
+        print!(",{:.2}", 100.0 * stage as f64 / sum as f64);
+    }
+    if let Some([cpu, wait]) = run.gateway_time {
+        println!(
+            ",{},{}",
+            cpu / samples.len() as u64,
+            wait / samples.len() as u64
+        );
+    } else {
+        println!(",,");
+    }
+}
+
+fn main() {
+    log::set_max_level(log::LevelFilter::Off);
+    let number = |name: &'static str| {
+        Arg::new(name)
+            .long(name)
+            .value_parser(value_parser!(u32).range(1..))
+    };
+    let rates = value_parser!(u32).range(1..=1_000_000_000);
+    let cases = clap::builder::PossibleValuesParser::new(requests::HANDLERS.iter().map(|h| h.0));
+    let mut app = Command::new("process_chain_http_connections")
+        .about(concat!(
+            "Persistent loopback HTTP/1.1 or cleartext HTTP/2. ",
+            "One busy-waiting producer, separate client and server runtimes."
+        ))
+        .arg(
+            Arg::new("protocol")
+                .long("protocol")
+                .value_delimiter(',')
+                .default_value("h1,h2")
+                .value_parser(["h1", "h2"]),
+        )
+        .arg(
+            Arg::new("case")
+                .long("case")
+                .value_delimiter(',')
+                .default_value("http_route")
+                .value_parser(cases),
+        )
+        .arg(
+            number("connections")
+                .default_value("4")
+                .help("Persistent TCP connections per case"),
+        )
+        .arg(
+            number("streams")
+                .default_value("8")
+                .help("Concurrent requests per HTTP/2 connection. HTTP/1.1 always uses one"),
+        )
+        .arg(
+            number("workers")
+                .default_value("4")
+                .help("Gateway Tokio workers"),
+        )
+        .arg(
+            number("clients")
+                .default_value("3")
+                .help("Client Tokio workers"),
+        )
+        .arg(
+            number("runs")
+                .default_value("32768")
+                .help("Measured requests per case"),
+        )
+        .arg(
+            number("rate")
+                .value_delimiter(',')
+                .value_parser(rates)
+                .default_value("30000")
+                .help("Total arrivals/s, comma-separated"),
+        )
+        .arg(
+            number("burst-rate")
+                .value_parser(rates)
+                .help("Override arrivals/s during the middle third of requests"),
+        )
+        .arg(
+            number("threshold-us")
+                .default_value("1000")
+                .help("Age of oldest pending request, recovery at half this age"),
+        )
+        .arg(
+            Arg::new("test")
+                .long("test")
+                .action(ArgAction::SetTrue)
+                .help("Smoke run with 256 requests per case"),
+        )
+        .arg(
+            Arg::new("bench")
+                .long("bench")
+                .action(ArgAction::SetTrue)
+                .hide(true),
+        );
+    let args = app.clone().get_matches();
+    let value = |key: &str| *args.get_one::<u32>(key).unwrap() as usize;
+    let runs = if args.get_flag("test") {
+        256
+    } else {
+        value("runs")
+    };
+    let connections = value("connections");
+    let burst = args.get_one::<u32>("burst-rate").copied();
+    if runs < connections || (burst.is_some() && runs < 3) {
+        app.error(
+            clap::error::ErrorKind::ValueValidation,
+            "need at least one request per connection and per phase",
+        )
+        .exit();
+    }
+    print!(
+        "case,protocol,connections,streams,workers,clients,requests,rate,burst_rate,requests_per_sec,max_inflight_per_conn"
+    );
+    for field in [
+        "producer",
+        "client_queue",
+        "ingress",
+        "handler",
+        "response",
+        "total",
+    ] {
+        print!(",{field}_p50_ns,{field}_p99_ns,{field}_p999_ns");
+    }
+    println!(
+        ",threshold_ns,over_threshold,tail_count,tail_conn_peak_pct,tail_worker_peak_pct,peak_outstanding,recovered,censored,recovery_p50_ns,recovery_p90_ns,recovery_max_ns,drain_ns,cooldown_ns,cooldown_censored,before_p999_ns,burst_p999_ns,after_p999_ns,burst_completions_per_sec,outstanding_at_cooldown,tail_producer_pct,tail_client_queue_pct,tail_ingress_pct,tail_handler_pct,tail_response_pct,gateway_cpu_ns_per_req,gateway_runqueue_ns_per_req"
+    );
+    for name in args.get_many::<String>("case").unwrap() {
+        let case = requests::HANDLERS.iter().find(|h| h.0 == name).unwrap().0;
+        for proto in args.get_many::<String>("protocol").unwrap() {
+            for &rate in args.get_many::<u32>("rate").unwrap() {
+                let config = Config {
+                    case,
+                    h2: proto == "h2",
+                    connections,
+                    streams: value("streams"),
+                    workers: value("workers"),
+                    clients: value("clients"),
+                    schedule: Schedule { runs, rate, burst },
+                };
+                report(
+                    config,
+                    connections::measure(config),
+                    value("threshold-us") as u64 * 1000,
+                );
+            }
+        }
+    }
+}

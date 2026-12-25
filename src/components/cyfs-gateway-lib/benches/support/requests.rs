@@ -66,6 +66,15 @@ pub async fn server(
     script: &str,
     post: bool,
 ) -> Arc<ProcessChainHttpServer> {
+    server_version(manager, script, post, "HTTP/1.1").await
+}
+
+pub async fn server_version(
+    manager: &Arc<ServerManager>,
+    script: &str,
+    post: bool,
+    version: &str,
+) -> Arc<ProcessChainHttpServer> {
     let config = |script: &str| -> ProcessChainConfigs {
         serde_yaml_ng::from_str(&format!(
             "- id: main\n  priority: 1\n  blocks:\n    - id: entry\n      block: |\n        {script}\n"
@@ -74,7 +83,7 @@ pub async fn server(
     };
     let mut builder = ProcessChainHttpServer::builder()
         .id("bench")
-        .version("HTTP/1.1")
+        .version(version)
         .hook_point(config(script))
         .server_mgr(Arc::downgrade(manager))
         .tunnel_manager(TunnelManager::new());

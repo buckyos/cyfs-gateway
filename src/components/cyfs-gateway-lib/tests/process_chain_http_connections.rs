@@ -1,0 +1,200 @@
+#[path = "../benches/support/backlog.rs"]
+mod backlog;
+#[path = "../benches/support/connections.rs"]
+mod connections;
+#[allow(dead_code)]
+#[path = "../benches/support/rate.rs"]
+mod rate;
+#[allow(dead_code)]
+#[path = "../benches/support/requests.rs"]
+mod requests;
+
+use backlog::{Completion, Schedule, backlog, cooldown};
+use connections::{Config, run_connections};
+use cyfs_gateway_lib::{HttpServer, ServerError, ServerManager, ServerResult, StreamInfo};
+use http::{Response, Version};
+use http_body_util::combinators::BoxBody;
+use hyper::body::Bytes;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+fn config(h2: bool) -> Config {
+    Config {
+        case: "http_root_pre_post",
+        h2,
+        workers: 2,
+        clients: 2,
+        streams: 4,
+        connections: 2,
+        schedule: Schedule {
+            runs: 96,
+            rate: 50000,
+            burst: Some(200000),
+        },
+    }
+}
+fn timeline(events: &[(u64, u64)]) -> Vec<Completion> {
+    events
+        .iter()
+        .map(|&(due, end)| Completion { due, end })
+        .collect()
+}
+
+#[test]
+fn burst_preserves_phase_boundaries_and_handles_a_partial_third() {
+    let sched = Schedule {
+        runs: 10,
+        rate: 3,
+        burst: Some(6),
+    };
+    assert_eq!(sched.due(3), Duration::from_secs(1));
+    assert_eq!(sched.cooldown(), Some(Duration::from_millis(1500)));
+    assert_eq!(sched.due(9), Duration::from_millis(2500));
+    assert_eq!(sched.due(10).as_nanos(), 2_833_333_333);
+    let fixed = Schedule {
+        burst: None,
+        ..sched
+    };
+    assert_eq!(fixed.cooldown(), None);
+    assert_eq!(fixed.due(9), Duration::from_secs(3));
+}
+
+#[test]
+fn out_of_order_streams_do_not_release_a_stalled_head() {
+    let events = timeline(&[
+        (0, 120),
+        (20, 30),
+        (40, 135),
+        (60, 90),
+        (80, 140),
+        (100, 150),
+    ]);
+    let b = backlog(&events, 200, 100);
+    assert_eq!(b.peak, 4);
+    // At t=120 the oldest remaining request was due at t=40.
+    // At t=135 it was due at t=80. Only t=140 is below low water.
+    assert_eq!(b.recovery, [20]);
+    assert_eq!(b.censored, 0);
+    assert_eq!(cooldown(&events, 110, 200, 50), Some(30));
+}
+
+#[test]
+fn later_peak_and_low_water_equality_define_recovery() {
+    let events = timeline(&[
+        (0, 100),
+        (10, 135),
+        (45, 140),
+        (90, 143),
+        (100, 148),
+        (200, 301),
+    ]);
+    let b = backlog(&events, 320, 100);
+    // Second request sets a new peak at t=135. At t=140 oldest age is 50.
+    assert_eq!(b.recovery, [5, 0]);
+    assert_eq!(b.censored, 0);
+}
+
+#[test]
+fn post_load_drain_is_not_recovery_under_load() {
+    let events = timeline(&[(0, 140), (20, 190), (40, 200), (60, 105)]);
+    let b = backlog(&events, 180, 100);
+    assert!(b.recovery.is_empty());
+    assert_eq!(b.censored, 1);
+    assert_eq!(cooldown(&events, 120, 180, 50), None);
+    let short = timeline(&[(0, 10), (10, 20)]);
+    let b = backlog(&short, 20, 100);
+    assert_eq!(b.peak, 1);
+    assert_eq!(b.censored, 0);
+    assert!(b.recovery.is_empty());
+    assert_eq!(cooldown(&short, 10, 20, 50), Some(0));
+}
+
+#[test]
+fn persistent_routes_preserve_host_post_headers_and_timing() {
+    for h2 in [false, true] {
+        let cfg = config(h2);
+        let run = connections::measure(cfg);
+        assert_eq!(run.samples.len(), cfg.schedule.runs);
+        assert!((1..=cfg.limit()).contains(&run.max_inflight));
+        if let Some([cpu, _]) = run.gateway_time {
+            assert!(cpu > 0);
+        }
+        for (i, s) in run.samples.iter().enumerate() {
+            assert_eq!(s.due, run.start + cfg.schedule.due(i));
+            assert!(s.queued >= s.due && s.sent >= s.queued && s.handler.start >= s.sent);
+            assert!(s.handler.end >= s.handler.start && s.end >= s.handler.end);
+            let _worker = s.handler.worker;
+        }
+    }
+}
+
+// Hold the first two measured HTTP/2 requests inside the server. Sequential
+// client submission, fallback to HTTP/1, or a stalled driver would time out.
+struct Pair {
+    inner: Arc<dyn HttpServer>,
+    calls: AtomicUsize,
+    gate: tokio::sync::Barrier,
+}
+
+#[async_trait::async_trait]
+impl HttpServer for Pair {
+    fn id(&self) -> String {
+        self.inner.id()
+    }
+    fn http_version(&self) -> Version {
+        Version::HTTP_2
+    }
+    fn http3_port(&self) -> Option<u16> {
+        None
+    }
+    async fn serve_request(
+        &self,
+        req: requests::Request,
+        info: StreamInfo,
+    ) -> ServerResult<Response<BoxBody<Bytes, ServerError>>> {
+        let i = self.calls.fetch_add(1, Ordering::Relaxed);
+        if (connections::WARMUP..connections::WARMUP + 2).contains(&i) {
+            self.gate.wait().await;
+        }
+        self.inner.serve_request(req, info).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_http2_streams_reach_the_server_on_one_socket() {
+    let manager = Arc::new(ServerManager::new());
+    let inner = requests::server_version(&manager, requests::DOT_ROUTE, false, "HTTP/2").await;
+    let server = Arc::new(Pair {
+        inner,
+        calls: AtomicUsize::new(0),
+        gate: tokio::sync::Barrier::new(2),
+    });
+    let cfg = Config {
+        connections: 1,
+        streams: 2,
+        ..config(true)
+    };
+    let run = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_connections(
+            cfg,
+            tokio::runtime::Handle::current(),
+            &connections::GatewayThreads::default(),
+            server.clone(),
+            requests::HOST_LOCATION,
+            false,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(run.max_inflight, 2);
+    assert_eq!(
+        server.calls.load(Ordering::Relaxed),
+        connections::WARMUP + cfg.schedule.runs
+    );
+}

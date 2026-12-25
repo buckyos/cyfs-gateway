@@ -22,7 +22,7 @@ pub struct Distribution {
     pub over_100us: usize,
 }
 
-fn percentiles(mut values: Vec<u64>) -> [u64; 3] {
+pub fn percentiles(mut values: Vec<u64>) -> [u64; 3] {
     values.sort_unstable();
     [500, 990, 999].map(|p| {
         let rank = (values.len() as u64 * p).div_ceil(1000);
