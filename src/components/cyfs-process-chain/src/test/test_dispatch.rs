@@ -64,6 +64,40 @@ async fn literal_control_results_retain_type_and_scope() {
 }
 
 #[tokio::test]
+async fn dynamic_control_values_are_evaluated_on_each_fork() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    for script in [
+        "return --from chain $v;",
+        "error --from lib $v;",
+        "exit $v;",
+    ] {
+        let exec = link(script, &env).await;
+        for expected in [
+            CollectionValue::Bool(false),
+            CollectionValue::String("42".into()),
+        ] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("v", expected.clone())
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await.unwrap();
+            match result.as_control().unwrap() {
+                CommandControl::Return(value) if script.starts_with("return") => {
+                    assert_eq!(value.level, CommandControlLevel::Chain);
+                }
+                CommandControl::Error(value) if script.starts_with("error") => {
+                    assert_eq!(value.level, CommandControlLevel::Lib);
+                }
+                CommandControl::Exit(_) if script.starts_with("exit") => {}
+                _ => panic!("{script}: {result:?}"),
+            }
+            assert_eq!(result.value_ref(), &expected, "{script}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn constant_comparisons_preserve_boolean_result_and_short_circuit() {
     let env = HookPointEnv::new("dispatch", std::env::temp_dir());
     for (script, expected) in [
@@ -142,6 +176,28 @@ async fn async_plugin_is_lazy_and_runs_once_per_nested_call() {
         assert!(err.contains(fragment), "{fragment} missing from {err}");
     }
     assert_eq!(calls.load(Ordering::Relaxed), 5);
+}
+
+#[tokio::test]
+async fn dynamic_break_runs_once_and_does_not_supply_a_reduce_value() {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    let calls = Arc::new(AtomicUsize::new(0));
+    env.register_external_command("probe", Arc::new(Box::new(AsyncProbe(calls.clone()))))
+        .unwrap();
+    let exec = link(
+        r#"set-create --block items;
+           set-add items "a" "b";
+           map $items $(break $(probe $__value)) reduce $(return --from lib $__result);"#,
+        &env,
+    )
+    .await;
+    for expected in 1..=2 {
+        let result = exec.fork().execute_lib().await.unwrap();
+        assert!(result.as_control().unwrap().is_return_from_lib());
+        // A control result is not a Success/Error substitution in map-reduce.
+        assert_eq!(result.value_ref().as_str(), Some(""));
+        assert_eq!(calls.load(Ordering::Relaxed), expected);
+    }
 }
 
 struct ReadyProbe {
