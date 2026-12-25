@@ -790,6 +790,20 @@ done
 - CSV 末尾的 `roundtrip_tail_count` 包含所有提交至完成时间达到往返 p99.9 的请求，含并列值。`roundtrip_tail_ingress_pct`、`roundtrip_tail_handler_pct`、`roundtrip_tail_response_pct` 分别为这批请求在进入处理器前、处理器内、返回客户端校验完成前的累计时间占比。无处理器时间戳时仅输出计数。原有 `tail_*` 仍按计划到达至完成选择尾部请求，两个集合可能不同。
 - 见[按需日志与派发目标实测](../../../../doc/process_chain_http_lazy_targets.md)，包括分步验证和 24 轮同机对照。
 
+### 15.10 协议驱动与单连接积压
+
+```bash
+cd src
+cargo test --release --locked -p cyfs-gateway-lib --test process_chain_http_connections -- --test-threads=1
+details=$(mktemp -d)
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --case http_route --protocol h1 --connections 16 --workers 4 --clients 3 --affinity worker --runs 524288 --rate 140000 --no-handler-timing --connection-details "$details/h1.csv"
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --case http_dynamic_return --protocol h2 --connections 4 --streams 4 --workers 4 --clients 3 --affinity worker --runs 49152 --rate 40000 --burst-rate 115000 --no-handler-timing --connection-details "$details/h2.csv"
+```
+
+- 可选的 `--connection-details` 仅写入新文件，标准输出保持原有 75 列。每个场景每条连接一行，统计在计时结束后计算。按 `connection`（从 0 开始）追踪最长连续超阈值请求数、峰值未完成数、最大总延迟及对应的计划到达时刻。阈值沿用 `--threshold-us`，默认 1 ms。连续请求按计划顺序统计。
+- H1 在每条连接的最大总延迟处向前找连续忙期。检查 `busy_ns` 是否等于未被前序响应覆盖的发压滞后、额外提交间隙、实际往返三者之和。`capped_rtt_peak_ns` 将单次往返截到阈值，`immediate_submit_peak_ns` 去掉额外提交间隙。两次都从头回放原始入队时刻并重算全连接最大总延迟，互相独立。H2 并发完成不符合串行假设，最后 8 列留空。
+- 同时看所有连接的未完成数峰值、全局未完成数峰值和尾部连接集中度。改变连接数会改变 H1 并发上限。比较 H2 时固定总流并发上限，另测降速前后、无突发的往返 p99.9 和降速恢复。见[协议驱动与调度长尾实测](../../../../doc/process_chain_http_driver.md)。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：
