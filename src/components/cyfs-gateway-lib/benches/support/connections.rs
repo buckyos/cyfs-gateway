@@ -107,6 +107,31 @@ pub struct Sample {
     pub end: Instant,
 }
 
+/// Select by submission-to-completion latency, including ties. The requests
+/// with the largest total latency can instead be dominated by client queuing.
+/// Return time-weighted shares only if every selected sample has timestamps.
+pub fn roundtrip_tail(samples: &[Sample], threshold: Duration) -> (usize, Option<[f64; 3]>) {
+    let mut count = 0;
+    let mut complete = true;
+    let mut times = [0u128; 3];
+    for s in samples {
+        if s.end - s.sent < threshold {
+            continue;
+        }
+        count += 1;
+        if let Some(h) = s.handler {
+            times[0] += (h.start - s.sent).as_nanos();
+            times[1] += (h.end - h.start).as_nanos();
+            times[2] += (s.end - h.end).as_nanos();
+        } else {
+            complete = false;
+        }
+    }
+    let total: u128 = times.iter().sum();
+    let shares = (complete && total > 0).then(|| times.map(|t| 100.0 * t as f64 / total as f64));
+    (count, shares)
+}
+
 pub struct Run {
     pub start: Instant,
     pub samples: Vec<Sample>,

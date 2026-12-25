@@ -51,6 +51,49 @@ fn timeline(events: &[(u64, u64)]) -> Vec<Completion> {
 }
 
 #[test]
+fn roundtrip_tail_includes_ties_and_excludes_client_wait() {
+    use connections::{Handler, Sample, roundtrip_tail};
+    use std::time::Instant;
+
+    let due = Instant::now();
+    let sample = |id, wait, ingress, handler, response| {
+        let sent = due + Duration::from_micros(wait);
+        let start = sent + Duration::from_micros(ingress);
+        let end = start + Duration::from_micros(handler);
+        Sample {
+            id,
+            due,
+            queued: due,
+            sent,
+            handler: Some(Handler {
+                start,
+                end,
+                worker: std::thread::current().id(),
+            }),
+            end: end + Duration::from_micros(response),
+        }
+    };
+    let mut samples = [
+        sample(0, 1000, 1, 1, 1),
+        sample(1, 0, 5, 2, 3),
+        sample(2, 1, 1, 5, 4),
+        sample(3, 2, 2, 5, 13),
+    ];
+    let threshold = Duration::from_micros(10);
+    assert_eq!(
+        roundtrip_tail(&samples, threshold),
+        (3, Some([20.0, 30.0, 50.0]))
+    );
+    samples[1].handler = None;
+    assert_eq!(roundtrip_tail(&samples, threshold), (3, None));
+    assert_eq!(roundtrip_tail(&[], threshold), (0, None));
+    assert_eq!(
+        roundtrip_tail(&[sample(0, 0, 0, 0, 0)], Duration::ZERO),
+        (1, None)
+    );
+}
+
+#[test]
 fn burst_preserves_phase_boundaries_and_handles_a_partial_third() {
     let sched = Schedule {
         runs: 10,
@@ -133,6 +176,9 @@ fn persistent_routes_preserve_host_post_headers_and_timing() {
         if let Some([cpu, _]) = run.gateway.scheduler {
             assert!(cpu > 0);
         }
+        let (count, shares) = connections::roundtrip_tail(&run.samples, Duration::ZERO);
+        assert_eq!(count, run.samples.len());
+        assert!((shares.unwrap().iter().sum::<f64>() - 100.0).abs() < 1e-9);
         for (i, s) in run.samples.iter().enumerate() {
             assert_eq!(s.due, run.start + cfg.schedule.due(i));
             let handler = s.handler.unwrap();
@@ -156,6 +202,10 @@ fn uninstrumented_connections_still_validate_responses_and_collect_client_times(
             [None, None],
         );
         assert_eq!(run.samples.len(), cfg.schedule.runs);
+        assert_eq!(
+            connections::roundtrip_tail(&run.samples, Duration::ZERO),
+            (run.samples.len(), None)
+        );
         for s in run.samples {
             assert!(s.handler.is_none());
             assert!(s.due <= s.queued && s.queued <= s.sent && s.sent <= s.end);

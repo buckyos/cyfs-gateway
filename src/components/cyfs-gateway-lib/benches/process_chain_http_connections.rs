@@ -180,8 +180,15 @@ fn report(c: Config, run: Run, high: u64, placement: &Placement, intervals: [Opt
         .join("|");
     let [gateway, client] = intervals.map(|i| i.map(|x| x.to_string()).unwrap_or_default());
     print!(",{},{order},{gateway},{client}", placement.mode);
-    print_quant(quant(|s| s.end - s.sent));
-    println!();
+    let roundtrip = quant(|s| s.end - s.sent);
+    print_quant(roundtrip);
+    let (count, shares) = connections::roundtrip_tail(samples, Duration::from_nanos(roundtrip[2]));
+    print!(",{count}");
+    if let Some([ingress, handler, response]) = shares {
+        println!(",{ingress:.2},{handler:.2},{response:.2}");
+    } else {
+        println!(",,,");
+    }
 }
 
 fn main() {
@@ -327,7 +334,7 @@ fn main() {
         print!(",{field}_p50_ns,{field}_p99_ns,{field}_p999_ns");
     }
     println!(
-        ",threshold_ns,over_threshold,tail_count,tail_conn_peak_pct,tail_worker_peak_pct,peak_outstanding,recovered,censored,recovery_p50_ns,recovery_p90_ns,recovery_max_ns,drain_ns,cooldown_ns,cooldown_censored,before_p999_ns,burst_p999_ns,after_p999_ns,burst_completions_per_sec,outstanding_at_cooldown,tail_producer_pct,tail_client_queue_pct,tail_ingress_pct,tail_handler_pct,tail_response_pct,handler_timing,gateway_cpu_ns_per_req,gateway_runqueue_ns_per_req,client_cpu_ns_per_req,client_runqueue_ns_per_req,producer_cpu_ns_per_req,producer_runqueue_ns_per_req,gateway_busy_ns_per_req,gateway_parks,client_busy_ns_per_req,client_parks,affinity,cpu_order,gateway_interval,client_interval,roundtrip_p50_ns,roundtrip_p99_ns,roundtrip_p999_ns"
+        ",threshold_ns,over_threshold,tail_count,tail_conn_peak_pct,tail_worker_peak_pct,peak_outstanding,recovered,censored,recovery_p50_ns,recovery_p90_ns,recovery_max_ns,drain_ns,cooldown_ns,cooldown_censored,before_p999_ns,burst_p999_ns,after_p999_ns,burst_completions_per_sec,outstanding_at_cooldown,tail_producer_pct,tail_client_queue_pct,tail_ingress_pct,tail_handler_pct,tail_response_pct,handler_timing,gateway_cpu_ns_per_req,gateway_runqueue_ns_per_req,client_cpu_ns_per_req,client_runqueue_ns_per_req,producer_cpu_ns_per_req,producer_runqueue_ns_per_req,gateway_busy_ns_per_req,gateway_parks,client_busy_ns_per_req,client_parks,affinity,cpu_order,gateway_interval,client_interval,roundtrip_p50_ns,roundtrip_p99_ns,roundtrip_p999_ns,roundtrip_tail_count,roundtrip_tail_ingress_pct,roundtrip_tail_handler_pct,roundtrip_tail_response_pct"
     );
     for name in args.get_many::<String>("case").unwrap() {
         let case = requests::HANDLERS.iter().find(|h| h.0 == name).unwrap().0;
