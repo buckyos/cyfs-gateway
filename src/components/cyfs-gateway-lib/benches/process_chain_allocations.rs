@@ -358,6 +358,29 @@ async fn run(runs: u32, check: bool) {
         }
     }
 
+    // Keep the non-constant selection paths comparable with benches/forward.rs.
+    let pool = cyfs_process_chain::MemoryMapCollection::new_ref();
+    pool.insert(
+        "tcp:///127.0.0.1:31000",
+        CollectionValue::String("1".into()),
+    )
+    .await
+    .unwrap();
+    env.hook_point_env()
+        .create("POOL", CollectionValue::Map(pool))
+        .await
+        .unwrap();
+    for (case, script) in [
+        ("forward_map", "forward round_robin --map $POOL;"),
+        (
+            "forward_round_robin",
+            r#"forward round_robin "tcp:///127.0.0.1:31000" "tcp:///127.0.0.1:31001";"#,
+        ),
+    ] {
+        let exec = support::link(&env, script, support::DECISION).await;
+        request(case, runs, &exec).await;
+    }
+
     // Use the same input and request lifecycle as process_chain_load --threads.
     measure("http_request", runs, async || requests::request()).await;
     let http_map = measure("http_map", runs, async || {
