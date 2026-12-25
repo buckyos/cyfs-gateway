@@ -232,7 +232,7 @@ impl JavaScriptFunctionCaller {
         let mut js_args: Vec<_> = Vec::with_capacity(args.len());
 
         // First put context include env_manager
-        let context_wrapper = ContextWrapper::new(env_manager);
+        let context_wrapper = ContextWrapper::new(&env_manager);
         let js_context: JsObject = context_wrapper.into_js_object(context).map_err(|e| {
             let msg = format!("Failed to convert ContextWrapper to JsObject: {:?}", e);
             error!("{}", msg);

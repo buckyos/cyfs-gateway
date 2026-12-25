@@ -57,6 +57,10 @@ impl HyperHttpRequestHeaderMap {
 
 #[async_trait::async_trait]
 impl MapCollection for HyperHttpRequestHeaderMap {
+    fn is_request_scoped(&self) -> bool {
+        true
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let request = self.request.read().await;
         Ok(request.headers().len())

@@ -583,6 +583,12 @@ impl MapCollectionCursor for DumpMapCollectionCursor {
 
 #[async_trait::async_trait]
 pub trait MapCollection: Send + Sync {
+    /// Request-owned views must not be kept alive by a garbage-collected
+    /// script wrapper after the host has finished handling the request.
+    fn is_request_scoped(&self) -> bool {
+        false
+    }
+
     /// Returns the number of elements in the collection.
     async fn len(&self) -> Result<usize, String>;
 

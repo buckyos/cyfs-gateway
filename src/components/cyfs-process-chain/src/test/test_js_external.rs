@@ -481,3 +481,91 @@ async fn test_js_external_console_assert_is_non_fatal() -> Result<(), String> {
 
     Ok(())
 }
+
+async fn js_scope_fixture(
+    script: &str,
+    source: &str,
+) -> Result<(HookPointEnv, ProcessChainLibExecutor), String> {
+    let hook = HookPoint::new("js-scope");
+    let xml = format!(
+        r#"<root><process_chain id="route"><block id="entry"><![CDATA[{script}]]></block></process_chain></root>"#
+    );
+    hook.load_process_chain_lib("js", 0, &xml).await?;
+    let env = HookPointEnv::new("js-scope", std::env::temp_dir());
+    env.register_js_external_command("probe", source.to_owned())
+        .await?;
+    let exec = env.link_hook_point(&hook).await?.prepare_exec_lib("js")?;
+    Ok((env, exec))
+}
+
+#[tokio::test]
+async fn js_scope_releases_after_success_and_throw() -> Result<(), String> {
+    let (_env, exec) = js_scope_fixture(
+        r#"call probe $token && return --from lib "ok";"#,
+        r#"function probe(ctx, token) {
+            if (ctx.env().get("token") !== token) return false;
+            if (token === "throw") throw new Error("expected failure");
+            return true;
+        }"#,
+    )
+    .await?;
+    for token in ["ok", "throw", "again"] {
+        let fork = exec.fork();
+        let weak = Arc::downgrade(fork.global_env());
+        fork.global_env()
+            .create("token", CollectionValue::String(token.into()))
+            .await?;
+        let result = fork.execute_lib().await;
+        if token == "throw" {
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("Failed to call function probe")
+            );
+        } else {
+            assert_eq!(result?.value(), "ok");
+        }
+        assert!(weak.upgrade().is_none(), "JS retained the finished fork");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_scope_preserves_live_context_and_owned_maps_but_expires_old_fork() -> Result<(), String>
+{
+    let (_env, exec) = js_scope_fixture(
+        r#"call probe "save" $data || reject; call probe "read" $data && return --from lib "ok";"#,
+        r#"let saved, savedEnv, savedMap, calls = 0;
+        function probe(ctx, action, data) {
+            if (action === "save") {
+                if (saved) {
+                    try { saved.env().get("token"); return false; } catch (_) {}
+                    try { savedEnv.get("token"); return false; } catch (_) {}
+                    if (savedMap.get("key") !== "value") return false;
+                }
+                saved = ctx;
+                savedEnv = ctx.env();
+                savedMap = data;
+                calls++;
+                data.insert("key", "value");
+                return true;
+            }
+            return saved.env().get("token") === String(calls) &&
+                   savedEnv.get("data").get("key") === "value";
+        }"#,
+    )
+    .await?;
+    for token in ["1", "2", "3"] {
+        let fork = exec.fork();
+        fork.global_env()
+            .create("token", CollectionValue::String(token.into()))
+            .await?;
+        let data: MapCollectionRef = Arc::new(Box::new(MemoryMapCollection::new()));
+        fork.global_env()
+            .create("data", CollectionValue::Map(data.clone()))
+            .await?;
+        assert_eq!(fork.execute_lib().await?.value(), "ok");
+        assert_eq!(data.get("key").await?.unwrap().try_as_str()?, "value");
+    }
+    Ok(())
+}

@@ -357,6 +357,10 @@ impl HttpRequestHeaderMap {
 
 #[async_trait::async_trait]
 impl MapCollection for HttpRequestHeaderMap {
+    fn is_request_scoped(&self) -> bool {
+        true
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let request = self.request.read().await;
         Ok(request.headers().len())
@@ -744,6 +748,10 @@ impl HttpResponseHeaderMap {
 
 #[async_trait::async_trait]
 impl MapCollection for HttpResponseHeaderMap {
+    fn is_request_scoped(&self) -> bool {
+        true
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let response = self.response.read().await;
         Ok(response.headers().len())

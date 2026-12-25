@@ -9,7 +9,7 @@ use boa_engine::{
     value::TryFromJs,
 };
 use boa_gc::Tracer;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub struct CollectionWrapperHelper {}
 
@@ -63,7 +63,7 @@ impl CollectionWrapperHelper {
             if let Some(wrapper) = obj.downcast_ref::<SetCollectionWrapper>() {
                 Ok(CollectionValue::Set(wrapper.collection.clone()))
             } else if let Some(wrapper) = obj.downcast_ref::<MapCollectionWrapper>() {
-                Ok(CollectionValue::Map(wrapper.collection.clone()))
+                Ok(CollectionValue::Map(wrapper.resolve()?))
             } else {
                 let msg = "Expected a valid CollectionValue object".to_string();
                 error!("{}", msg);
@@ -333,14 +333,36 @@ impl Class for SetCollectionWrapper {
     }
 }
 
+#[derive(Clone)]
+enum MapHandle {
+    Owned(MapCollectionRef),
+    Request(Weak<Box<dyn MapCollection>>),
+}
+
 #[derive(Clone, JsData, Finalize)]
 pub struct MapCollectionWrapper {
-    collection: MapCollectionRef,
+    collection: MapHandle,
 }
 
 impl MapCollectionWrapper {
     pub fn new(collection: MapCollectionRef) -> Self {
+        let collection = if collection.is_request_scoped() {
+            MapHandle::Request(Arc::downgrade(&collection))
+        } else {
+            MapHandle::Owned(collection)
+        };
         Self { collection }
+    }
+
+    fn resolve(&self) -> JsResult<MapCollectionRef> {
+        match &self.collection {
+            MapHandle::Owned(map) => Ok(map.clone()),
+            MapHandle::Request(map) => map.upgrade().ok_or_else(|| {
+                JsNativeError::error()
+                    .with_message("Request map expired")
+                    .into()
+            }),
+        }
     }
 
     pub fn register(context: &mut JsContext) -> Result<(), String> {
@@ -354,9 +376,9 @@ impl MapCollectionWrapper {
     pub fn into_js_object(self, context: &mut JsContext) -> JsResult<JsObject> {
         // Get the prototype from the context registry
         let prototype = context
-            .get_global_class::<SetCollectionWrapper>()
+            .get_global_class::<Self>()
             .ok_or_else(|| {
-                JsNativeError::error().with_message("SetCollectionWrapper prototype not found")
+                JsNativeError::error().with_message("MapCollectionWrapper prototype not found")
             })?
             .prototype();
 
@@ -373,7 +395,7 @@ impl MapCollectionWrapper {
         })?;
         let this = obj.downcast_ref::<Self>();
         let collection = match this {
-            Some(this) => this.collection.clone(),
+            Some(this) => this.resolve()?,
             None => {
                 let msg = "Failed to get MapCollectionWrapper from this".to_string();
                 error!("{}", msg);
@@ -413,7 +435,7 @@ impl MapCollectionWrapper {
         })?;
         let this = obj.downcast_ref::<Self>();
         let collection = match this {
-            Some(this) => this.collection.clone(),
+            Some(this) => this.resolve()?,
             None => {
                 let msg = "Failed to get MapCollectionWrapper from this".to_string();
                 error!("{}", msg);
@@ -463,7 +485,7 @@ impl MapCollectionWrapper {
         })?;
         let this = obj.downcast_ref::<Self>();
         let collection = match this {
-            Some(this) => this.collection.clone(),
+            Some(this) => this.resolve()?,
             None => {
                 let msg = "Failed to get MapCollectionWrapper from this".to_string();
                 error!("{}", msg);
@@ -503,7 +525,7 @@ impl MapCollectionWrapper {
         })?;
         let this = obj.downcast_ref::<Self>();
         let collection = match this {
-            Some(this) => this.collection.clone(),
+            Some(this) => this.resolve()?,
             None => {
                 let msg = "Failed to get MapCollectionWrapper from this".to_string();
                 error!("{}", msg);
@@ -536,7 +558,7 @@ impl MapCollectionWrapper {
         })?;
         let this = obj.downcast_ref::<Self>();
         let collection = match this {
-            Some(this) => this.collection.clone(),
+            Some(this) => this.resolve()?,
             None => {
                 let msg = "Failed to get MapCollectionWrapper from this".to_string();
                 error!("{}", msg);

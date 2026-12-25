@@ -5,7 +5,7 @@ use super::external::EnvExternalRef;
 use crate::collection::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 enum PathCollection {
     Root(EnvRef),
@@ -285,6 +285,25 @@ pub struct EnvManager {
     scope: Arc<ScopeState>,
 }
 
+// A JS object can outlive the request (even just until the next GC).
+// Keep access to this exact fork while its Rust owner is alive.
+#[derive(Clone)]
+pub(crate) struct WeakEnvManager {
+    global: Weak<Env>,
+    chain: Weak<Env>,
+    scope: Weak<ScopeState>,
+}
+
+impl WeakEnvManager {
+    pub(crate) fn upgrade(&self) -> Option<EnvManager> {
+        Some(EnvManager {
+            global: self.global.upgrade()?,
+            chain: self.chain.upgrade()?,
+            scope: self.scope.upgrade()?,
+        })
+    }
+}
+
 // Cloning an EnvManager shares all three fields, even before the first
 // access to a block variable. Forks get a fresh ScopeState.
 #[derive(Default)]
@@ -295,6 +314,14 @@ struct ScopeState {
 }
 
 impl EnvManager {
+    pub(crate) fn downgrade(&self) -> WeakEnvManager {
+        WeakEnvManager {
+            global: Arc::downgrade(&self.global),
+            chain: Arc::downgrade(&self.chain),
+            scope: Arc::downgrade(&self.scope),
+        }
+    }
+
     pub(crate) fn is_simple_root_key(key: &str) -> bool {
         !key.is_empty()
             && key
