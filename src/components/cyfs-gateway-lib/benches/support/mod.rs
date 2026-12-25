@@ -10,6 +10,7 @@ pub async fn environment(dir: &tempfile::TempDir) -> HookPointEnv {
         ("PATH", "/api/node1/admin/dir/file"),
         ("HOST", "api-prod.Example.com"),
         ("PATTERN", "/api/{node}/{plane}/**"),
+        ("FIELD", "host"),
         ("TARGET", "tcp:///127.0.0.1:31000"),
     ] {
         env.hook_point_env()
@@ -17,6 +18,24 @@ pub async fn environment(dir: &tempfile::TempDir) -> HookPointEnv {
             .await
             .unwrap();
     }
+    let req = cyfs_process_chain::MemoryMapCollection::new_ref();
+    let meta = cyfs_process_chain::MemoryMapCollection::new_ref();
+    let host = CollectionValue::String("api-prod.Example.com".into());
+    meta.insert("host", host.clone()).await.unwrap();
+    req.insert("host", host).await.unwrap();
+    req.insert("meta", CollectionValue::Map(meta))
+        .await
+        .unwrap();
+    req.insert(
+        "path",
+        CollectionValue::String("/api/node1/admin/dir/file".into()),
+    )
+    .await
+    .unwrap();
+    env.hook_point_env()
+        .create("REQ", CollectionValue::Map(req))
+        .await
+        .unwrap();
     env
 }
 
@@ -61,6 +80,31 @@ pub async fn dispatch_cases(env: &HookPointEnv) -> Vec<(&'static str, ProcessCha
         (
             "dispatch_root_route",
             r#"match-host $HOST "{service}-{env}.example.com" || reject; match-path $PATH "/api/{node}/{plane}/**" || reject; return --from lib $HOST;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "dispatch_dot",
+            "return --from lib $REQ.host;",
+            "api-prod.Example.com",
+        ),
+        (
+            "dispatch_dot_deep",
+            "return --from lib $REQ.meta.host;",
+            "api-prod.Example.com",
+        ),
+        (
+            "dispatch_dot_missing",
+            "return --from lib $REQ.meta.absent;",
+            "",
+        ),
+        (
+            "dispatch_dot_dynamic",
+            "return --from lib $REQ[$FIELD];",
+            "api-prod.Example.com",
+        ),
+        (
+            "dispatch_dot_route",
+            r#"match-host $REQ.host "{service}-{env}.example.com" || reject; match-path $REQ.path "/api/{node}/{plane}/**" || reject; return --from lib $REQ.meta.host;"#,
             "api-prod.Example.com",
         ),
         ("dispatch_forward", SINGLE, DECISION),

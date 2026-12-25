@@ -10,6 +10,7 @@ mod test_collection;
 mod test_collection_literal;
 mod test_compare_commands;
 mod test_dispatch;
+mod test_dot_path;
 mod test_env;
 mod test_eq;
 mod test_exec;

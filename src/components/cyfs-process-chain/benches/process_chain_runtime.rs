@@ -617,6 +617,18 @@ fn bench_command_arguments(c: &mut Criterion) {
             "api-prod.Example.com",
         ),
         (
+            "path_deep",
+            "return --from lib $REQ.meta.host;",
+            "api-prod.Example.com",
+        ),
+        ("path_missing", "return --from lib $REQ.meta.absent;", ""),
+        ("path_index", "return --from lib $REQ.items.01;", "second"),
+        (
+            "path_subscript",
+            "return --from lib $REQ[$FIELD];",
+            "api-prod.Example.com",
+        ),
+        (
             "coalesce",
             r#"return --from lib ${REQ?.absent ?? $HOST};"#,
             "api-prod.Example.com",
@@ -762,18 +774,44 @@ fn bench_command_arguments(c: &mut Criterion) {
             ))
             .unwrap();
         }
-        if matches!(case, "path_read" | "coalesce") {
-            let req = cyfs_process_chain::MemoryMapCollection::new_ref();
-            rt.block_on(req.insert(
-                "host",
-                cyfs_process_chain::CollectionValue::String("api-prod.Example.com".into()),
-            ))
-            .unwrap();
-            rt.block_on(
+        if matches!(
+            case,
+            "path_read"
+                | "path_deep"
+                | "path_missing"
+                | "path_index"
+                | "path_subscript"
+                | "coalesce"
+        ) {
+            use cyfs_process_chain::{CollectionValue, MemoryListCollection, MemoryMapCollection};
+            rt.block_on(async {
+                let req = MemoryMapCollection::new_ref();
+                let meta = MemoryMapCollection::new_ref();
+                let items = MemoryListCollection::new_ref();
+                let host = CollectionValue::String("api-prod.Example.com".into());
+                meta.insert("host", host.clone()).await.unwrap();
+                for name in ["first", "second"] {
+                    items
+                        .push(CollectionValue::String(name.into()))
+                        .await
+                        .unwrap();
+                }
+                req.insert("host", host).await.unwrap();
+                req.insert("meta", CollectionValue::Map(meta))
+                    .await
+                    .unwrap();
+                req.insert("items", CollectionValue::List(items))
+                    .await
+                    .unwrap();
                 env.hook_point_env()
-                    .create("REQ", cyfs_process_chain::CollectionValue::Map(req)),
-            )
-            .unwrap();
+                    .create("FIELD", CollectionValue::String("host".into()))
+                    .await
+                    .unwrap();
+                env.hook_point_env()
+                    .create("REQ", CollectionValue::Map(req))
+                    .await
+                    .unwrap();
+            });
         }
         let link = || async { env.link_hook_point(&fixture.hook_point).await.unwrap() };
         let linked = rt.block_on(link());

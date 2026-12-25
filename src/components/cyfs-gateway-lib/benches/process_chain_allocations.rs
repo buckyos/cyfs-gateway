@@ -151,17 +151,6 @@ async fn run(runs: u32, check: bool) {
     let args = [CommandArg::Literal("forward".into()), arg.clone()];
     let var = CommandArg::Var("TARGET".into());
 
-    let req = cyfs_process_chain::MemoryMapCollection::new_ref();
-    req.insert(
-        "host",
-        CollectionValue::String("api-prod.Example.com".into()),
-    )
-    .await
-    .unwrap();
-    env.hook_point_env()
-        .create("REQ", CollectionValue::Map(req))
-        .await
-        .unwrap();
     assert_eq!(
         var.evaluate_string(ctx).await.unwrap(),
         "tcp:///127.0.0.1:31000"
@@ -366,6 +355,11 @@ async fn run(runs: u32, check: bool) {
                 "dispatch_root_missing" => 0,
                 "dispatch_dynamic_return" => 1,
                 "dispatch_root_route" => 5,
+                "dispatch_dot" => 4,
+                "dispatch_dot_deep" => 5,
+                "dispatch_dot_missing" => 12,
+                "dispatch_dot_dynamic" => 12,
+                "dispatch_dot_route" => 18,
                 // Two template matches before the fixed forward.
                 "dispatch_route" => 4,
                 // Includes evaluating the target and parsing the URL at runtime.
@@ -443,6 +437,7 @@ async fn run(runs: u32, check: bool) {
                 "http_pre_post" => 53,
                 "http_root_route" => 28,
                 "http_root_pre_post" => 71,
+                "http_dot_route" => 26,
                 _ => panic!("missing HTTP allocation budget for {name}"),
             };
             counts.check_budget(

@@ -102,6 +102,11 @@ pub async fn measure_duplex(runs: usize) {
             requests::ROOT_ROUTE,
             requests::HOST_LOCATION,
         ),
+        (
+            "duplex_dot_route",
+            requests::DOT_ROUTE,
+            requests::HOST_LOCATION,
+        ),
     ] {
         let server = requests::server(&manager, script, false).await;
         run(name, server, runs, false, Expected::Redirect(location)).await;

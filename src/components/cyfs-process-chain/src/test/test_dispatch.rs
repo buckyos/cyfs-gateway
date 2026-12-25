@@ -2,7 +2,7 @@ use crate::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-async fn link(script: &str, env: &HookPointEnv) -> ProcessChainLibExecutor {
+pub(super) async fn link(script: &str, env: &HookPointEnv) -> ProcessChainLibExecutor {
     let hook = HookPoint::new("dispatch");
     let xml = format!(
         r#"<root><process_chain id="main"><block id="entry"><![CDATA[{script}]]></block></process_chain></root>"#

@@ -20,6 +20,8 @@ const DYNAMIC: &str = r#"return --from lib "redirect https://${REQ_host}/path";"
 // The template above takes the generic path. These routes actually execute a
 // simple variable return, with a new block-local binding for every request.
 pub const ROOT_ROUTE: &str = r#"match-host $REQ_host "{service}-{env}.example.com" || reject; match-path $REQ.path "/api/{node}/{plane}/**" || reject; local destination="redirect https://${REQ_host}/path"; return --from lib $destination;"#;
+// Three linked field reads, followed by the same template redirect as DYNAMIC.
+pub const DOT_ROUTE: &str = r#"eq $REQ.method "GET" || reject; match-host $REQ.host "{service}-{env}.example.com" || reject; match-path $REQ.path "/api/{node}/{plane}/**" || reject; return --from lib "redirect https://${REQ_host}/path";"#;
 pub const HOST_LOCATION: &str = "https://api-prod.Example.com/path";
 pub const HANDLERS: &[(&str, &str, bool, &str)] = &[
     ("http_return", FIXED, false, LOCATION),
@@ -28,6 +30,7 @@ pub const HANDLERS: &[(&str, &str, bool, &str)] = &[
     ("http_dynamic_return", DYNAMIC, false, HOST_LOCATION),
     ("http_root_route", ROOT_ROUTE, false, HOST_LOCATION),
     ("http_root_pre_post", ROOT_ROUTE, true, HOST_LOCATION),
+    ("http_dot_route", DOT_ROUTE, false, HOST_LOCATION),
 ];
 
 pub fn request() -> Request {
@@ -91,7 +94,7 @@ pub async fn checked_handler(
     let resp = server.serve_request(request(), info()).await.unwrap();
     assert_eq!(resp.status(), 302);
     assert_eq!(resp.headers()["location"], location);
-    if matches!(script, DYNAMIC | ROOT_ROUTE) {
+    if matches!(script, DYNAMIC | ROOT_ROUTE | DOT_ROUTE) {
         let mut req = request();
         req.headers_mut()
             .insert("host", "other-test.example.com".parse().unwrap());
