@@ -804,6 +804,20 @@ cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections 
 - H1 在每条连接的最大总延迟处向前找连续忙期。检查 `busy_ns` 是否等于未被前序响应覆盖的发压滞后、额外提交间隙、实际往返三者之和。`capped_rtt_peak_ns` 将单次往返截到阈值，`immediate_submit_peak_ns` 去掉额外提交间隙。两次都从头回放原始入队时刻并重算全连接最大总延迟，互相独立。H2 并发完成不符合串行假设，最后 8 列留空。
 - 同时看所有连接的未完成数峰值、全局未完成数峰值和尾部连接集中度。改变连接数会改变 H1 并发上限。比较 H2 时固定总流并发上限，另测降速前后、无突发的往返 p99.9 和降速恢复。见[协议驱动与调度长尾实测](../../../../doc/process_chain_http_driver.md)。
 
+### 15.11 请求来源共享和延迟扩展
+
+```bash
+cd src
+cargo test --locked --release -p cyfs-gateway-lib --lib -- request_map_shares_sources test_http_req_map_ test_http_source_vars_ --test-threads=1
+cargo test --locked --release -p cyfs-gateway-lib --test process_chain_http_sources --test process_chain_http_metadata -- --test-threads=1
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_allocations -- --check
+```
+
+- 在同一次运行里比较 `alloc_per_op + realloc_per_op`。固定重定向和没有地址的请求，相对 `http_register` 的上限分别为 +30、+15。完整来源 `http_full_info` 相对固定重定向为 +27。使用同一份完整输入的 `http_source_lookup` 和 `http_source_handoff` 相对 `http_full_info` 分别为 +12、+13。固定、动态、前后置及路由的相对预算继续生效。
+- `http_source_lookup` 混用 REQ 点路径和环境别名拼接返回值。`http_source_handoff` 调用本地服务，回传接收到的请求扩展并逐项检查六个字段。这里包括构建请求与 StreamInfo 的开销。分配和计时分开运行。
+- 延用 15.10 的命令，同一组 CPU 上交替运行新旧版本，每组至少覆盖一轮 CPU 布局及其相反版本顺序。H1 每秒 14 万次、每轮 524,288 请求，分别测 16 和 24 条连接。H2 对照 2×8 和 4×4 两组连接数与每连接流数，额外去掉 `--burst-rate` 并改成 `--runs 32768` 测稳定到达。新一轮换用不同的明细文件名。
+- H1 同时看总 p99.9、实际往返 p99.9、峰值未完成数、最长连续慢请求数和停压排空。H2 分开比较实际往返 p99.9、降载时未完成数、恢复时间和未恢复轮数。不得将 `cooldown_censored=1` 记作 0 或把收尾排空时间当作降载恢复时间。见[来源共享实测](../../../../doc/process_chain_http_sources.md)。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：
