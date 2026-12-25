@@ -336,6 +336,7 @@ async fn run(runs: u32, check: bool) {
             match case {
                 "forward" => counts.check_budget(case, return_only, runs, 0),
                 "flat_read" => counts.check_budget(case, return_only, runs, 1),
+                "path_read" => counts.check_budget(case, return_only, runs, 3),
                 // Eight literal comparisons before the same final return.
                 "many_lines" => counts.check_budget(case, return_only, runs, 0),
                 // A separate external command plus the same final return.
@@ -355,11 +356,12 @@ async fn run(runs: u32, check: bool) {
                 "dispatch_root_missing" => 0,
                 "dispatch_dynamic_return" => 1,
                 "dispatch_root_route" => 5,
-                "dispatch_dot" => 4,
-                "dispatch_dot_deep" => 5,
-                "dispatch_dot_missing" => 12,
-                "dispatch_dot_dynamic" => 12,
-                "dispatch_dot_route" => 18,
+                // One collection lookup per field. A miss allocates the
+                // diagnostic prefix instead of copying the result string.
+                "dispatch_dot" => 3,
+                "dispatch_dot_deep" | "dispatch_dot_missing" => 4,
+                "dispatch_dot_dynamic" => 10,
+                "dispatch_dot_route" => 12,
                 // Two template matches before the fixed forward.
                 "dispatch_route" => 4,
                 // Includes evaluating the target and parsing the URL at runtime.
@@ -433,11 +435,13 @@ async fn run(runs: u32, check: bool) {
                     continue;
                 }
                 "http_dynamic_return" => 7,
-                "http_route" => 10,
-                "http_pre_post" => 53,
-                "http_root_route" => 28,
-                "http_root_pre_post" => 71,
-                "http_dot_route" => 26,
+                // Each of the first four reads REQ.path once. The last
+                // also reads REQ.method and REQ.host.
+                "http_route" => 8,
+                "http_pre_post" => 51,
+                "http_root_route" => 26,
+                "http_root_pre_post" => 69,
+                "http_dot_route" => 18,
                 _ => panic!("missing HTTP allocation budget for {name}"),
             };
             counts.check_budget(

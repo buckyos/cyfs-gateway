@@ -223,3 +223,42 @@ async fn dot_path_resolves_current_scope_in_concurrent_forks() {
         result.unwrap();
     }
 }
+
+#[tokio::test]
+async fn dot_fallback_keeps_optional_and_dynamic_evaluation_order() -> Result<(), String> {
+    let env = HookPointEnv::new("dispatch", std::env::temp_dir());
+    env.set_missing_var_policy(MissingVarPolicy::Strict);
+    let req = MemoryMapCollection::new_ref();
+    req.insert("a.b", CollectionValue::Bool(false)).await?;
+    req.insert("scalar", CollectionValue::Bool(true)).await?;
+    env.hook_point_env()
+        .create("REQ", CollectionValue::Map(req))
+        .await?;
+    let exec = prepared(&env, &["REQ.absent", "REQ.scalar", "REQ.a.b"]).await;
+    for name in [r"REQ.a\.b", r#"REQ["a.b"]"#] {
+        assert_eq!(read(&exec, name).await?, CollectionValue::Bool(false));
+    }
+    assert_eq!(
+        read(&exec, "REQ.absent?.x").await?,
+        CollectionValue::String(String::new())
+    );
+    assert_eq!(
+        read(&exec, "REQ.scalar?.x.tail").await?,
+        CollectionValue::String(String::new())
+    );
+    assert_eq!(
+        read(&exec, "REQ.absent??$REQ.scalar").await?,
+        CollectionValue::Bool(true)
+    );
+    // A failed lookup still resolves the next subscript; a failed optional
+    // access to a scalar has already terminated the traversal.
+    assert_eq!(
+        read(&exec, "REQ.absent[$missing]").await.unwrap_err(),
+        "Dynamic segment variable 'missing' not found while resolving 'REQ.absent[$missing]'"
+    );
+    assert_eq!(
+        read(&exec, "REQ.scalar?.x[$missing]").await?,
+        CollectionValue::String(String::new())
+    );
+    Ok(())
+}

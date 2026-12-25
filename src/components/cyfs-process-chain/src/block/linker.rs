@@ -295,35 +295,81 @@ impl CommandExecutor for DelayedCommandExecutor {
 
 */
 
-// Owned by one linked manager. Cache only the syntax, never an environment or a value.
+// Owned by one linked manager. Cache syntax only, never a binding or value.
 #[derive(Default)]
-pub(crate) struct LinkedVarPaths(HashMap<String, Box<[VarPathAccessSegment]>>);
+pub(crate) struct LinkedVarPaths {
+    plain: HashMap<String, LinkedDotPath>,
+}
 
 impl LinkedVarPaths {
-    fn get_or_parse(&self, var: &str) -> Result<Cow<'_, [VarPathAccessSegment]>, String> {
-        match self.0.get(var) {
-            Some(path) => Ok(Cow::Borrowed(path)),
-            None => CommandArgEvaluator::parse_var_path(var).map(Cow::Owned),
+    fn prepare(&mut self, var: &str) {
+        if var.contains('.')
+            && !self.plain.contains_key(var)
+            && let Some(path) = LinkedDotPath::parse(var)
+        {
+            self.plain.insert(var.to_owned(), path);
         }
     }
+}
 
-    fn prepare(&mut self, var: &str) {
-        // Plain dotted paths are unambiguous. Keep optional, escaped, indexed and
-        // dynamic expressions lazy, including errors in unreachable branches.
-        if !var.contains('.')
-            || self.0.contains_key(var)
-            || !var.split('.').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            })
-        {
-            return;
+// Only plain, non-optional dotted paths may use offsets into the original
+// expression for both lookup and diagnostics. All other syntax stays lazy.
+struct LinkedDotPath {
+    root_end: usize,
+    field_ends: Box<[usize]>,
+}
+
+impl LinkedDotPath {
+    fn parse(var: &str) -> Option<Self> {
+        let valid = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        let (root, fields) = var.split_once('.')?;
+        if !valid(root) {
+            return None;
         }
-        if let Ok(segments) = CommandArgEvaluator::parse_var_path(var) {
-            self.0.insert(var.to_owned(), segments.into_boxed_slice());
+        let mut end = root.len();
+        let mut field_ends = Vec::new();
+        for field in fields.split('.') {
+            if !valid(field) {
+                return None;
+            }
+            end += 1 + field.len();
+            field_ends.push(end);
         }
+        Some(Self {
+            root_end: root.len(),
+            field_ends: field_ends.into_boxed_slice(),
+        })
+    }
+
+    // The exact cache key supplies every field. A miss is diagnosed at the
+    // attempted access, including the next field after a missing parent.
+    async fn evaluate(&self, var: &str, context: &Context) -> Result<VarEvalResult, String> {
+        let mut parent = &var[..self.root_end];
+        let mut value = context
+            .env()
+            .simple_root_scope(parent, None)
+            .get(parent)
+            .await?;
+        let mut start = self.root_end + 1;
+        for &end in &self.field_ends {
+            let key = &var[start..end];
+            match CommandArgEvaluator::read_field(value, parent, key, end == var.len(), false)
+                .await?
+            {
+                FieldRead::Next(next) => value = next,
+                FieldRead::Missing => {
+                    return Ok(CommandArgEvaluator::required_value(&var[..end], None));
+                }
+            }
+            parent = key;
+            start = end + 1;
+        }
+        Ok(CommandArgEvaluator::required_value(var, value))
     }
 }
 
@@ -380,6 +426,13 @@ enum VarPathSegment {
 struct VarPathAccessSegment {
     segment: VarPathSegment,
     optional: bool,
+}
+
+// A successful lookup may itself yield no value. In that case the next
+// segment still has to be evaluated (it can be dynamic or optional).
+enum FieldRead {
+    Next(Option<CollectionValue>),
+    Missing,
 }
 
 #[derive(Debug, Clone)]
@@ -887,11 +940,42 @@ impl CommandArgEvaluator {
         Self::evaluate_var_expression(expr, context).await
     }
 
+    async fn read_field(
+        value: Option<CollectionValue>,
+        parent: &str,
+        key: &str,
+        last: bool,
+        optional: bool,
+    ) -> Result<FieldRead, String> {
+        let next = match value {
+            Some(CollectionValue::Map(map)) => map.get(key).await?,
+            Some(CollectionValue::List(list)) => {
+                let index = match Self::parse_list_index(key, parent) {
+                    Ok(index) => index,
+                    Err(_) if optional => return Ok(FieldRead::Missing),
+                    Err(msg) => return Err(msg),
+                };
+                list.get(index).await?
+            }
+            Some(CollectionValue::Set(set)) if last => set
+                .contains(key)
+                .await?
+                .then(|| CollectionValue::String(key.to_owned())),
+            Some(CollectionValue::MultiMap(map)) if last => {
+                map.get_many(key).await?.map(CollectionValue::Set)
+            }
+            Some(found) if !optional => {
+                let msg = format!("Expected a map at '{}', found: {}", parent, found);
+                warn!("{}", msg);
+                return Err(msg);
+            }
+            _ => return Ok(FieldRead::Missing),
+        };
+        Ok(FieldRead::Next(next))
+    }
+
     async fn evaluate_var_path(var: &str, context: &Context) -> Result<VarEvalResult, String> {
-        let parsed = context
-            .process_chain_manager()
-            .var_paths
-            .get_or_parse(var)?;
+        let parsed = Self::parse_var_path(var)?;
         let mut resolved_segments = Vec::with_capacity(parsed.len());
 
         let first = parsed.first().ok_or_else(|| {
@@ -928,84 +1012,24 @@ impl CommandArgEvaluator {
             resolved_segments.push(segment_key.clone());
             let is_last = index == parsed.len() - 1;
 
-            let next_value = match current_value {
-                Some(CollectionValue::List(list)) => {
-                    let list_index = match Self::parse_list_index(&segment_key, &current_key) {
-                        Ok(index) => index,
-                        Err(msg) => {
-                            if access.optional {
-                                return Ok(VarEvalResult::Missing {
-                                    key: Self::normalize_segment_list(&resolved_segments),
-                                    explicit: true,
-                                });
-                            }
-
-                            return Err(msg);
-                        }
-                    };
-
-                    list.get(list_index).await?
-                }
-                Some(CollectionValue::Map(map)) => map.get(&segment_key).await?,
-                Some(CollectionValue::Set(set)) => {
-                    if is_last {
-                        if set.contains(&segment_key).await? {
-                            Some(CollectionValue::String(segment_key.to_string()))
-                        } else {
-                            None
-                        }
-                    } else if access.optional {
-                        return Ok(VarEvalResult::Missing {
-                            key: Self::normalize_segment_list(&resolved_segments),
-                            explicit: true,
-                        });
-                    } else {
-                        let found = CollectionValue::Set(set.clone());
-                        let msg = format!("Expected a map at '{}', found: {}", current_key, found);
-                        warn!("{}", msg);
-                        return Err(msg);
-                    }
-                }
-                Some(CollectionValue::MultiMap(multi_map)) => {
-                    if is_last {
-                        multi_map
-                            .get_many(&segment_key)
-                            .await?
-                            .map(CollectionValue::Set)
-                    } else if access.optional {
-                        return Ok(VarEvalResult::Missing {
-                            key: Self::normalize_segment_list(&resolved_segments),
-                            explicit: true,
-                        });
-                    } else {
-                        let found = CollectionValue::MultiMap(multi_map.clone());
-                        let msg = format!("Expected a map at '{}', found: {}", current_key, found);
-                        warn!("{}", msg);
-                        return Err(msg);
-                    }
-                }
-                Some(value) => {
-                    if access.optional {
-                        return Ok(VarEvalResult::Missing {
-                            key: Self::normalize_segment_list(&resolved_segments),
-                            explicit: true,
-                        });
-                    }
-
-                    let msg = format!("Expected a map at '{}', found: {}", current_key, value);
-                    warn!("{}", msg);
-                    return Err(msg);
-                }
-                None => {
+            match Self::read_field(
+                current_value,
+                &current_key,
+                &segment_key,
+                is_last,
+                access.optional,
+            )
+            .await?
+            {
+                FieldRead::Next(next) => current_value = next,
+                FieldRead::Missing => {
                     return Ok(VarEvalResult::Missing {
                         key: Self::normalize_segment_list(&resolved_segments),
                         explicit: access.optional,
                     });
                 }
-            };
-
+            }
             current_key = segment_key;
-            current_value = next_value;
         }
 
         match current_value {
@@ -1024,7 +1048,11 @@ impl CommandArgEvaluator {
         let var = var.trim();
         if LinkedRootVar::is_simple(var) {
             let scope = context.env().simple_root_scope(var, None);
-            return Ok(Self::root_result(var, scope.get(var).await?));
+            return Ok(Self::required_value(var, scope.get(var).await?));
+        }
+        if let Some(path) = context.process_chain_manager().var_paths.plain.get(var) {
+            // Keep path traversal out of the shared argument future.
+            return Box::pin(path.evaluate(var, context)).await;
         }
         // Paths and coalescing may evaluate nested expressions. Keep their
         // state out of the future embedded by every ordinary argument.
@@ -1048,7 +1076,7 @@ impl CommandArgEvaluator {
         }
     }
 
-    fn root_result(key: &str, value: Option<CollectionValue>) -> VarEvalResult {
+    fn required_value(key: &str, value: Option<CollectionValue>) -> VarEvalResult {
         match value {
             Some(value) => VarEvalResult::Value(value),
             None => VarEvalResult::Missing {
@@ -1088,7 +1116,10 @@ impl CommandArgEvaluator {
         // Non-simple spellings without a path separator still use the
         // environment manager's original normalization and level lookup.
         if !var.contains(['.', '[', '\\']) {
-            return Ok(Self::root_result(var, context.env().get(var, None).await?));
+            return Ok(Self::required_value(
+                var,
+                context.env().get(var, None).await?,
+            ));
         }
         Self::evaluate_var_path(var, context).await
     }
@@ -1189,16 +1220,15 @@ mod tests {
         ] {
             paths.prepare(var);
         }
-        assert_eq!(paths.0.len(), 1);
-        let path = paths.get_or_parse("REQ.ext.host").unwrap();
-        assert!(matches!(path, Cow::Borrowed(_)));
-        assert_eq!(
-            &*path,
-            CommandArgEvaluator::parse_var_path("REQ.ext.host").unwrap()
-        );
-        assert!(matches!(
-            paths.get_or_parse("REQ[$key]").unwrap(),
-            Cow::Owned(_)
-        ));
+        assert_eq!(paths.plain.len(), 1);
+        let path = &paths.plain["REQ.ext.host"];
+        assert_eq!(path.root_end, 3);
+        assert_eq!(&*path.field_ends, &[7, 12]);
+        assert!(LinkedDotPath::parse("_REQ.a-b.01").is_some());
+        for expr in [
+            ".a", "a.", "a..b", "a. b", "a.é", "a.(key)", "a.b[c]", "a.b?.c", "a.b??c", r"a.b\.c",
+        ] {
+            assert!(LinkedDotPath::parse(expr).is_none(), "{expr}");
+        }
     }
 }
