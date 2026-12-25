@@ -349,7 +349,7 @@ async fn run(runs: u32, check: bool) {
                 // Two template matches before the fixed forward.
                 "dispatch_route" => 4,
                 // Includes evaluating the target and parsing the URL at runtime.
-                "dispatch_dynamic_forward" => 14,
+                "dispatch_dynamic_forward" => 11,
                 // One owned string and one boxed async call per dynamic comparison.
                 "dispatch_dynamic_eq8" => 16,
                 _ => panic!("missing allocation budget for {name}"),
@@ -370,15 +370,19 @@ async fn run(runs: u32, check: bool) {
         .create("POOL", CollectionValue::Map(pool))
         .await
         .unwrap();
-    for (case, script) in [
-        ("forward_map", "forward round_robin --map $POOL;"),
+    for (case, script, extra) in [
+        ("forward_map", "forward round_robin --map $POOL;", 15),
         (
             "forward_round_robin",
             r#"forward round_robin "tcp:///127.0.0.1:31000" "tcp:///127.0.0.1:31001";"#,
+            4,
         ),
     ] {
         let exec = support::link(&env, script, support::DECISION).await;
-        request(case, runs, &exec).await;
+        let counts = request(case, runs, &exec).await;
+        if check {
+            counts.check_budget(case, return_only, runs, extra);
+        }
     }
 
     // Use the same input and request lifecycle as process_chain_load --threads.
