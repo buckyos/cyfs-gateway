@@ -25,8 +25,9 @@ use common::{
 };
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, BenchmarkId, Criterion, criterion_group, criterion_main};
-use cyfs_process_chain::HookPointEnv;
-use cyfs_process_chain::ProcessChainLibExecutor;
+use cyfs_process_chain::{
+    CoercionPolicy, ExecutionPolicy, HookPointEnv, MissingVarPolicy, ProcessChainLibExecutor,
+};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
@@ -787,6 +788,27 @@ fn bench_command_arguments(c: &mut Criterion) {
                 rt.block_on(arg.evaluate_string(ctx)).unwrap(),
                 "api-prod.Example.com"
             );
+            let strict = exec.fork();
+            let policy = ExecutionPolicy {
+                missing_var: MissingVarPolicy::Strict,
+                coercion: CoercionPolicy::Strict,
+            };
+            strict.context().env().set_policy(policy);
+            assert_eq!(strict.fork().context().env().policy(), policy);
+            group.bench_function("policy_read", |b| {
+                b.iter(|| criterion::black_box(ctx.env()).policy())
+            });
+            group.bench_function("policy_unchanged", |b| {
+                b.iter(|| {
+                    strict
+                        .context()
+                        .env()
+                        .set_policy(criterion::black_box(policy))
+                })
+            });
+            group.bench_function("fork_strict", |b| {
+                b.iter(|| criterion::black_box(strict.fork()))
+            });
             group.bench_function("fork", |b| b.iter(|| criterion::black_box(exec.fork())));
             group.bench_function("fork_block", |b| {
                 b.iter(|| criterion::black_box(ctx.fork_block()))

@@ -183,6 +183,10 @@ async fn run(runs: u32, check: bool) {
         0,
         "measurement harness allocated"
     );
+    let policy = measure("policy_read", runs, async || black_box(ctx.env()).policy()).await;
+    if check {
+        policy.check_budget("policy_read", control, runs, 0);
+    }
     let fork = measure("fork", runs, async || base.fork()).await;
     let block = measure("fork_block", runs, async || ctx.fork_block()).await;
     let chain = measure("fork_chain", runs, async || ctx.fork_chain()).await;
@@ -191,6 +195,18 @@ async fn run(runs: u32, check: bool) {
         block.check_budget("fork_block", control, runs, 2);
         chain.check_budget("fork_chain", control, runs, 3);
         fork.check_budget("fork", control, runs, 6);
+    }
+    let strict = base.fork();
+    strict
+        .context()
+        .env()
+        .set_policy(cyfs_process_chain::ExecutionPolicy {
+            missing_var: cyfs_process_chain::MissingVarPolicy::Strict,
+            coercion: cyfs_process_chain::CoercionPolicy::Strict,
+        });
+    let strict_fork = measure("fork_strict", runs, async || strict.fork()).await;
+    if check {
+        strict_fork.check_budget("fork_strict", fork, runs, 0);
     }
     measure("fork_with_inputs", runs, async || {
         let fork = base.fork();
@@ -401,19 +417,35 @@ async fn run(runs: u32, check: bool) {
         http_register.check_budget("http_register", http_map, runs, 27);
     }
     let manager = std::sync::Arc::new(ServerManager::new());
-    for (name, script, post) in [
-        ("http_return", requests::FIXED, false),
-        ("http_route", requests::ROUTE, false),
-        ("http_pre_post", requests::ROUTE, true),
-    ] {
-        let server = requests::checked_handler(&manager, script, post).await;
-        measure(name, runs, async || {
+    let mut http_return = None;
+    for &(name, script, post, location) in requests::HANDLERS {
+        let server = requests::checked_handler(&manager, script, post, location).await;
+        let counts = measure(name, runs, async || {
             server
                 .serve_request(requests::request(), requests::info())
                 .await
                 .unwrap()
         })
         .await;
+        if check {
+            // Compare with an identical request returning a fixed redirect.
+            let extra = match name {
+                "http_return" => {
+                    http_return = Some(counts);
+                    continue;
+                }
+                "http_dynamic_return" => 7,
+                "http_route" => 10,
+                "http_pre_post" => 53,
+                _ => panic!("missing HTTP allocation budget for {name}"),
+            };
+            counts.check_budget(
+                name,
+                http_return.expect("measure http_return first"),
+                runs,
+                extra,
+            );
+        }
     }
 
     for n in [1, 8, 32] {

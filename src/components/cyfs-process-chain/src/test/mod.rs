@@ -19,6 +19,7 @@ mod test_for;
 mod test_goto;
 mod test_if;
 mod test_invoke;
+mod test_policy;
 mod test_precompile;
 mod test_js_external;
 mod test_list;

@@ -15,6 +15,20 @@ pub const LOCATION: &str = "https://example.com/path";
 pub const FIXED: &str = r#"return --from lib "redirect https://example.com/path";"#;
 pub const ROUTE: &str = r#"match-host $REQ_host "{service}-{env}.example.com" || reject; match-path $REQ.path "/api/{node}/{plane}/**" || reject; return --from lib "redirect https://example.com/path";"#;
 
+// Share scripts and expected responses between latency and allocation runs.
+const DYNAMIC: &str = r#"return --from lib "redirect https://${REQ_host}/path";"#;
+pub const HANDLERS: &[(&str, &str, bool, &str)] = &[
+    ("http_return", FIXED, false, LOCATION),
+    ("http_route", ROUTE, false, LOCATION),
+    ("http_pre_post", ROUTE, true, LOCATION),
+    (
+        "http_dynamic_return",
+        DYNAMIC,
+        false,
+        "https://api-prod.Example.com/path",
+    ),
+];
+
 pub fn request() -> Request {
     http::Request::builder()
         .method("GET")
@@ -70,11 +84,20 @@ pub async fn checked_handler(
     manager: &Arc<ServerManager>,
     script: &str,
     post: bool,
+    location: &str,
 ) -> Arc<ProcessChainHttpServer> {
     let server = server(manager, script, post).await;
     let resp = server.serve_request(request(), info()).await.unwrap();
     assert_eq!(resp.status(), 302);
-    assert_eq!(resp.headers()["location"], LOCATION);
+    assert_eq!(resp.headers()["location"], location);
+    if script == DYNAMIC {
+        let mut req = request();
+        req.headers_mut()
+            .insert("host", "other.example".parse().unwrap());
+        let other = server.serve_request(req, info()).await.unwrap();
+        assert_eq!(other.status(), 302);
+        assert_eq!(other.headers()["location"], "https://other.example/path");
+    }
     if post {
         assert_eq!(resp.headers()["x-target"], "18080");
     }
