@@ -109,7 +109,7 @@ impl Env {
     pub async fn create(&self, key: &str, value: CollectionValue) -> Result<bool, String> {
         let level = self.log_level();
         let logged = log::log_enabled!(level).then(|| value.clone());
-        let ret = self.writable_values().insert_new(key, value).await?;
+        let ret = self.writable_values().insert_new_value(key, value).await?;
         if let Some(value) = logged {
             if ret {
                 log!(level, "Created variable '{}' with value: {}", key, value);

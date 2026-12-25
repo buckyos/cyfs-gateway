@@ -221,7 +221,7 @@ async fn run(runs: u32, check: bool) {
     })
     .await;
     if check {
-        batch.check_budget("env_create_11", control, runs, 30);
+        batch.check_budget("env_create_11", control, runs, 19);
     }
 
     for (name, scope, key) in [
@@ -426,9 +426,9 @@ async fn run(runs: u32, check: bool) {
     })
     .await;
     if check {
-        // Full registration (five aliases, REQ_url and REQ) adds 26 calls.
+        // Full registration (five aliases, REQ_url and REQ) adds 19 calls.
         // Rebuilding a HashMap of owned alias definitions would add 17 more.
-        http_register.check_budget("http_register", http_map, runs, 27);
+        http_register.check_budget("http_register", http_map, runs, 19);
     }
     let manager = std::sync::Arc::new(ServerManager::new());
     let mut http_return = None;
@@ -452,9 +452,9 @@ async fn run(runs: u32, check: bool) {
                 // Each of the first four reads REQ.path once. The last
                 // also reads REQ.method and REQ.host.
                 "http_route" => 8,
-                "http_pre_post" => 51,
+                "http_pre_post" => 46,
                 "http_root_route" => 26,
-                "http_root_pre_post" => 69,
+                "http_root_pre_post" => 64,
                 "http_dot_route" => 18,
                 _ => panic!("missing HTTP allocation budget for {name}"),
             };
@@ -495,9 +495,9 @@ async fn run(runs: u32, check: bool) {
     .await;
     if check {
         let standard = http_return.unwrap();
-        standard.check_budget("http_return", http_register, runs, 66);
+        standard.check_budget("http_return", http_register, runs, 61);
         minimal.check_budget("http_no_addresses", standard, runs, 0);
-        full.check_budget("http_full_info", standard, runs, 60);
+        full.check_budget("http_full_info", standard, runs, 39);
     }
 
     for n in [1, 8, 32] {

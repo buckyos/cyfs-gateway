@@ -312,6 +312,33 @@ impl MemoryMapCollection {
         &self.data
     }
 
+    // Env stores this concrete map. Keep the traversal guard and atomic
+    // entry check shared with the trait path, without boxing each create.
+    pub(crate) async fn insert_new_value(
+        &self,
+        key: &str,
+        value: CollectionValue,
+    ) -> Result<bool, String> {
+        if self.is_during_traversal() {
+            let msg = format!("Cannot insert new key '{}' during traversal", key);
+            warn!("{}", msg);
+            return Err(msg);
+        }
+
+        let mut data = self.data.write().await;
+        match data.entry(key.to_string()) {
+            indexmap::map::Entry::Occupied(_) => {
+                let msg = format!("Key '{}' already exists in the collection", key);
+                warn!("{}", msg);
+                Ok(false)
+            }
+            indexmap::map::Entry::Vacant(entry) => {
+                entry.insert(value);
+                Ok(true)
+            }
+        }
+    }
+
     // A scope has a concrete memory map and does not need an async_trait
     // box for this read. Release the guard before invoking any visitor.
     pub(crate) async fn get_value(&self, key: &str) -> Result<Option<CollectionValue>, String> {
@@ -356,24 +383,7 @@ impl MapCollection for MemoryMapCollection {
     }
 
     async fn insert_new(&self, key: &str, value: CollectionValue) -> Result<bool, String> {
-        if self.is_during_traversal() {
-            let msg = format!("Cannot insert new key '{}' during traversal", key);
-            warn!("{}", msg);
-            return Err(msg);
-        }
-
-        let mut data = self.data.write().await;
-        match data.entry(key.to_string()) {
-            indexmap::map::Entry::Occupied(_) => {
-                let msg = format!("Key '{}' already exists in the collection", key);
-                warn!("{}", msg);
-                Ok(false)
-            }
-            indexmap::map::Entry::Vacant(entry) => {
-                entry.insert(value);
-                Ok(true)
-            }
-        }
+        self.insert_new_value(key, value).await
     }
 
     async fn insert(
