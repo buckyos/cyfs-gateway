@@ -540,6 +540,43 @@ async fn run(runs: u32, check: bool) {
     let logged = measure("http_rich_metadata_info", runs, &with_metadata).await;
     log::set_max_level(log::LevelFilter::Off);
 
+    // Host with a port used to take the early error path in dispatch
+    // normalization. An authenticated redirect also needs no delivery target.
+    let port_host = measure("http_host_with_port", runs, async || {
+        let mut req = requests::request();
+        req.headers_mut()
+            .insert("host", http::HeaderValue::from_static("example.com:8080"));
+        let resp = fixed.serve_request(req, requests::info()).await.unwrap();
+        assert_eq!(resp.status(), 302);
+        resp
+    })
+    .await;
+    let authenticated = requests::checked_handler(
+        &manager,
+        &format!("export AUTH_principal=did:bns:bob; {}", requests::FIXED),
+        false,
+        requests::LOCATION,
+    )
+    .await;
+    let principal = measure("http_principal_redirect", runs, async || {
+        authenticated
+            .serve_request(requests::request(), requests::info())
+            .await
+            .unwrap()
+    })
+    .await;
+    let reject = requests::server(&manager, "reject;", false).await;
+    let rejected = measure("http_dispatch_reject", runs, async || {
+        let mut req = requests::request();
+        *req.uri_mut() = "/api/node1/admin/dir/file?dispatch-status=id"
+            .parse()
+            .unwrap();
+        let resp = reject.serve_request(req, requests::info()).await.unwrap();
+        assert_eq!(resp.status(), 403);
+        resp
+    })
+    .await;
+
     let minimal = measure("http_no_addresses", runs, async || {
         fixed
             .serve_request(requests::request(), Default::default())
@@ -564,8 +601,10 @@ async fn run(runs: u32, check: bool) {
     .await;
     if check {
         let standard = http_return.unwrap();
-        standard.check_budget("http_return", http_register, runs, 51);
-        minimal.check_budget("http_no_addresses", http_register, runs, 31);
+        // Ordinary redirects must not pay for parsing a dispatch target.
+        // A dispatch rejection still reports the canonical ingress target.
+        standard.check_budget("http_return", http_register, runs, 38);
+        minimal.check_budget("http_no_addresses", http_register, runs, 18);
         full.check_budget("http_full_info", standard, runs, 37);
         rich.check_budget("http_rich_metadata", standard, runs, 12);
         logged.check_budget("http_rich_metadata_info", rich, runs, 4);

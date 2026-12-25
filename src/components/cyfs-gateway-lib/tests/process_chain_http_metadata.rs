@@ -219,32 +219,88 @@ async fn original_metadata_survives_header_changes_and_log_filtering() {
     }
 
     log::set_max_level(LevelFilter::Off);
-    // A dispatch rejection reports the target before the script rewrites Host.
-    // In HTTP/1.1 an absolute URI with a conflicting authority must still fail.
+    // The ingress method and query determine dispatch, even after rewriting.
+    // An invalid target keeps the existing empty-target rejection semantics.
     for (uri, host, expected) in [
         (
             "/m%61il?dispatch-status=id",
-            "Original.example",
+            Some("Original.example"),
+            "https://original.example/mail",
+        ),
+        (
+            "http://original.example/m%61il?dispatch-status=id",
+            None,
+            "https://original.example/mail",
+        ),
+        (
+            "http://original.example/m%61il?dispatch-status=id",
+            Some("ORIGINAL.example"),
             "https://original.example/mail",
         ),
         (
             "http://other.example/m%61il?dispatch-status=id",
-            "Original.example",
+            Some("Original.example"),
             "",
         ),
-        ("/m%61il?dispatch-status=id", "invalid:8080", ""),
+        ("/m%61il?dispatch-status=id", Some("invalid:8080"), ""),
+        ("/m%61il?dispatch-status=id", None, ""),
+        ("/m%2Fail?dispatch-status=id", Some("original.example"), ""),
     ] {
         let mut req = incoming(false);
         *req.uri_mut() = uri.parse().unwrap();
-        req.headers_mut().insert("host", host.parse().unwrap());
-        let res = reject
-            .serve_request(req, StreamInfo::default())
-            .await
-            .unwrap();
-        assert_eq!(res.status(), 403);
-        let body = res.into_body().collect().await.unwrap().to_bytes();
-        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(result["target"], expected);
-        assert_eq!(result["reason"], "policy-denied");
+        if let Some(host) = host {
+            req.headers_mut().insert("host", host.parse().unwrap());
+        } else {
+            req.headers_mut().remove("host");
+        }
+        check_rejection(reject.as_ref(), req, 403, expected, "policy-denied").await;
     }
+
+    // Named-object PUTs depend on the original method and content type.
+    // A missing service can have both a principal and a dispatch rejection.
+    let drop_request = requests::server(&manager, &format!("{rewrite} drop;"), false).await;
+    let missing = requests::server(
+        &manager,
+        &format!(r#"{rewrite} export AUTH_principal=did:bns:bob; return "server missing";"#),
+        false,
+    )
+    .await;
+    for (server, status, reason) in [
+        (&reject, 403, "policy-denied"),
+        (&drop_request, 403, "dropped"),
+        (&missing, 502, "routing-failed"),
+    ] {
+        let mut req = incoming(true);
+        *req.method_mut() = http::Method::PUT;
+        req.headers_mut().insert(
+            "content-type",
+            http::HeaderValue::from_static("application/cyfs-named-object+json"),
+        );
+        check_rejection(
+            server.as_ref(),
+            req,
+            status,
+            "https://original.example/mail",
+            reason,
+        )
+        .await;
+    }
+}
+
+async fn check_rejection(
+    server: &dyn HttpServer,
+    req: requests::Request,
+    status: u16,
+    target: &str,
+    reason: &str,
+) {
+    let response = server
+        .serve_request(req, StreamInfo::default())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), status);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result["target"], target);
+    assert_eq!(result["reason"], reason);
 }

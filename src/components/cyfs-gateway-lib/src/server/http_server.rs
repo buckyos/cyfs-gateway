@@ -2626,7 +2626,10 @@ impl ProcessChainHttpServer {
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         Self::normalize_multiplexed_request(&mut req);
         let dispatch = is_dispatch(&req);
-        let dispatch_target = dispatch_target(&req).unwrap_or_default();
+        // Use the normalized ingress target for logs, dispatch rejections and
+        // authenticated service handoffs, even if the chain rewrites the request.
+        let original_host = req.headers().get(http::header::HOST).cloned();
+        let original_uri = req.uri().clone();
         let dispatch_credentials: Vec<_> = req
             .headers()
             .iter()
@@ -2659,10 +2662,6 @@ impl ProcessChainHttpServer {
             }
         };
 
-        // Keep the original target for later logs even if the chain rewrites it.
-        // HeaderValue and Uri can share their backing storage with the request.
-        let original_host = req.headers().get(http::header::HOST).cloned();
-        let original_uri = req.uri().clone();
         let req_host = original_host
             .as_ref()
             .and_then(|host| host.to_str().ok())
@@ -2762,12 +2761,19 @@ impl ProcessChainHttpServer {
             .flatten()
             .and_then(|v| v.try_as_str().ok().map(str::to_string));
         drop(auth_env);
+
+        // Most requests never need a delivery identity. Defer URL parsing and
+        // canonicalization to the one branch that consumes it. A verified
+        // service handoff needs it even when is_dispatch returned false.
+        let original_target = || {
+            dispatch_target_from_parts(original_host.as_ref(), &original_uri).unwrap_or_default()
+        };
         let ret = match ret {
             Ok(ret) => ret,
             Err(_) if dispatch => {
                 return Ok(dispatch_rejected(
                     StatusCode::BAD_GATEWAY,
-                    &dispatch_target,
+                    &original_target(),
                     "routing-failed",
                 ));
             }
@@ -2783,7 +2789,7 @@ impl ProcessChainHttpServer {
                         .apply_post_chain_result(
                             Ok(dispatch_rejected(
                                 StatusCode::FORBIDDEN,
-                                &dispatch_target,
+                                &original_target(),
                                 "dropped",
                             )),
                             &req_info,
@@ -2807,7 +2813,7 @@ impl ProcessChainHttpServer {
                         .apply_post_chain_result(
                             Ok(dispatch_rejected(
                                 StatusCode::FORBIDDEN,
-                                &dispatch_target,
+                                &original_target(),
                                 "policy-denied",
                             )),
                             &req_info,
@@ -2837,7 +2843,7 @@ impl ProcessChainHttpServer {
                         .apply_post_chain_result(
                             Ok(dispatch_rejected(
                                 StatusCode::BAD_GATEWAY,
-                                &dispatch_target,
+                                &original_target(),
                                 "routing-failed",
                             )),
                             &req_info,
@@ -2917,18 +2923,17 @@ impl ProcessChainHttpServer {
                             let mut post_req = req_map.into_request().map_err(|e| {
                                 server_err!(ServerErrorCode::ProcessChainError, "{}", e)
                             })?;
-                            if let Some(principal) = verified_principal {
-                                post_req.extensions_mut().insert(VerifiedDispatchContext {
-                                    principal,
-                                    target: dispatch_target.clone(),
-                                    credentials: dispatch_credentials,
-                                    received_at_ms,
-                                    ingress: self.id.clone(),
-                                });
-                            }
-
                             if let Some(server_mgr) = self.server_mgr.upgrade() {
                                 if let Some(service) = server_mgr.get_http_server(server_id) {
+                                    if let Some(principal) = verified_principal {
+                                        post_req.extensions_mut().insert(VerifiedDispatchContext {
+                                            principal,
+                                            target: original_target(),
+                                            credentials: dispatch_credentials,
+                                            received_at_ms,
+                                            ingress: self.id.clone(),
+                                        });
+                                    }
                                     let resp = service.serve_request(post_req, info.clone()).await;
                                     return self
                                         .apply_post_chain_result(
@@ -2952,7 +2957,7 @@ impl ProcessChainHttpServer {
                             let response = if dispatch {
                                 dispatch_rejected(
                                     StatusCode::BAD_GATEWAY,
-                                    &dispatch_target,
+                                    &original_target(),
                                     "routing-failed",
                                 )
                             } else {
@@ -3062,7 +3067,7 @@ impl ProcessChainHttpServer {
                             let resp = if dispatch {
                                 dispatch_rejected(
                                     status,
-                                    &dispatch_target,
+                                    &original_target(),
                                     message.unwrap_or("request-rejected"),
                                 )
                             } else {
@@ -3096,7 +3101,7 @@ impl ProcessChainHttpServer {
             http::Response::new(Full::new(Bytes::new()).map_err(|e| match e {}).boxed());
         *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         if dispatch {
-            response = dispatch_rejected(StatusCode::NOT_FOUND, &dispatch_target, "no-handler");
+            response = dispatch_rejected(StatusCode::NOT_FOUND, &original_target(), "no-handler");
         }
         self.apply_post_chain_result(Ok(response), &req_info, Some(&info), Some(&sources))
             .await
