@@ -2616,6 +2616,22 @@ fn spawn_upgrade_relay_if_switching(
 }
 
 impl ProcessChainHttpServer {
+    // Only a downstream service or forwarder can observe this extension.
+    // Always replace a previous hop's values, even when all fields are absent.
+    fn attach_request_sources(
+        req: &mut http::Request<BoxBody<Bytes, ServerError>>,
+        sources: &RequestSourceInfo,
+    ) {
+        req.extensions_mut().insert(HttpRequestProcessChainVars {
+            req_remote_ip: sources.source_ip.clone(),
+            req_remote_port: sources.source_port.clone(),
+            req_conn_remote_ip: sources.conn_source_ip.clone(),
+            req_conn_remote_port: sources.conn_source_port.clone(),
+            req_real_remote_ip: sources.real_source_ip.clone(),
+            req_real_remote_port: sources.real_source_port.clone(),
+        });
+    }
+
     /// Everything one request does. Every per-stage budget inside is applied
     /// to a third-party socket/handshake call; nothing wraps this entry point
     /// in a timeout.
@@ -2647,7 +2663,7 @@ impl ProcessChainHttpServer {
             .as_millis() as u64;
         let req_info = CompressionRequestInfo::from_request(&req);
         let sources = self.resolve_request_sources(&info, req.headers());
-        let mut req = match apply_request_decompression(req, &self.compression) {
+        let req = match apply_request_decompression(req, &self.compression) {
             Ok(req) => req,
             Err(err) => {
                 let mut response = http::Response::new(
@@ -2681,7 +2697,9 @@ impl ProcessChainHttpServer {
             self.id,
         );
 
-        let mut process_chain_vars = HttpRequestProcessChainVars::default();
+        // Keep the ingress snapshot for post hooks and handoff. The script
+        // can rewrite forwarded headers, so never resolve these fields again.
+        let sources = Arc::new(sources);
         let executor = self.executor.fork();
 
         let global_env = executor.global_env();
@@ -2691,15 +2709,8 @@ impl ProcessChainHttpServer {
                 + 2
                 + Self::stream_var_count(Some(&info), Some(&sources)),
         );
-        process_chain_vars.req_remote_ip = sources.source_ip.clone();
-        process_chain_vars.req_remote_port = sources.source_port.clone();
-        process_chain_vars.req_conn_remote_ip = sources.conn_source_ip.clone();
-        process_chain_vars.req_conn_remote_port = sources.conn_source_port.clone();
-        process_chain_vars.req_real_remote_ip = sources.real_source_ip.clone();
-        process_chain_vars.req_real_remote_port = sources.real_source_port.clone();
         Self::create_source_env_vars(global_env, &sources).await?;
-        req.extensions_mut().insert(process_chain_vars);
-        let req_map = HttpRequestHeaderMap::new_with_sources(req, sources.clone());
+        let req_map = HttpRequestHeaderMap::new_with_shared_sources(req, Arc::clone(&sources));
         if let Some(dst_addr) = info.dst_addr.as_ref() {
             if let Ok(socket_addr) = dst_addr.parse::<SocketAddr>() {
                 global_env
@@ -2925,6 +2936,7 @@ impl ProcessChainHttpServer {
                             })?;
                             if let Some(server_mgr) = self.server_mgr.upgrade() {
                                 if let Some(service) = server_mgr.get_http_server(server_id) {
+                                    Self::attach_request_sources(&mut post_req, &sources);
                                     if let Some(principal) = verified_principal {
                                         post_req.extensions_mut().insert(VerifiedDispatchContext {
                                             principal,
@@ -2984,9 +2996,10 @@ impl ProcessChainHttpServer {
                                 ));
                             }
                             let target_url = list[1].as_str();
-                            let post_req = req_map.into_request().map_err(|e| {
+                            let mut post_req = req_map.into_request().map_err(|e| {
                                 server_err!(ServerErrorCode::ProcessChainError, "{}", e)
                             })?;
+                            Self::attach_request_sources(&mut post_req, &sources);
                             let resp = self
                                 .handle_forward_upstream(post_req, target_url, &info)
                                 .await;
@@ -3013,9 +3026,10 @@ impl ProcessChainHttpServer {
                                     e
                                 )
                             })?;
-                            let post_req = req_map.into_request().map_err(|e| {
+                            let mut post_req = req_map.into_request().map_err(|e| {
                                 server_err!(ServerErrorCode::ProcessChainError, "{}", e)
                             })?;
+                            Self::attach_request_sources(&mut post_req, &sources);
                             let resp = self
                                 .handle_forward_group_upstream(post_req, &plan, &info)
                                 .await;

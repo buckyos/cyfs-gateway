@@ -1,11 +1,13 @@
 //! Count allocations independently of timing benchmarks. Run on the current
 //! thread only, with fixtures, warmup, CSV output and runtime startup excluded.
 //! Pass `--check` (or `--test` for a smoke run) to check relative budgets.
+#[path = "support/handoff.rs"]
+mod handoff;
 #[path = "support/requests.rs"]
 mod requests;
 mod support;
 
-use cyfs_gateway_lib::{HttpServer, ServerManager};
+use cyfs_gateway_lib::{HttpRequestProcessChainVars, HttpServer, Server, ServerManager};
 use cyfs_process_chain::{
     CollectionValue, CommandArg, CommandArgs, CommandResult, Context, ExternalCommand,
     ProcessChainLibExecutor,
@@ -584,28 +586,73 @@ async fn run(runs: u32, check: bool) {
             .unwrap()
     })
     .await;
+    let full_info = || cyfs_gateway_lib::StreamInfo {
+        conn_src_addr: Some("127.0.0.1:9000".into()),
+        real_src_addr: Some("198.51.100.7:6001".into()),
+        source_mac: Some("ab:cd".into()),
+        source_hostname: Some("edge".into()),
+        source_online_secs: Some("123".into()),
+        ..requests::info()
+    };
     let full = measure("http_full_info", runs, async || {
-        let info = cyfs_gateway_lib::StreamInfo {
-            conn_src_addr: Some("127.0.0.1:9000".into()),
-            real_src_addr: Some("198.51.100.7:6001".into()),
-            source_mac: Some("ab:cd".into()),
-            source_hostname: Some("edge".into()),
-            source_online_secs: Some("123".into()),
-            ..requests::info()
-        };
         fixed
-            .serve_request(requests::request(), info)
+            .serve_request(requests::request(), full_info())
             .await
             .unwrap()
     })
     .await;
+
+    // Keep a real consumer of all six extension fields in the budget.
+    // Only the service route needs this extension. The other route reads
+    // both forms of source variables directly from the request environment.
+    manager
+        .add_server(Server::Http(std::sync::Arc::new(handoff::Echo)))
+        .unwrap();
+    let echo = requests::server(&manager, r#"return --from lib "server echo";"#, false).await;
+    let handoff = measure("http_source_handoff", runs, async || {
+        let resp = echo
+            .serve_request(requests::request(), full_info())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let vars = resp
+            .extensions()
+            .get::<HttpRequestProcessChainVars>()
+            .unwrap();
+        assert_eq!(vars.req_remote_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(vars.req_remote_port.as_deref(), Some("18081"));
+        assert_eq!(vars.req_conn_remote_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(vars.req_conn_remote_port.as_deref(), Some("9000"));
+        assert_eq!(vars.req_real_remote_ip.as_deref(), Some("198.51.100.7"));
+        assert_eq!(vars.req_real_remote_port.as_deref(), Some("6001"));
+        resp
+    })
+    .await;
+    let source = requests::server(&manager,
+        r#"return --from lib "redirect https://${REQ.source_ip}:${REQ_remote_port}/${REQ.conn_source_port}/${REQ_real_remote_ip}";"#, false).await;
+    let lookup = measure("http_source_lookup", runs, async || {
+        let resp = source
+            .serve_request(requests::request(), full_info())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 302);
+        assert_eq!(
+            resp.headers()["location"],
+            "https://127.0.0.1:18081/9000/198.51.100.7"
+        );
+        resp
+    })
+    .await;
     if check {
         let standard = http_return.unwrap();
-        // Ordinary redirects must not pay for parsing a dispatch target.
-        // A dispatch rejection still reports the canonical ingress target.
-        standard.check_budget("http_return", http_register, runs, 38);
-        minimal.check_budget("http_no_addresses", http_register, runs, 18);
-        full.check_budget("http_full_info", standard, runs, 37);
+        // Redirects share the ingress snapshot and skip both the service
+        // extension and dispatch target parsing. The handoff still builds
+        // the extension, including all six owned strings, exactly once.
+        standard.check_budget("http_return", http_register, runs, 30);
+        minimal.check_budget("http_no_addresses", http_register, runs, 15);
+        full.check_budget("http_full_info", standard, runs, 27);
+        handoff.check_budget("http_source_handoff", full, runs, 13);
+        lookup.check_budget("http_source_lookup", full, runs, 12);
         rich.check_budget("http_rich_metadata", standard, runs, 12);
         logged.check_budget("http_rich_metadata_info", rich, runs, 4);
     }

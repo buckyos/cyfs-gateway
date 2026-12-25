@@ -300,21 +300,24 @@ pub struct HttpRequestHeaderMap {
 
 impl HttpRequestHeaderMap {
     pub fn new(request: http::Request<BoxBody<Bytes, ServerError>>) -> Self {
-        Self {
-            request: Arc::new(RwLock::new(request)),
-            transverse_counter: Arc::new(AtomicU32::new(0)), // Initialize counter to 0
-            sources: Arc::new(RequestSourceInfo::default()),
-        }
+        Self::new_with_sources(request, RequestSourceInfo::default())
     }
 
     pub fn new_with_sources(
         request: http::Request<BoxBody<Bytes, ServerError>>,
         sources: RequestSourceInfo,
     ) -> Self {
+        Self::new_with_shared_sources(request, Arc::new(sources))
+    }
+
+    pub(crate) fn new_with_shared_sources(
+        request: http::Request<BoxBody<Bytes, ServerError>>,
+        sources: Arc<RequestSourceInfo>,
+    ) -> Self {
         Self {
             request: Arc::new(RwLock::new(request)),
             transverse_counter: Arc::new(AtomicU32::new(0)),
-            sources: Arc::new(sources),
+            sources,
         }
     }
 
@@ -1312,6 +1315,22 @@ mod tests {
         assert_eq!(sources.real_source_port, None);
         // Effective source follows the restored value.
         assert_eq!(sources.source_ip.as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn request_map_shares_sources_without_installing_a_service_extension() {
+        let sources = Arc::new(RequestSourceInfo::from_stream_info(&StreamInfo::new(
+            "192.0.2.4:7000".into(),
+        )));
+        let map = HttpRequestHeaderMap::new_with_shared_sources(test_request(&[]), sources.clone());
+        assert!(Arc::ptr_eq(&map.sources, &sources));
+        let req = map.into_request().unwrap();
+        assert!(
+            req.extensions()
+                .get::<HttpRequestProcessChainVars>()
+                .is_none()
+        );
+        assert_eq!(Arc::strong_count(&sources), 1);
     }
 
     #[tokio::test]
