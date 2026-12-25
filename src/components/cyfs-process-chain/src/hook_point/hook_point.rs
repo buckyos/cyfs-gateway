@@ -1,5 +1,5 @@
 use super::loader::{ProcessChainJSONLoader, ProcessChainXMLLoader};
-use crate::chain::{EnvRef, ExecutionPolicy};
+use crate::chain::{ContextResources, EnvRef, ExecutionPolicy};
 use crate::chain::{
     ProcessChainLibExecutor, ProcessChainLibRef, ProcessChainLinkedManagerRef, ProcessChainManager,
 };
@@ -65,9 +65,8 @@ pub type HookPointRef = Arc<HookPoint>;
 
 pub struct HookPointExecutor {
     id: String,
-    process_chain_manager: ProcessChainLinkedManagerRef,
+    resources: Arc<ContextResources>,
     hook_point_env: EnvRef,
-    pipe: Arc<CommandPipe>,
     execution_policy: ExecutionPolicy,
 }
 
@@ -81,9 +80,8 @@ impl HookPointExecutor {
     ) -> Self {
         Self {
             id: id.into(),
-            process_chain_manager,
+            resources: ContextResources::shared(process_chain_manager, pipe),
             hook_point_env,
-            pipe: Arc::new(pipe),
             execution_policy,
         }
     }
@@ -97,7 +95,7 @@ impl HookPointExecutor {
     }
 
     pub fn process_chain_manager(&self) -> &ProcessChainLinkedManagerRef {
-        &self.process_chain_manager
+        &self.resources.manager
     }
 
     pub fn execution_policy(&self) -> ExecutionPolicy {
@@ -105,18 +103,19 @@ impl HookPointExecutor {
     }
 
     pub fn prepare_exec_lib(&self, lib_id: &str) -> Result<ProcessChainLibExecutor, String> {
-        let lib = self.process_chain_manager.get_lib(lib_id).ok_or_else(|| {
-            let msg = format!("Process chain lib '{}' not found", lib_id);
-            error!("{}", msg);
-            msg
-        })?;
+        let lib = self
+            .process_chain_manager()
+            .get_lib(lib_id)
+            .ok_or_else(|| {
+                let msg = format!("Process chain lib '{}' not found", lib_id);
+                error!("{}", msg);
+                msg
+            })?;
 
-        let process_chain_manager = self.process_chain_manager.clone();
-        let exec = ProcessChainLibExecutor::with_shared_pipe(
+        let exec = ProcessChainLibExecutor::with_resources(
             lib,
-            process_chain_manager,
+            self.resources.clone(),
             Some(self.hook_point_env.clone()),
-            self.pipe.clone(),
         );
         exec.context().env().set_policy(self.execution_policy);
 

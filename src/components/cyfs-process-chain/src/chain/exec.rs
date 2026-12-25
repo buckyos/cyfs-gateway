@@ -1,4 +1,4 @@
-use super::context::Context;
+use super::context::{Context, ContextResources};
 use super::env::EnvRef;
 use super::manager::{ProcessChainLibRef, ProcessChainLinkedManagerRef};
 use super::stack::{
@@ -145,23 +145,21 @@ impl ProcessChainLibExecutor {
         hook_point_env: Option<EnvRef>,
         pipe: CommandPipe,
     ) -> Self {
-        Self::with_shared_pipe(
+        Self::with_resources(
             process_chain_lib,
-            process_chain_manager,
+            ContextResources::shared(process_chain_manager, pipe),
             hook_point_env,
-            Arc::new(pipe),
         )
     }
 
-    pub(crate) fn with_shared_pipe(
+    pub(crate) fn with_resources(
         process_chain_lib: ProcessChainLibRef,
-        process_chain_manager: ProcessChainLinkedManagerRef,
+        resources: Arc<ContextResources>,
         hook_point_env: Option<EnvRef>,
-        pipe: Arc<CommandPipe>,
     ) -> Self {
         let counter = Arc::new(GotoCounter::new());
         let global_env = Arc::new(Env::new(EnvLevel::Global, hook_point_env));
-        let context = Context::with_shared_pipe(process_chain_manager, global_env, counter, pipe);
+        let context = Context::with_resources(resources, global_env, counter);
 
         Self {
             process_chain_lib,
@@ -202,11 +200,10 @@ impl ProcessChainLibExecutor {
     /// Fork the executor to create a new context to execute the process chain lib or chain.
     /// The new executor will have a new global environment(include global/chain/block envs) and share the same hook point env.
     pub fn fork(&self) -> Self {
-        let fork = Self::with_shared_pipe(
+        let fork = Self::with_resources(
             self.process_chain_lib.clone(),
-            self.context.process_chain_manager().clone(),
+            self.context.resources.clone(),
             self.hook_point_env().cloned(),
-            self.context.shared_pipe(),
         );
         fork.context.env().set_policy(self.context.env().policy());
         fork

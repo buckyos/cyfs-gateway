@@ -116,7 +116,12 @@ async fn pre_process_request(
         req_map.register_visitors(chain_env).await.unwrap();
 
         assert_eq!(
-            chain_env.get("REQ_content_type").await.unwrap().unwrap().as_str(),
+            chain_env
+                .get("REQ_content_type")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_str(),
             Some("text/html")
         );
         // The raw Hyper adapter lets its caller install REQ separately.
