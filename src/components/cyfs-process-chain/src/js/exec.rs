@@ -223,8 +223,13 @@ impl JavaScriptFunctionCaller {
         env_manager: EnvManager,
         args: Vec<CollectionValue>,
     ) -> Result<CommandResult, String> {
+        assert!(
+            !args.is_empty(),
+            "JavaScript function must have at least one argument"
+        );
+
         // Convert args to JsValue
-        let mut js_args: Vec<_> = Vec::with_capacity(args.len() + 1);
+        let mut js_args: Vec<_> = Vec::with_capacity(args.len());
 
         // First put context include env_manager
         let context_wrapper = ContextWrapper::new(&env_manager);
@@ -235,7 +240,8 @@ impl JavaScriptFunctionCaller {
         })?;
         js_args.push(js_context.into());
 
-        for arg in args {
+        // The first argument is the command name, which is not used here
+        for arg in args.into_iter().skip(1) {
             let js_value = CollectionWrapperHelper::collection_value_to_js_value(arg, context)
                 .map_err(|e| {
                     let msg = format!("Failed to convert argument to JsValue: {:?}", e);

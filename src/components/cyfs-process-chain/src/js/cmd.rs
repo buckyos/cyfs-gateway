@@ -8,7 +8,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
 use tokio::sync::oneshot;
 
 struct JavaScriptExternalCommand {
@@ -106,7 +107,7 @@ enum AsyncRequest {
     // FIXME: The Check command is not used in the current implementation, but it can be added later if needed.
     // Check(String, CommandArgs, oneshot::Sender<Result<(), String>>),
     Exec(
-        Arc<str>,
+        String,
         EnvManager,
         Vec<CollectionValue>,
         oneshot::Sender<Result<CommandResult, String>>,
@@ -129,29 +130,31 @@ impl AsyncRequest {
     }
 }
 
-type AsyncRequestSender = mpsc::Sender<AsyncRequest>;
+type AsyncRequestSenderRef = Arc<Mutex<mpsc::Sender<AsyncRequest>>>;
 
 thread_local! {
     static COMMANDS: RefCell<HashMap<String, JavaScriptExternalCommand>> = RefCell::new(HashMap::new());
 }
 
 pub struct AsyncJavaScriptCommandExecutor {
-    sender: OnceLock<AsyncRequestSender>,
+    sender: Arc<OnceCell<AsyncRequestSenderRef>>,
 }
 
 impl AsyncJavaScriptCommandExecutor {
     pub fn new() -> Self {
         Self {
-            sender: OnceLock::new(),
+            sender: Arc::new(OnceCell::new()),
         }
     }
 
-    fn get_sender(&self) -> &AsyncRequestSender {
-        self.sender.get_or_init(|| {
-            let (tx, rx) = mpsc::channel();
-            Self::start(rx);
-            tx
-        })
+    async fn get_sender(&self) -> &AsyncRequestSenderRef {
+        self.sender
+            .get_or_init(|| async {
+                let (tx, rx) = mpsc::channel::<AsyncRequest>();
+                Self::start(rx);
+                Arc::new(Mutex::new(tx))
+            })
+            .await
     }
 
     pub async fn load_command(
@@ -159,7 +162,7 @@ impl AsyncJavaScriptCommandExecutor {
         name: String,
         src: String,
     ) -> Result<AsyncJavaScriptExternalCommand, String> {
-        let sender = self.get_sender();
+        let sender = self.get_sender().await;
         let ret = AsyncJavaScriptExternalCommand::new(name, sender.clone());
         ret.load(src).await?;
 
@@ -167,9 +170,6 @@ impl AsyncJavaScriptCommandExecutor {
     }
 
     fn start(rx: mpsc::Receiver<AsyncRequest>) {
-        // Linked commands can outlive their registration environment. The last
-        // sender disconnects the worker after pending calls, or stop() can
-        // explicitly end it. A blocking join would tie up a Tokio pool slot.
         let _worker = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -209,7 +209,7 @@ impl AsyncJavaScriptCommandExecutor {
 
     pub fn stop(&self) {
         if let Some(sender) = self.sender.get()
-            && let Err(e) = sender.send(AsyncRequest::Exit(()))
+            && let Err(e) = sender.lock().unwrap().send(AsyncRequest::Exit(()))
         {
             error!("Failed to send exit request: {}", e);
         }
@@ -282,13 +282,13 @@ impl AsyncJavaScriptCommandExecutor {
     }
 
     fn on_exec(
-        name: Arc<str>,
+        name: String,
         env_manager: EnvManager,
         args: Vec<CollectionValue>,
         responder: oneshot::Sender<Result<CommandResult, String>>,
     ) {
         COMMANDS.with(|cmds| {
-            if let Some(cmd) = cmds.borrow().get(name.as_ref()) {
+            if let Some(cmd) = cmds.borrow().get(&name) {
                 match cmd.exec(env_manager, args) {
                     Ok(result) => {
                         if responder.send(Ok(result)).is_err() {
@@ -313,24 +313,21 @@ impl AsyncJavaScriptCommandExecutor {
 pub type AsyncJavaScriptCommandExecutorRef = Arc<AsyncJavaScriptCommandExecutor>;
 
 pub struct AsyncJavaScriptExternalCommand {
-    name: Arc<str>,
-    sender: AsyncRequestSender,
+    name: String,
+    sender: AsyncRequestSenderRef,
 }
 
 impl AsyncJavaScriptExternalCommand {
-    fn new(name: String, sender: AsyncRequestSender) -> Self {
-        Self {
-            name: name.into(),
-            sender,
-        }
+    fn new(name: String, sender: AsyncRequestSenderRef) -> Self {
+        Self { name, sender }
     }
 
     pub async fn load(&self, src: String) -> Result<(), String> {
         let runtime_handle = RuntimeHandleWrapper::default();
 
         let (tx, rx) = oneshot::channel();
-        let request = AsyncRequest::Load(runtime_handle, self.name.to_string(), src, tx);
-        let ret = self.sender.send(request);
+        let request = AsyncRequest::Load(runtime_handle, self.name.clone(), src, tx);
+        let ret = self.sender.lock().unwrap().send(request);
         if ret.is_ok() {
             match rx.await {
                 Ok(result) => result,
@@ -356,7 +353,7 @@ impl ExternalCommand for AsyncJavaScriptExternalCommand {
         let rt = tokio::runtime::Handle::current();
         let (tx, rx) = oneshot::channel();
         let request = AsyncRequest::Help(name.to_string(), help_type, tx);
-        if self.sender.send(request).is_ok() {
+        if self.sender.lock().unwrap().send(request).is_ok() {
             match rt.block_on(rx) {
                 Ok(help) => help,
                 Err(e) => {
@@ -379,16 +376,11 @@ impl ExternalCommand for AsyncJavaScriptExternalCommand {
         args: &[CollectionValue],
         _origin_args: &CommandArgs,
     ) -> Result<CommandResult, String> {
-        // The external command ABI includes the command name at index zero.
-        // JS receives the context there, so only copy the user arguments.
-        let (_, args) = args
-            .split_first()
-            .ok_or_else(|| "Missing JavaScript command name".to_owned())?;
         let (tx, rx) = oneshot::channel();
         let request =
             AsyncRequest::Exec(self.name.clone(), context.env().clone(), args.to_vec(), tx);
 
-        let ret = self.sender.send(request);
+        let ret = self.sender.lock().unwrap().send(request);
         if ret.is_ok() {
             // Wait for the response
             match rx.await {
