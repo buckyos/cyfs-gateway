@@ -310,6 +310,19 @@ impl LinkedVarPaths {
             self.plain.insert(var.to_owned(), path);
         }
     }
+
+    // Keep a single boxed await in the common argument evaluator. Both
+    // branches already need indirection for traversal or recursion.
+    fn evaluate<'a>(
+        &'a self,
+        var: &'a str,
+        context: &'a Context,
+    ) -> futures::future::BoxFuture<'a, Result<VarEvalResult, String>> {
+        match self.plain.get(var) {
+            Some(path) => Box::pin(path.evaluate(var, context)),
+            None => Box::pin(CommandArgEvaluator::evaluate_complex_var(var, context)),
+        }
+    }
 }
 
 // Only plain, non-optional dotted paths may use offsets into the original
@@ -1050,13 +1063,11 @@ impl CommandArgEvaluator {
             let scope = context.env().simple_root_scope(var, None);
             return Ok(Self::required_value(var, scope.get(var).await?));
         }
-        if let Some(path) = context.process_chain_manager().var_paths.plain.get(var) {
-            // Keep path traversal out of the shared argument future.
-            return Box::pin(path.evaluate(var, context)).await;
-        }
-        // Paths and coalescing may evaluate nested expressions. Keep their
-        // state out of the future embedded by every ordinary argument.
-        Box::pin(Self::evaluate_complex_var(var, context)).await
+        context
+            .process_chain_manager()
+            .var_paths
+            .evaluate(var, context)
+            .await
     }
 
     fn missing_var(key: &str, policy: MissingVarPolicy) -> Result<CollectionValue, String> {
