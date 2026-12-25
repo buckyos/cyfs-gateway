@@ -4,6 +4,8 @@
 
 **建议保留控制命令的预编译，HTTP 容量规划暂按原水平。** `return --from lib $HOST` 的请求决策吞吐提高 5.5%，同一二进制复核提高 5.2%，两组各 16 轮均提高。单次命中少申请 176 字节，缺失时还省去一次字符串分配。四线程 HTTP 根变量路由在两个提交的比较中吞吐提高 3.3%，同一二进制复核为 −0.7%。原有固定路由的 p99.9 有上升信号，复测方向不稳定。
 
+后续的 [P3.3.3 普通点路径读取](process_chain_dot_path_performance.md) 复测了多线程 HTTP 路由和长连接尾延迟。
+
 ## 改动与边界
 
 - [控制命令](../src/components/cyfs-process-chain/src/cmd/control.rs)的 `return`、`error`、`exit` 和 `break` 在链接时共享分类逻辑。无参数和字面值保持常量执行器，简单的 `CommandArg::Var` 使用 `RootControl`，其余仍由 `DynamicControl` 处理。公开枚举、语法、持久化格式和网关请求处理代码保持不变。
