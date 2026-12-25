@@ -347,6 +347,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_and_nested_forks_share_custom_io_after_parent_drop() -> Result<(), String> {
+        use crate::chain::ProcessChainLibExecutor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ctx = build_context().await?;
+        let manager = ctx.process_chain_manager().clone();
+        let (input, mut writer) = tokio::io::duplex(16);
+        let (output, mut reader) = tokio::io::duplex(16);
+        let (errors, mut error_reader) = tokio::io::duplex(16);
+        let pipe = CommandPipe::new(Box::new(input), Box::new(output), Box::new(errors));
+        let template =
+            ProcessChainLibExecutor::new(manager.get_lib("test_lib").unwrap(), manager, None, pipe);
+        let request = template.fork();
+        let block = request.context().fork_chain().fork_block();
+        let other = template.fork();
+        for pipe in [request.pipe(), block.pipe(), other.pipe()] {
+            assert!(Arc::ptr_eq(&pipe.stdin, &template.pipe().stdin));
+            assert!(Arc::ptr_eq(&pipe.stdout, &template.pipe().stdout));
+            assert!(Arc::ptr_eq(&pipe.stderr, &template.pipe().stderr));
+        }
+        drop(template);
+        drop(request);
+        writer.write_all(b"ab").await.unwrap();
+        assert_eq!(
+            block.pipe().stdin.lock().await.read_u8().await.unwrap(),
+            b'a'
+        );
+        assert_eq!(
+            other.pipe().stdin.lock().await.read_u8().await.unwrap(),
+            b'b'
+        );
+        block.pipe().stdout.lock().await.write_u8(1).await.unwrap();
+        other.pipe().stderr.lock().await.write_u8(2).await.unwrap();
+        drop(block);
+        drop(other);
+        assert_eq!(reader.read_u8().await.unwrap(), 1);
+        assert_eq!(error_reader.read_u8().await.unwrap(), 2);
+        assert!(writer.write_u8(3).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn search_without_current_pointer_uses_global_resolution() {
         let context = build_context().await.expect("context should build");
 

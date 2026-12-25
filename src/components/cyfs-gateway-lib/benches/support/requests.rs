@@ -1,0 +1,82 @@
+//! Shared fixtures for the allocation and latency benchmarks. Always drop the
+//! request environment before reclaiming the original HTTP request.
+use std::sync::Arc;
+
+use cyfs_gateway_lib::{
+    HttpRequestHeaderMap, HttpServer, ProcessChainConfigs, ProcessChainHttpServer, ServerError,
+    ServerManager, StreamInfo, TunnelManager,
+};
+use cyfs_process_chain::ProcessChainLibExecutor;
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::body::Bytes;
+
+pub type Request = http::Request<BoxBody<Bytes, ServerError>>;
+pub const LOCATION: &str = "https://example.com/path";
+pub const FIXED: &str = r#"return --from lib "redirect https://example.com/path";"#;
+pub const ROUTE: &str = r#"match-host $REQ_host "{service}-{env}.example.com" || reject; match-path $REQ.path "/api/{node}/{plane}/**" || reject; return --from lib "redirect https://example.com/path";"#;
+
+pub fn request() -> Request {
+    http::Request::builder()
+        .method("GET")
+        .uri("/api/node1/admin/dir/file")
+        .header("host", "api-prod.Example.com")
+        .header("user-agent", "pc-bench")
+        .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+        .unwrap()
+}
+
+pub fn info() -> StreamInfo {
+    StreamInfo {
+        src_addr: Some("127.0.0.1:18081".into()),
+        dst_addr: Some("127.0.0.1:18080".into()),
+        ..Default::default()
+    }
+}
+
+pub async fn setup(exec: &ProcessChainLibExecutor, register: bool) -> Request {
+    let map = HttpRequestHeaderMap::new(request());
+    let fork = exec.fork();
+    if register {
+        map.register_visitors(fork.global_env()).await.unwrap();
+    }
+    drop(fork);
+    map.into_request().unwrap()
+}
+
+pub async fn server(
+    manager: &Arc<ServerManager>,
+    script: &str,
+    post: bool,
+) -> Arc<ProcessChainHttpServer> {
+    let config = |script: &str| -> ProcessChainConfigs {
+        serde_yaml_ng::from_str(&format!(
+            "- id: main\n  priority: 1\n  blocks:\n    - id: entry\n      block: |\n        {script}\n"
+        ))
+        .unwrap()
+    };
+    let mut builder = ProcessChainHttpServer::builder()
+        .id("bench")
+        .version("HTTP/1.1")
+        .hook_point(config(script))
+        .server_mgr(Arc::downgrade(manager))
+        .tunnel_manager(TunnelManager::new());
+    if post {
+        builder = builder.post_hook_point(config("map-add RESP x-target $REQ_target_port;"));
+    }
+    Arc::new(builder.build().await.unwrap())
+}
+
+pub async fn checked_handler(
+    manager: &Arc<ServerManager>,
+    script: &str,
+    post: bool,
+) -> Arc<ProcessChainHttpServer> {
+    let server = server(manager, script, post).await;
+    let resp = server.serve_request(request(), info()).await.unwrap();
+    assert_eq!(resp.status(), 302);
+    assert_eq!(resp.headers()["location"], LOCATION);
+    if post {
+        assert_eq!(resp.headers()["x-target"], "18080");
+    }
+    server
+}

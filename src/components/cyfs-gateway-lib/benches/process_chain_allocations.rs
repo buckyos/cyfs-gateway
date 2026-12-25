@@ -1,8 +1,11 @@
 //! Count allocations independently of timing benchmarks. Run on the current
 //! thread only, with fixtures, warmup, CSV output and runtime startup excluded.
 //! Pass `--check` (or `--test` for a smoke run) to check relative budgets.
+#[path = "support/requests.rs"]
+mod requests;
 mod support;
 
+use cyfs_gateway_lib::{HttpServer, ServerManager};
 use cyfs_process_chain::{
     CollectionValue, CommandArg, CommandArgs, CommandResult, Context, ExternalCommand,
     ProcessChainLibExecutor,
@@ -334,6 +337,32 @@ async fn run(runs: u32, check: bool) {
             }
         }
     }
+    // Use the same input and request lifecycle as process_chain_load --threads.
+    measure("http_request", runs, async || requests::request()).await;
+    measure("http_map", runs, async || {
+        requests::setup(&base, false).await
+    })
+    .await;
+    measure("http_register", runs, async || {
+        requests::setup(&base, true).await
+    })
+    .await;
+    let manager = std::sync::Arc::new(ServerManager::new());
+    for (name, script, post) in [
+        ("http_return", requests::FIXED, false),
+        ("http_route", requests::ROUTE, false),
+        ("http_pre_post", requests::ROUTE, true),
+    ] {
+        let server = requests::checked_handler(&manager, script, post).await;
+        measure(name, runs, async || {
+            server
+                .serve_request(requests::request(), requests::info())
+                .await
+                .unwrap()
+        })
+        .await;
+    }
+
     for n in [1, 8, 32] {
         let measure_pattern = async |case: &str, pattern: &str| {
             let script = format!(r#"match-path $PATH "{pattern}" || return --from lib "miss"; "#)

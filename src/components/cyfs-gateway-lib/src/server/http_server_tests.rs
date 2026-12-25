@@ -1299,6 +1299,57 @@ async fn test_handle_http1_request_http1_server() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_process_chain_http_server_concurrent_pre_and_post_isolation() {
+    let manager = Arc::new(ServerManager::new());
+    let chains = |script: &str| -> ProcessChainConfigs {
+        serde_yaml_ng::from_str(&format!(
+            "- id: main\n  priority: 1\n  blocks:\n    - id: entry\n      block: |\n        {script}\n"
+        )).unwrap()
+    };
+    let server = ProcessChainHttpServer::builder()
+        .id("concurrent")
+        .version("HTTP/1.1")
+        .hook_point(chains(
+            r#"return --from lib "redirect https://${REQ_host}/${REQ_target_port}";"#,
+        ))
+        .post_hook_point(chains("map-add RESP x-target $REQ_target_port;"))
+        .tunnel_manager(TunnelManager::new())
+        .server_mgr(Arc::downgrade(&manager))
+        .build()
+        .await
+        .unwrap();
+    let server = Arc::new(server);
+    let start = Arc::new(tokio::sync::Barrier::new(16));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let (server, start) = (server.clone(), start.clone());
+        tasks.spawn(async move {
+            start.wait().await;
+            for j in 0..8 {
+                let port = (8000 + i * 8 + j).to_string();
+                let host = format!("request-{port}.example");
+                let req = source_vars_request(&[("host", &host)]);
+                let info = StreamInfo {
+                    src_addr: Some("127.0.0.1:1234".into()),
+                    dst_addr: Some(format!("127.0.0.1:{port}")),
+                    ..Default::default()
+                };
+                let resp = server.serve_request(req, info).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::FOUND);
+                assert_eq!(
+                    header_str(&resp, "location"),
+                    format!("https://{host}/{port}")
+                );
+                assert_eq!(header_str(&resp, "x-target"), port);
+            }
+        });
+    }
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn test_post_hook_point_adds_header() {
     let mock_server_mgr = Arc::new(ServerManager::new());

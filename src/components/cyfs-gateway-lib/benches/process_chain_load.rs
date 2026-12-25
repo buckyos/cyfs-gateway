@@ -1,6 +1,13 @@
-//! Closed-loop service times without allocator instrumentation or network I/O.
+//! Closed-loop service times without allocator instrumentation.
+//! Default: Tokio task load. --threads: dedicated workers and HTTP handlers.
+//! --scale extends --threads to 1/2/4/8/16. --loopback opts into local sockets.
+#[path = "support/http1.rs"]
+mod http1;
+#[path = "support/requests.rs"]
+mod requests;
 mod support;
 
+use cyfs_gateway_lib::{HttpServer, ServerManager};
 use cyfs_process_chain::ProcessChainLibExecutor;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -42,7 +49,11 @@ async fn measure(name: &str, exec: Arc<ProcessChainLibExecutor>, workers: usize,
         last = last.max(end);
         samples.extend(part);
     }
-    let rate = samples.len() as f64 / last.duration_since(begin).as_secs_f64();
+    report(name, workers, samples, last.duration_since(begin));
+}
+
+fn report(name: &str, workers: usize, mut samples: Vec<u64>, elapsed: std::time::Duration) {
+    let rate = samples.len() as f64 / elapsed.as_secs_f64();
     samples.sort_unstable();
     let percentile = |n: usize| samples[(samples.len() * n).div_ceil(100) - 1];
     println!(
@@ -53,13 +64,118 @@ async fn measure(name: &str, exec: Arc<ProcessChainLibExecutor>, workers: usize,
     );
 }
 
+// Use one current-thread runtime per OS thread for a second view of
+// cross-core contention, independent of Tokio's multi-thread scheduler.
+fn threads<T>(name: &str, workers: usize, runs: usize, run: impl AsyncFn() -> T + Sync) {
+    let gate = Barrier::new(workers);
+    let mut samples = Vec::with_capacity(workers * runs);
+    let elapsed = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            let mut part = Vec::with_capacity(runs);
+                            for _ in 0..128 {
+                                drop(black_box(run().await));
+                            }
+                            tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait())
+                                .await
+                                .expect("worker failed to warm up");
+                            let begin = Instant::now();
+                            for _ in 0..runs {
+                                let now = Instant::now();
+                                drop(black_box(run().await));
+                                part.push(now.elapsed().as_nanos() as u64);
+                            }
+                            (begin, Instant::now(), part)
+                        })
+                })
+            })
+            .collect();
+        let (first, last) = tasks
+            .into_iter()
+            .map(|task| {
+                let (begin, end, mut part) = task.join().unwrap();
+                samples.append(&mut part);
+                (begin, end)
+            })
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+            .unwrap();
+        last.duration_since(first)
+    });
+    report(name, workers, samples, elapsed);
+}
+
+async fn run_threads(smoke: bool, scale: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let env = support::environment(&dir).await;
+    let manager = Arc::new(ServerManager::new());
+    let workers: &[usize] = if scale { &[1, 2, 4, 8, 16] } else { &[1, 4] };
+    for (name, script) in [("forward", support::SINGLE), ("route", support::ROUTE)] {
+        let exec = support::link(&env, script, support::DECISION).await;
+        for &n in workers {
+            threads(
+                &format!("thread_{name}"),
+                n,
+                if smoke { 32 } else { 40_000 },
+                async || exec.fork().execute_lib().await.unwrap(),
+            );
+        }
+    }
+    let base = support::link(&env, requests::FIXED, "redirect https://example.com/path").await;
+    let runs = if smoke { 16 } else { 8_000 };
+    threads("http_request", 1, runs, async || requests::request());
+    threads("http_map", 1, runs, async || {
+        requests::setup(&base, false).await
+    });
+    threads("http_register", 1, runs, async || {
+        requests::setup(&base, true).await
+    });
+    for (name, script, post) in [
+        ("http_return", requests::FIXED, false),
+        ("http_route", requests::ROUTE, false),
+        ("http_pre_post", requests::ROUTE, true),
+    ] {
+        let server = requests::checked_handler(&manager, script, post).await;
+        for &n in workers {
+            threads(name, n, runs, async || {
+                server
+                    .serve_request(requests::request(), requests::info())
+                    .await
+                    .unwrap()
+            });
+        }
+    }
+}
+
 fn main() {
     log::set_max_level(log::LevelFilter::Off);
-    let runs = if std::env::args().any(|s| s == "--test") {
-        32
-    } else {
-        50_000
-    };
+    let flag = |name| std::env::args().any(|s| s == name);
+    let smoke = flag("--test");
+    println!("case,workers,requests,requests_per_sec,p50_ns,p99_ns");
+    if flag("--threads") || flag("--scale") || flag("--loopback") || smoke {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                if flag("--threads") || flag("--scale") || smoke {
+                    run_threads(smoke, flag("--scale")).await;
+                    http1::measure(smoke, false).await;
+                }
+                if flag("--loopback") {
+                    http1::measure(smoke, true).await;
+                }
+            });
+        if !smoke {
+            return;
+        }
+    }
+    let runs = if smoke { 32 } else { 50_000 };
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -68,7 +184,6 @@ fn main() {
         .block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let env = support::environment(&dir).await;
-            println!("case,workers,requests,requests_per_sec,p50_ns,p99_ns");
             for (name, script) in [("forward", support::SINGLE), ("route", support::ROUTE)] {
                 let exec = Arc::new(support::link(&env, script, support::DECISION).await);
                 for workers in [1, 4] {

@@ -1224,6 +1224,82 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn request_aliases_follow_the_live_request_until_environment_drop() -> Result<(), String>
+    {
+        use cyfs_process_chain::{Env, EnvLevel};
+
+        let map = HttpRequestHeaderMap::new(test_request(&[
+            ("host", "one.example"),
+            ("content-length", "0"),
+            ("content-type", "text/plain"),
+            ("user-agent", "test-client"),
+        ]));
+        let env = Arc::new(Env::new(EnvLevel::Global, None));
+        map.register_visitors(&env).await?;
+        for (id, expected) in [
+            ("REQ_host", "one.example"),
+            ("REQ_method", "GET"),
+            ("REQ_content_length", "0"),
+            ("REQ_content_type", "text/plain"),
+            ("REQ_user_agent", "test-client"),
+        ] {
+            assert_eq!(env.get(id).await?.unwrap().as_str(), Some(expected));
+            assert_eq!(
+                env.set(id, CollectionValue::String("bad".into()))
+                    .await
+                    .unwrap_err(),
+                format!("Cannot set read-only variable '{id}'")
+            );
+        }
+        let Some(CollectionValue::Map(req)) = env.get("REQ").await? else {
+            panic!("missing REQ map");
+        };
+        req.insert("host", CollectionValue::String("two.example".into()))
+            .await?;
+        assert_eq!(
+            env.get("REQ_host").await?.unwrap().as_str(),
+            Some("two.example")
+        );
+        let old = env
+            .set("REQ_url", CollectionValue::String("/new?q=1".into()))
+            .await?;
+        assert_eq!(old.unwrap().as_str(), Some("/test"));
+        assert_eq!(req.get("path").await?.unwrap().as_str(), Some("/new"));
+        assert_eq!(
+            env.get("REQ_url").await?.unwrap().as_str(),
+            Some("/new?q=1")
+        );
+        drop(req);
+        drop(env);
+        let req = map.into_request()?;
+        assert_eq!(req.headers()["host"], "two.example");
+        assert_eq!(req.uri(), "/new?q=1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_aliases_preserve_existing_variables_and_missing_errors() -> Result<(), String>
+    {
+        use cyfs_process_chain::{Env, EnvLevel};
+
+        let env = Arc::new(Env::new(EnvLevel::Global, None));
+        env.create("REQ_host", CollectionValue::String("preset".into()))
+            .await?;
+        let map = HttpRequestHeaderMap::new(test_request(&[]));
+        map.register_visitors(&env).await?;
+        assert_eq!(env.get("REQ_host").await?.unwrap().as_str(), Some("preset"));
+        for id in ["REQ_content_type", "REQ_content_length", "REQ_user_agent"] {
+            assert_eq!(
+                env.get(id).await.unwrap_err(),
+                format!("Variable '{id}' not found in visitor collection")
+            );
+        }
+        drop(env);
+        map.into_request()?;
+        Ok(())
+    }
+
     #[test]
     fn test_request_source_info_from_stream_info() {
         let info = StreamInfo::with_addrs(
