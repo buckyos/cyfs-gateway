@@ -1307,23 +1307,37 @@ async fn test_process_chain_http_server_concurrent_pre_and_post_isolation() {
             "- id: main\n  priority: 1\n  blocks:\n    - id: entry\n      block: |\n        {script}\n"
         )).unwrap()
     };
-    let server = ProcessChainHttpServer::builder()
-        .id("concurrent")
-        .version("HTTP/1.1")
-        .hook_point(chains(
-            r#"return --from lib "redirect https://${REQ_host}/${REQ_target_port}";"#,
-        ))
-        .post_hook_point(chains("map-add RESP x-target $REQ_target_port;"))
-        .tunnel_manager(TunnelManager::new())
-        .server_mgr(Arc::downgrade(&manager))
-        .build()
-        .await
-        .unwrap();
-    let server = Arc::new(server);
+    let install = async |generation: &str| {
+        let server = ProcessChainHttpServer::builder()
+            .id("concurrent")
+            .version("HTTP/1.1")
+            .hook_point(chains(&format!(
+                r#"return --from lib "redirect https://${{REQ_host}}/{generation}/${{REQ_target_port}}";"#
+            )))
+            .post_hook_point(chains(&format!(
+                r#"map-add RESP x-target "{generation}-${{REQ_target_port}}";"#
+            )))
+            .tunnel_manager(TunnelManager::new())
+            .server_mgr(Arc::downgrade(&manager))
+            .build()
+            .await
+            .unwrap();
+        manager.replace_server(Server::Http(Arc::new(server)));
+        manager.get_http_server("concurrent").unwrap()
+    };
+    // Requests that already hold the old server must keep both old hooks.
+    let old = install("old").await;
+    let current = install("new").await;
+    let retired = Arc::downgrade(&old);
     let start = Arc::new(tokio::sync::Barrier::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     for i in 0..16 {
-        let (server, start) = (server.clone(), start.clone());
+        let (server, generation) = if i % 2 == 0 {
+            (old.clone(), "old")
+        } else {
+            (current.clone(), "new")
+        };
+        let start = start.clone();
         tasks.spawn(async move {
             start.wait().await;
             for j in 0..8 {
@@ -1339,15 +1353,17 @@ async fn test_process_chain_http_server_concurrent_pre_and_post_isolation() {
                 assert_eq!(resp.status(), StatusCode::FOUND);
                 assert_eq!(
                     header_str(&resp, "location"),
-                    format!("https://{host}/{port}")
+                    format!("https://{host}/{generation}/{port}")
                 );
-                assert_eq!(header_str(&resp, "x-target"), port);
+                assert_eq!(header_str(&resp, "x-target"), format!("{generation}-{port}"));
             }
         });
     }
+    drop(old);
     while let Some(task) = tasks.join_next().await {
         task.unwrap();
     }
+    assert!(retired.upgrade().is_none());
 }
 
 #[tokio::test]

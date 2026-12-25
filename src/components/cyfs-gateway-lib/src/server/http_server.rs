@@ -641,8 +641,10 @@ pub struct ProcessChainHttpServer {
     version: http::Version,
     h3_port: Option<u16>,
     server_mgr: ServerManagerWeakRef,
-    executor: Arc<Mutex<ProcessChainLibExecutor>>,
-    post_executor: Option<Arc<Mutex<ProcessChainLibExecutor>>>,
+    // The server owns the linked templates. Each request forks its own
+    // execution state, including a separate environment for the post hook.
+    executor: ProcessChainLibExecutor,
+    post_executor: Option<ProcessChainLibExecutor>,
     tunnel_manager: TunnelManager,
     compression: HttpCompressionSettings,
     trusted_upstreams: Vec<TrustedUpstreamMatcher>,
@@ -1127,7 +1129,7 @@ impl ProcessChainHttpServer {
             )
             .await
             .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;
-            Some(Arc::new(Mutex::new(post_executor)))
+            Some(post_executor)
         } else {
             None
         };
@@ -1137,7 +1139,7 @@ impl ProcessChainHttpServer {
             version,
             h3_port: builder.h3_port,
             server_mgr,
-            executor: Arc::new(Mutex::new(executor)),
+            executor,
             post_executor,
             tunnel_manager: builder.tunnel_manager.unwrap(),
             compression: builder.compression,
@@ -2398,7 +2400,7 @@ impl ProcessChainHttpServer {
         sources: Option<&RequestSourceInfo>,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         let post_executor = match &self.post_executor {
-            Some(executor) => executor.lock().unwrap().fork(),
+            Some(executor) => executor.fork(),
             None => return Ok(resp),
         };
 
@@ -2661,7 +2663,7 @@ impl ProcessChainHttpServer {
         );
 
         let mut process_chain_vars = HttpRequestProcessChainVars::default();
-        let executor = { self.executor.lock().unwrap().fork() };
+        let executor = self.executor.fork();
 
         let global_env = executor.global_env();
         process_chain_vars.req_remote_ip = sources.source_ip.clone();
