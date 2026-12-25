@@ -6,7 +6,7 @@ use crate::js::AsyncJavaScriptCommandExecutor;
 use crate::pipe::CommandPipe;
 use crate::pipe::SharedMemoryPipe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 // Options for linking a hook point
 #[derive(Default)]
@@ -27,7 +27,7 @@ pub struct HookPointEnv {
     hook_point_env: EnvRef,
     pipe: SharedMemoryPipe,
     parser_context: ParserContextRef,
-    execution_policy: Arc<RwLock<ExecutionPolicy>>,
+    execution_policy: AtomicExecutionPolicy,
 
     // Each hook point env has its own JavaScript command executor, which is used to execute JavaScript commands in the hook point
     // This allows the hook point to execute JavaScript commands independently in its own thread
@@ -60,7 +60,6 @@ impl HookPointEnv {
         let hook_point_env = Arc::new(Env::new(EnvLevel::Global, None));
         let parser_context = ParserContext::new();
         let js_command_executor = AsyncJavaScriptCommandExecutor::new();
-        let execution_policy = Arc::new(RwLock::new(ExecutionPolicy::default()));
 
         Self {
             id: id.into(),
@@ -68,7 +67,7 @@ impl HookPointEnv {
             hook_point_env,
             pipe,
             parser_context: Arc::new(parser_context),
-            execution_policy,
+            execution_policy: AtomicExecutionPolicy::default(),
             js_command_executor,
         }
     }
@@ -94,24 +93,21 @@ impl HookPointEnv {
     }
 
     pub fn execution_policy(&self) -> ExecutionPolicy {
-        *self.execution_policy.read().unwrap()
+        self.execution_policy.load()
     }
 
     pub fn set_execution_policy(&self, policy: ExecutionPolicy) {
-        let mut guard = self.execution_policy.write().unwrap();
-        *guard = policy;
+        self.execution_policy.update(|current| *current = policy);
     }
 
     pub fn set_missing_var_policy(&self, policy: MissingVarPolicy) {
-        let mut current = self.execution_policy();
-        current.missing_var = policy;
-        self.set_execution_policy(current);
+        self.execution_policy
+            .update(|current| current.missing_var = policy);
     }
 
     pub fn set_coercion_policy(&self, policy: CoercionPolicy) {
-        let mut current = self.execution_policy();
-        current.coercion = policy;
-        self.set_execution_policy(current);
+        self.execution_policy
+            .update(|current| current.coercion = policy);
     }
 
     pub fn register_external_command(

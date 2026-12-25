@@ -4,6 +4,7 @@ use super::env::{Env, EnvLevel, EnvRef};
 use super::external::EnvExternalRef;
 use crate::collection::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 enum PathCollection {
@@ -204,6 +205,79 @@ impl Default for ExecutionPolicy {
     }
 }
 
+// Keep both fields in a single snapshot, including when another thread changes
+// only one field. The encoding is private and independent of enum discriminants.
+pub(crate) struct AtomicExecutionPolicy(AtomicU8);
+
+impl Default for AtomicExecutionPolicy {
+    fn default() -> Self {
+        Self(AtomicU8::new(Self::encode(ExecutionPolicy::default())))
+    }
+}
+
+impl AtomicExecutionPolicy {
+    const STRICT_MISSING: u8 = 0b100;
+    const COERCION_MASK: u8 = 0b011;
+
+    fn encode(policy: ExecutionPolicy) -> u8 {
+        let missing = match policy.missing_var {
+            MissingVarPolicy::Lenient => 0,
+            MissingVarPolicy::Strict => Self::STRICT_MISSING,
+        };
+        let coercion = match policy.coercion {
+            CoercionPolicy::Legacy => 0,
+            CoercionPolicy::Warn => 1,
+            CoercionPolicy::Strict => 2,
+        };
+        missing | coercion
+    }
+
+    fn decode(bits: u8) -> ExecutionPolicy {
+        ExecutionPolicy {
+            missing_var: if bits & Self::STRICT_MISSING != 0 {
+                MissingVarPolicy::Strict
+            } else {
+                MissingVarPolicy::Lenient
+            },
+            coercion: match bits & Self::COERCION_MASK {
+                0 => CoercionPolicy::Legacy,
+                1 => CoercionPolicy::Warn,
+                2 => CoercionPolicy::Strict,
+                _ => unreachable!("invalid coercion policy"),
+            },
+        }
+    }
+
+    pub(crate) fn load(&self) -> ExecutionPolicy {
+        Self::decode(self.0.load(Ordering::Acquire))
+    }
+
+    // Reapply the edit on contention. Return only the committed change so a
+    // retry never duplicates logging. Most forks already have the default.
+    pub(crate) fn update(
+        &self,
+        edit: impl Fn(&mut ExecutionPolicy),
+    ) -> Option<(ExecutionPolicy, ExecutionPolicy)> {
+        let mut bits = self.0.load(Ordering::Acquire);
+        loop {
+            let old = Self::decode(bits);
+            let mut new = old;
+            edit(&mut new);
+            let next = Self::encode(new);
+            if bits == next {
+                return None;
+            }
+            match self
+                .0
+                .compare_exchange_weak(bits, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some((old, new)),
+                Err(actual) => bits = actual,
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EnvManager {
     global: EnvRef,
@@ -217,7 +291,7 @@ pub struct EnvManager {
 struct ScopeState {
     block: OnceLock<EnvRef>,
     var_level_tracker: RwLock<HashMap<String, EnvLevel>>,
-    policy: RwLock<ExecutionPolicy>,
+    policy: AtomicExecutionPolicy,
 }
 
 impl EnvManager {
@@ -255,20 +329,22 @@ impl EnvManager {
     }
 
     pub fn policy(&self) -> ExecutionPolicy {
-        *self.scope.policy.read().unwrap()
+        self.scope.policy.load()
     }
 
-    pub fn set_policy(&self, policy: ExecutionPolicy) {
-        let mut guard = self.scope.policy.write().unwrap();
-        if *guard != policy {
+    fn update_policy(&self, edit: impl Fn(&mut ExecutionPolicy)) {
+        if let Some((old, new)) = self.scope.policy.update(edit) {
             log!(
                 self.get_log_level(),
                 "Execution policy changed from '{:?}' to '{:?}'",
-                *guard,
-                policy
+                old,
+                new
             );
-            *guard = policy;
         }
+    }
+
+    pub fn set_policy(&self, policy: ExecutionPolicy) {
+        self.update_policy(|current| *current = policy);
     }
 
     pub fn missing_var_policy(&self) -> MissingVarPolicy {
@@ -276,11 +352,7 @@ impl EnvManager {
     }
 
     pub fn set_missing_var_policy(&self, policy: MissingVarPolicy) {
-        let mut current = self.policy();
-        if current.missing_var != policy {
-            current.missing_var = policy;
-            self.set_policy(current);
-        }
+        self.update_policy(|current| current.missing_var = policy);
     }
 
     pub fn coercion_policy(&self) -> CoercionPolicy {
@@ -288,11 +360,7 @@ impl EnvManager {
     }
 
     pub fn set_coercion_policy(&self, policy: CoercionPolicy) {
-        let mut current = self.policy();
-        if current.coercion != policy {
-            current.coercion = policy;
-            self.set_policy(current);
-        }
+        self.update_policy(|current| current.coercion = policy);
     }
 
     pub fn create_chain_env(&self) -> EnvRef {
@@ -967,6 +1035,38 @@ mod tests {
         CollectionValue, ListCollection, MapCollection, MemoryListCollection, MemoryMapCollection,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn policy_retry_preserves_the_intervening_update() {
+        use super::{AtomicExecutionPolicy, CoercionPolicy, ExecutionPolicy, MissingVarPolicy};
+        use std::cell::Cell;
+
+        let policy = AtomicExecutionPolicy::default();
+        let initial = ExecutionPolicy::default();
+        assert_eq!(policy.update(|p| *p = initial), None);
+        let intervening = ExecutionPolicy {
+            coercion: CoercionPolicy::Warn,
+            ..initial
+        };
+        let expected = ExecutionPolicy {
+            missing_var: MissingVarPolicy::Strict,
+            ..intervening
+        };
+        // Force a competing write between the load and the first CAS without
+        // depending on how the OS schedules the concurrent setter tests.
+        let first = Cell::new(true);
+        let change = policy.update(|p| {
+            if first.replace(false) {
+                assert_eq!(
+                    policy.update(|p| *p = intervening),
+                    Some((initial, intervening))
+                );
+            }
+            p.missing_var = MissingVarPolicy::Strict;
+        });
+        assert_eq!(change, Some((intervening, expected)));
+        assert_eq!(policy.load(), expected);
+    }
 
     #[test]
     fn test_parse_var_dynamic_segments() {
