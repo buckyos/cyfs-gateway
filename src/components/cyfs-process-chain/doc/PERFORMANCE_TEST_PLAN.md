@@ -741,6 +741,22 @@ cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections 
 - 对每个关键档位追加一次 `--no-handler-timing`，去掉请求标识和服务端计时包装。此时 `handler_timing=0`，处理器、入口、响应三段及网关线程集中度留空，客户端计时及回环响应验证仍保留。不要混合两个模式的样本。
 - 默认以最老未完成请求年龄 1 ms 为积压起点，降至 0.5 ms 计为恢复。分别记录逐连接峰值到恢复的 p90、全局降速到恢复的 `cooldown_ns`、窗口结束时未恢复数及停压后排空时间 `drain_ns`。未恢复样本的时长留空。跨轮同时检查恢复比例和时长。用相同总并发上限、相同到达计划交替测试两个版本。见[长连接实测和原型评估](../../../../doc/process_chain_http_connections.md)。
 
+### 15.7 调度隔离和角色对照
+
+```bash
+cd src
+cargo test --locked --release -p cyfs-gateway-lib --test process_chain_http_connections -- --test-threads=1
+for mode in free producer group worker
+do
+    cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --protocol h2 --connections 2 --streams 8 --workers 4 --clients 3 --affinity "$mode" --runs 49152 --rate 40000 --burst-rate 115000 --no-handler-timing
+done
+cargo bench --locked -p cyfs-gateway-lib --bench process_chain_http_connections -- --protocol h1 --connections 16 --workers 4 --clients 2 --affinity worker --cpu-order 2,3,4,5,6,7,0 --runs 49152 --rate 60000 --burst-rate 165000 --no-handler-timing
+```
+
+- 默认 `free` 沿用启动进程的 CPU 范围。Linux 可用 `producer` 单独隔离发压线程，两个工作池共享其余选中 CPU。`group` 进一步把网关与客户端分开，`worker` 还把每条工作线程固定在一个 CPU 上。可用 `--cpu-order` 按网关、客户端、发压线程的顺序指定互不重复且允许的 CPU 编号，缺省从当前允许范围依次选取。需要工作线程总数加一个 CPU，示例使用 8 个可用 CPU。这里控制的是亲和性，其他进程仍可占用这些 CPU。
+- 先对照相同到达计划、连接数和并发上限下的总 p99.9、`roundtrip_p999_ns`（提交至收到并校验响应）、实际完成速率与降速恢复率。按角色比较 CPU 时间、可运行等待及 Tokio 忙碌时间和停放次数。缺失字段留空。若需检查 I/O 调度，可单独改变 `--gateway-interval` 或 `--client-interval`，对应各自 Tokio 运行时的 `event_interval`，默认沿用 Tokio 设置。
+- 上述命令只演示单次运行。正式复测请交替顺序、轮换 CPU 归属，在不同的客户端和网关线程预算下复核。分段打点与 perf 采样另跑。详见[调度隔离与积压恢复研究](../../../../doc/process_chain_http_isolation.md)。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：

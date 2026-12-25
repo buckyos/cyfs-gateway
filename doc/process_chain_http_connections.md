@@ -2,6 +2,8 @@
 
 2026-12-25，`codex/process-chain-perf` 的 `056f1dfe` 和 `53acb42f`。承接[进程内积压和共享执行计划研究](process_chain_http_backlog.md)。P3.5.1 增加[基准](../src/components/cyfs-gateway-lib/benches/process_chain_http_connections.rs)和[测试](../src/components/cyfs-gateway-lib/tests/process_chain_http_connections.rs)。P3.5.2 仅在隔离副本试验常量库借用，性能分支的解释器、网关运行逻辑均未修改。
 
+后续的[分核、客户端容量、Tokio 调度与硬件计数对照](process_chain_http_isolation.md)沿用本轮连接与恢复定义。
+
 ## 主要结论
 
 1. **保留 P3.5.1 的两个测量模式。** 看容量和端到端延迟时用 `--no-handler-timing` 复核。定位积压时用默认分段模式。持续过载时固定路由尾部总耗时的 99% 以上发生在提交前的客户端队列阶段。这部分会受协议并发名额、连接归属、服务速度和两端调度共同影响。
