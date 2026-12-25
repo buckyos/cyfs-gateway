@@ -5,12 +5,12 @@ use buckyos_kit::AsyncStream;
 use clap::Command;
 use cyfs_process_chain::{
     CollectionValue, CommandArgs, CommandHelpType, CommandResult, Context, ExternalCommand,
-    MapCollectionRef, MemoryMapCollection, PrefixedStream, command_help,
+    MapCollectionRef, MemoryMapCollection, PrefixedStream, ProbeStatus, command_help, read_probe,
 };
-use tokio::io::AsyncReadExt;
+
+use crate::stack::ProxyProbeResult;
 
 const CMD_PROXY_PROTOCOL_PROBE_NAME: &str = "proxy-protocol-probe";
-const MAX_READ_SIZE: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 enum ProxyVersion {
@@ -38,21 +38,14 @@ struct ProxyProtocolProbe;
 
 impl ProxyProtocolProbe {
     async fn process_stream(mut stream: Box<dyn AsyncStream>) -> Result<ProbeResult, String> {
-        let mut buffer = vec![0u8; MAX_READ_SIZE];
-        let bytes_read = stream.read(&mut buffer).await.map_err(|e| {
-            let msg = format!("Failed to read from stream: {}", e);
-            error!("{}", msg);
-            msg
-        })?;
-
-        if bytes_read == 0 {
-            let msg = "No data read from stream".to_string();
-            error!("{}", msg);
-            return Err(msg);
-        }
-
-        let data = &buffer[..bytes_read];
-        let parsed = parse_proxy_protocol(data);
+        let (data, parsed) = read_probe(&mut stream, |data| match parse_proxy_protocol(data) {
+            Some(parsed) => ProbeStatus::Found(parsed),
+            None => match crate::stack::parse_proxy_protocol(data) {
+                ProxyProbeResult::NeedMore => ProbeStatus::Partial,
+                _ => ProbeStatus::NoMatch,
+            },
+        })
+        .await?;
 
         let (consumed, version, source_addr, dest_addr) = match parsed {
             Some((consumed, version, source_addr, dest_addr)) => {
@@ -197,7 +190,8 @@ impl ProxyProtocolProbeCommand {
 Detect whether an incoming stream starts with PROXY protocol header.
 
 Behavior:
-  - Reads a small prefix from $REQ.incoming_stream
+  - Reads a small prefix from $REQ.incoming_stream, waiting up to 10 seconds for
+    a header that has only partly arrived
   - Detects PROXY protocol v1/v2
   - Removes the PROXY header bytes from stream for downstream processing
   - Writes probe result to $REQ.ext:
@@ -328,5 +322,40 @@ impl ExternalCommand for ProxyProtocolProbeCommand {
         }
 
         Ok(CommandResult::success_with_string(version.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stack::encode_proxy_v2_header;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn test_header_split_across_reads() {
+        let source: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let dest: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let v1 = b"PROXY TCP4 192.0.2.1 198.51.100.1 4000 443\r\n".to_vec();
+        for header in [v1, encode_proxy_v2_header(source, dest)] {
+            for split in 1..header.len() {
+                let (mut client, server) = tokio::io::duplex(1024);
+                let probe = ProxyProtocolProbe::process_stream(Box::new(server));
+                let send = async {
+                    client.write_all(&header[..split]).await.unwrap();
+                    // Let the probe consume the first part on its own.
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    client.write_all(&header[split..]).await.unwrap();
+                    client.write_all(b"payload").await.unwrap();
+                    client.shutdown().await.unwrap();
+                };
+                let (result, ()) = tokio::join!(probe, send);
+                let mut result = result.unwrap();
+                assert_eq!(result.source_addr, Some(source), "split {split}");
+                assert_eq!(result.dest_addr, Some(dest));
+                let mut rest = Vec::new();
+                result.stream.read_to_end(&mut rest).await.unwrap();
+                assert_eq!(rest, b"payload");
+            }
+        }
     }
 }

@@ -2548,6 +2548,7 @@ EXAMPLES:
 
 行为:
   - 该命令会读取传入流的起始内容，判断其中是否包含有效的 HTTP 请求。
+  - 请求头被拆成多个 TCP 段时，会一直读到请求头结束，最多 16 KB；余下部分 10 秒内没有到达，则按无效请求处理。
   - 如果请求有效，会提取以下信息并写回环境：
       $REQ.dest_host        ← `Host:` 头中的主机名
       $REQ.app_protocol     ← "http"
@@ -2585,6 +2586,7 @@ EXAMPLES:
 
 行为:
   - 该命令会检查传入流的起始内容，判断其是否为有效的 HTTPS 连接。
+  - ClientHello 被拆成多个 TCP 段时，会一直读到找到 SNI 或 TLS 记录结束；余下部分 10 秒内没有到达，则按没有 SNI 处理。
   - 如果连接是 HTTPS 且包含有效的 SNI 字段，则会提取主机名并更新环境：
       $REQ.dest_host     ← 提取到的主机名
       $REQ.app_protocol  ← "https"

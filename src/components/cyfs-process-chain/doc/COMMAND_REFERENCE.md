@@ -2564,6 +2564,8 @@ Usage:
 
 Behavior:
   - This command reads the beginning of an incoming stream to determine whether it contains a valid HTTP request.
+  - A request head split across TCP segments is read to its end, up to 16 KB. If the rest does not
+    arrive within 10 seconds, the request is treated as invalid.
   - If valid, it extracts the following information and updates the environment:
       $REQ.dest_host        ← Host from the `Host:` header
       $REQ.app_protocol     ← "http"
@@ -2602,6 +2604,8 @@ Usage:
 Behavior:
   - This command inspects the beginning of an incoming stream to determine whether
     it is a valid HTTPS connection.
+  - A ClientHello split across TCP segments is read until the SNI is found or the
+    TLS record ends. If the rest does not arrive within 10 seconds, no SNI is found.
   - If the connection is HTTPS and contains a valid SNI field, the SNI hostname will
     be extracted and used to update the environment as follows:
       $REQ.dest_host     ← extracted hostname
