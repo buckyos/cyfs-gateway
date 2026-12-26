@@ -67,6 +67,10 @@ pub async fn phases(case: &str, n: usize, guest: &str) -> Value {
             }};
         }
         assert_eq!(benchmark::decode(&reply).unwrap(), want);
+        // A wakeup after spawn_blocking can move this task to another thread.
+        // Keep all synchronous probes on one allocator/thread before offloading.
+        let owner = std::thread::current().id();
+        sample!("clock", black_box(1));
         sample!(
             "encode",
             benchmark::encode(black_box(&args), 65536).unwrap()
@@ -77,15 +81,16 @@ pub async fn phases(case: &str, n: usize, guest: &str) -> Value {
             benchmark::instantiate(black_box(&module)).unwrap()
         );
         sample!(
+            "inline",
+            assert_eq!(inline.invoke(args.clone()).await.unwrap(), want)
+        );
+        assert_eq!(std::thread::current().id(), owner);
+        sample!(
             "offload",
             tokio::time::timeout(Duration::from_secs(1), spawn_blocking(|| black_box(1)))
                 .await
                 .unwrap()
                 .unwrap()
-        );
-        sample!(
-            "inline",
-            assert_eq!(inline.invoke(args.clone()).await.unwrap(), want)
         );
         sample!(
             "worker",

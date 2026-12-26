@@ -87,10 +87,11 @@ def main():
                     result = invoke(exe, "phases", case, opts.micro, guest)
                     record(dict(type="phases", round=i+1, variant=kind, **result))
             print(f"Round {i+1}/{opts.rounds} finished after {time.monotonic()-start:.1f}s", flush=True)
-        for kind, guest in guests.items():
-            result = invoke(exe, "stress", guest, opts.stress)
-            record(dict(type="stress", variant=kind, **result))
-            print(f"{kind} stress completed", flush=True)
+        for i in range(opts.rounds):
+            for kind in (["default", "small"] if i % 2 == 0 else ["small", "default"]):
+                result = invoke(exe, "stress", guests[kind], opts.stress)
+                record(dict(type="stress", round=i+1, variant=kind, **result))
+            print(f"Stress {i+1}/{opts.rounds} completed", flush=True)
 
 
 if __name__ == "__main__":
