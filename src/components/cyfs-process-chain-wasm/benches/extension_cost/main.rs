@@ -92,9 +92,24 @@ fn main() {
                 .await
             }
             #[cfg(feature = "bench-internals")]
-            "phases" => wasm::phases(&args[1], args[2].parse().unwrap(), &args[3]).await,
+            "phases" => {
+                wasm::phases(
+                    &args[1],
+                    args[2].parse().unwrap(),
+                    &args[3],
+                    args.get(4).map(String::as_str),
+                )
+                .await
+            }
             #[cfg(feature = "bench-internals")]
-            "stress" => wasm::stress(&args[1], args[2].parse().unwrap()).await,
+            "stress" => {
+                wasm::stress(
+                    &args[1],
+                    args[2].parse().unwrap(),
+                    args.get(3).map(String::as_str),
+                )
+                .await
+            }
             other => panic!("unknown mode {other}"),
         }
     });

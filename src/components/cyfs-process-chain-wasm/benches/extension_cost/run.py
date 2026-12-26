@@ -16,6 +16,7 @@ import build
 
 
 CASES = ["short", "rules", "long"]
+WORKERS = ["wasm-worker", "wasm-dedicated-2", "wasm-dedicated-4"]
 SEED = 20261226
 
 
@@ -36,7 +37,10 @@ def invoke(exe, *args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--ref", help="trusted local git revision for the optional control")
+    comparison = p.add_mutually_exclusive_group()
+    comparison.add_argument("--ref", help="trusted local git revision for the optional control")
+    comparison.add_argument("--workers", action="store_true",
+                            help="compare Tokio and fixed-size Wasm pools with 4 shared permits")
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--count", type=int, default=16384)
     p.add_argument("--micro", type=int, default=4096)
@@ -49,11 +53,16 @@ def main():
     guests = {"default": build.guest(), "small": build.guest(small=True)}
     exe = build.primary()
     ref_id, reference = build.baseline(opts.ref) if opts.ref else (None, None)
-    targets = [("current", exe, "dsl"), ("current", exe, "js")]
+    targets = [] if opts.workers else [("current", exe, "dsl"), ("current", exe, "js")]
     if reference:
         targets += [("ref", reference, name) for name in ("dsl", "js")]
+    modes = WORKERS if opts.workers else ("wasm-inline", "wasm-worker")
     for kind in guests:
-        targets += [(kind, exe, name) for name in ("wasm-inline", "wasm-worker")]
+        targets += [(kind, exe, name) for name in modes]
+    probes = [(kind, guest, []) for kind, guest in guests.items()]
+    if opts.workers:
+        probes = [(f"{kind}/{mode}", guest, [mode])
+                  for kind, guest in guests.items() for mode in WORKERS]
     matrix = [(kind, binary, backend, case, lanes) for kind, binary, backend in targets
               for case in CASES for lanes in (1, 4)]
     rng = random.Random(SEED)
@@ -69,7 +78,7 @@ def main():
         "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(),
         "packages": versions(), "guest_bytes": {k: v.stat().st_size for k, v in guests.items()},
         "rounds": opts.rounds, "count": opts.count, "micro": opts.micro, "stress": opts.stress,
-        "seed": SEED, "warmup_per_lane": 256
+        "seed": SEED, "warmup_per_lane": 256, "workers": WORKERS if opts.workers else None
     }
     with opts.out.open("x") as stream:
         def record(row):
@@ -82,14 +91,22 @@ def main():
                 guest = guests.get(kind, guests["default"])
                 result = invoke(binary, "chain", backend, case, lanes, opts.count, guest)
                 record(dict(type="chain", round=i+1, variant=kind, **result))
-            for kind, guest in guests.items():
-                for case in CASES:
-                    result = invoke(exe, "phases", case, opts.micro, guest)
+            if opts.workers:
+                rng.shuffle(probes)
+            initial_pages = {}
+            for kind, guest, extra in probes:
+                for case in (["short"] if opts.workers else CASES):
+                    result = invoke(exe, "phases", case, opts.micro, guest, *extra)
+                    initial_pages[guest] = result["initial_pages"]
                     record(dict(type="phases", round=i+1, variant=kind, **result))
+            if initial_pages[guests["small"]] >= initial_pages[guests["default"]]:
+                raise RuntimeError("compact.toml did not reduce initial memory, check RUSTFLAGS overrides")
             print(f"Round {i+1}/{opts.rounds} finished after {time.monotonic()-start:.1f}s", flush=True)
         for i in range(opts.rounds):
-            for kind in (["default", "small"] if i % 2 == 0 else ["small", "default"]):
-                result = invoke(exe, "stress", guests[kind], opts.stress)
+            if opts.workers:
+                rng.shuffle(probes)
+            for kind, guest, extra in (probes if i % 2 == 0 else reversed(probes)):
+                result = invoke(exe, "stress", guest, opts.stress, *extra)
                 record(dict(type="stress", round=i+1, variant=kind, **result))
             print(f"Stress {i+1}/{opts.rounds} completed", flush=True)
 

@@ -21,13 +21,14 @@ def summarize(path):
     meta, *rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
     groups, phases, stress = defaultdict(dict), defaultdict(dict), defaultdict(dict)
     assert meta["type"] == "environment"
+    workers = meta.get("workers")
     for r in rows:
         if r["type"] == "chain":
             key = r["case"], r["lanes"], r["variant"], r["backend"]
             assert r["hot"]["count"] == meta["count"] and r["round"] not in groups[key]
             groups[key][r["round"]] = metrics(r)
         elif r["type"] == "phases":
-            for name in ["clock", "instance", "encode", "decode", "offload", "inline", "worker"]:
+            for name in ["clock", "instance", "encode", "decode", "dispatch" if workers else "offload", "inline", "worker"]:
                 key = r["case"], r["variant"], name
                 assert r[name]["count"] == meta["micro"] and r["round"] not in phases[key]
                 phases[key][r["round"]] = [r[name]["latency"]["p50_us"], r[name]["latency"]["p99_us"]]
@@ -37,9 +38,18 @@ def summarize(path):
             assert r["burst"]["accepted"] + r["burst"]["rejected"] == r["burst"]["count"] == meta["stress"]
             assert r["state_checks"] == r["faults_per_kind"]*4 == meta["stress"] // 8
             assert len(r["snapshots"]) == 12 and r["recovery"]["count"] == 1024
+            if workers:
+                assert r["companion"]["count"] > 0
             stress[r["variant"]][r["round"]] = r
-    assert set(stress) == {"default", "small"}
-    assert len(groups) == (48 if meta["ref"] else 36) and len(phases) == 42
+    stacks = {"default", "small"}
+    if workers:
+        assert set(stress) == {f"{stack}/{mode}" for mode in workers for stack in stacks}
+        assert set(groups) == {(case, lanes, stack, mode) for stack in stacks for mode in workers
+                               for case in ("short", "rules", "long") for lanes in (1, 4)}
+        assert len(phases) == 7 * len(stress)
+    else:
+        assert set(stress) == stacks
+        assert len(groups) == (48 if meta["ref"] else 36) and len(phases) == 42
     for group in [*groups.values(), *phases.values(), *stress.values()]:
         assert set(group) == set(range(1, meta["rounds"] + 1))
     return groups, phases, stress
@@ -59,7 +69,7 @@ def stress_summary(trials):
     rates = [sustained_rate(r) for r in rows]
     # All eight sustained batches have equal counts. Burst ops_s also counts
     # rejections, so report only admitted latency and the two totals there.
-    return {
+    summary = {
         "sustained_kops_s": median(rates),
         "min_kops_s": min(rates),
         "max_kops_s": max(rates),
@@ -71,6 +81,9 @@ def stress_summary(trials):
         "total_rejected": sum(r["burst"]["rejected"] for r in rows),
         "accepted_P99_us": median(r["burst"]["accepted_latency"]["p99_us"] for r in rows),
     }
+    if "companion" in next(iter(rows)):
+        summary["companion_P99_us"] = median(r["companion"]["latency"]["p99_us"] for r in rows)
+    return summary
 
 
 if __name__ == "__main__":
@@ -87,6 +100,6 @@ if __name__ == "__main__":
             print(kind, i, round(sustained_rate(r), 3), r["burst"]["accepted"], r["burst"]["rejected"],
                   r["state_checks"], r["recovery"]["count"], sep="\t")
     summaries = {kind: stress_summary(trials) for kind, trials in stress.items()}
-    print("stack", *summaries["default"], sep="\t")
+    print("stack", *next(iter(summaries.values())), sep="\t")
     for kind, result in summaries.items():
         print(kind, *(round(v, 3) for v in result.values()), sep="\t")

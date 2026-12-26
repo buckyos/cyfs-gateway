@@ -11,6 +11,16 @@ use wasmparser::{Parser, Payload};
 
 use super::{Clock, latency, memory, workload};
 
+pub fn runtime(backend: &str) -> WasmRuntime {
+    match backend {
+        "wasm-inline" | "wasm-worker" => WasmRuntime::new(4),
+        "wasm-dedicated-2" => WasmRuntime::with_dedicated_workers(4, 2),
+        "wasm-dedicated-4" => WasmRuntime::with_dedicated_workers(4, 4),
+        _ => panic!("unknown Wasm backend {backend}"),
+    }
+    .unwrap()
+}
+
 fn args(case: &str) -> Vec<V> {
     let (host, path, _) = workload::cases(case).remove(0);
     vec![V::String(host.into()), V::String(path)]
@@ -18,7 +28,7 @@ fn args(case: &str) -> Vec<V> {
 
 // Independent paired probes, not an additive profile. Measure from a Tokio task
 // just like the chain runner, including the wakeup on the blocking-pool roundtrip.
-pub async fn phases(case: &str, n: usize, guest: &str) -> Value {
+pub async fn phases(case: &str, n: usize, guest: &str, backend: Option<&str>) -> Value {
     let bytes = std::fs::read(guest).unwrap();
     let initial_pages = Parser::new(0)
         .parse_all(&bytes)
@@ -30,10 +40,9 @@ pub async fn phases(case: &str, n: usize, guest: &str) -> Value {
             }
         })
         .unwrap();
-    let module = WasmRuntime::new(4)
-        .unwrap()
-        .load(&bytes, Default::default())
-        .unwrap();
+    let runtime = runtime(backend.unwrap_or("wasm-worker"));
+    let module = runtime.load(&bytes, Default::default()).unwrap();
+    let measure_dispatch = backend.is_some();
     let args = args(case);
     let (_, _, expected) = workload::cases(case).remove(0);
     let mut reply = vec![0x92, 0xc3];
@@ -85,13 +94,17 @@ pub async fn phases(case: &str, n: usize, guest: &str) -> Value {
             assert_eq!(inline.invoke(args.clone()).await.unwrap(), want)
         );
         assert_eq!(std::thread::current().id(), owner);
-        sample!(
-            "offload",
-            tokio::time::timeout(Duration::from_secs(1), spawn_blocking(|| black_box(1)))
-                .await
-                .unwrap()
-                .unwrap()
-        );
+        if measure_dispatch {
+            sample!("dispatch", benchmark::offload(&runtime).await.unwrap());
+        } else {
+            sample!(
+                "offload",
+                tokio::time::timeout(Duration::from_secs(1), spawn_blocking(|| black_box(1)))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+        }
         sample!(
             "worker",
             assert_eq!(worker.invoke(args.clone()).await.unwrap(), want)
@@ -166,9 +179,30 @@ async fn burst(f: &PureFunctionRef, waves: usize) -> Value {
     result
 }
 
-pub async fn stress(guest: &str, n: usize) -> Value {
+// The main block_on thread submits independent work to the Tokio executor.
+// Measure time to first poll, excluding timer resolution and JoinHandle wakeup.
+async fn companion_latency(f: &PureFunctionRef, n: usize) -> Value {
+    let load = sustained(f, n);
+    tokio::pin!(load);
+    let mut ticks = tokio::time::interval(Duration::from_millis(1));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut samples = Vec::new();
+    loop {
+        tokio::select! {
+            _ = &mut load => break,
+            _ = ticks.tick() => {
+                let start = Instant::now();
+                samples.push(tokio::spawn(async move { start.elapsed().as_nanos() as u64 }).await.unwrap());
+            }
+        }
+    }
+    assert!(!samples.is_empty());
+    json!({"count":samples.len(), "latency":latency(samples)})
+}
+
+pub async fn stress(guest: &str, n: usize, backend: Option<&str>) -> Value {
     assert!(n >= 1024 && n % 32 == 0);
-    let runtime = WasmRuntime::new(4).unwrap();
+    let runtime = runtime(backend.unwrap_or("wasm-worker"));
     let module = runtime
         .load(&std::fs::read(guest).unwrap(), WasmLimits::default())
         .unwrap();
@@ -217,7 +251,11 @@ pub async fn stress(guest: &str, n: usize) -> Value {
     checkpoints.push(memory());
     let recovery = sustained(&f, 1024).await;
     checkpoints.push(memory());
-    json!({"sustained":batches,"snapshots":checkpoints,"burst":overload,
+    let mut row = json!({"sustained":batches,"snapshots":checkpoints,"burst":overload,
            "faults_per_kind":rounds,"state_checks":rounds*4,"observed_errors":errors,
-           "recovery":recovery})
+           "recovery":recovery});
+    if backend.is_some() {
+        row["companion"] = companion_latency(&f, n).await;
+    }
+    row
 }

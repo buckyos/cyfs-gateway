@@ -166,9 +166,9 @@ pub async fn run(backend: &str, case: &str, lanes: usize, n: usize, guest: &str)
         "dsl" => (),
         "js" => env.register_js_external_command(name, js).await.unwrap(),
         #[cfg(feature = "bench-internals")]
-        "wasm-inline" | "wasm-worker" => {
-            use cyfs_process_chain_wasm::{WasmExecution, WasmRuntime};
-            let runtime = WasmRuntime::new(4).unwrap();
+        backend if backend.starts_with("wasm-") => {
+            use cyfs_process_chain_wasm::WasmExecution;
+            let runtime = super::wasm::runtime(backend);
             let module = runtime.load(&bytes, Default::default()).unwrap();
             let mode = if backend == "wasm-inline" {
                 WasmExecution::Inline
