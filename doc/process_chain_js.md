@@ -2,6 +2,8 @@
 
 2026-12-25，独立分支 `codex/process-chain-perf`。HTTP 常规路径的下一轮验证条件已写入 [P3.8.1 备忘](process_chain_http_sources.md#http-性能工作暂缓备忘)。
 
+后续工作见 [JS 运行时统计与开销验证](process_chain_js_stats.md) 和 [SOCKS PAC 调用链调查](process_chain_socks_pac.md)。
+
 ## 使用情况
 
 在这两份仓库自带的网关配置中没有发现启用的 process-chain JS 连接脚本。内置路由、`call-server` 和 Rust 外部命令都可以独立运行。**最值得优先处理的是启用 JS 后可能使 HTTP 转交失败的生命周期问题。** 缓存重复的通配模式对使用该函数的脚本有明确价值，对默认配置没有相应的流量收益。
@@ -20,7 +22,7 @@ git grep -IlE 'js_externals|register_js_external_command|add_js_external|AsyncJa
 ```
 
 - [HTTP 和 SOCKS 模板](../src/rootfs/etc/cyfs_gateway/server_templates)里的 `main.js` 负责生成配置，见 [模板包调用](../src/components/cyfs-gateway-app-lib/src/gateway.rs#L3350)。[ACME](../src/components/cyfs-acme/src/cert_mgr.rs#L809) 可使用 JS DNS 提供者。它们没有在每次 process-chain 判断时运行。
-- [SOCKS PAC](../src/components/cyfs-socks/src/rule/loader.rs#L282) 是另一套可在路由时执行脚本的机制，按规则配置加载，使用独立的 `AsyncPacScriptManager`。本轮没有改动它。
+- [SOCKS PAC](../src/components/cyfs-socks/src/rule/loader.rs#L282) 使用独立的 `AsyncPacScriptManager`。后续[调用链和回环验证](process_chain_socks_pac.md)确认当前 SOCKS 服务没有调用该规则引擎。
 - 本次只检查了代码、随附配置和本地样例。未读取在运行实例的配置、日志或流量。用户覆盖、远端生成配置和嵌入方注册仍可能启用 JS。不能据此推算线上命中率或整体收益。
 
 ## 注册与调用
@@ -133,6 +135,6 @@ perf 7.0.14 对自有进程及其线程采集用户态 cycles、instructions、b
 
 最终闭环含 20,054,016 个计时请求，perf 另测 4,980,736 次，全机 steal 分别为 6 和 1 个时钟刻度。另用 [process_chain_load](../src/components/cyfs-gateway-lib/benches/process_chain_load.rs) 两版交替 8 轮。4 任务 forward、route 吞吐配对变化 +0.93%、+1.67%。`--http4` 在 4 个独立线程跑进程内 HTTP 处理函数，每窗 128,000 次。固定路由吞吐 −0.16%、动态返回 −2.16%，p99.9 配对变化分别为 −0.64%、−1.13%。其余场景中，`http_root_pre_post` 吞吐 −4.42%、`http_return` p99.9 +9.90%，列为合入前复查项。此次没有恢复真实 H1/H2 压测，闭环数据不能代替固定到达率下的积压和恢复。
 
-1. 先确认部署中是否配置 `js_externals` 或 SOCKS PAC。如需要线上可观测性，优先增加可选的聚合计数，区分注册命令数、实际调用数、排队时间、执行时间和异常数，避免记录脚本参数。此轮没有添加生产打点。
+1. 先确认部署中是否配置 `js_externals`，使用后续新增的[可选统计](process_chain_js_stats.md)核对命令实际调用量。SOCKS 的 `rule_config` 另见[专项调查](process_chain_socks_pac.md)。
 2. 对高频、简单的主机判断，优先使用满足相同大小写与模式语义的内置规则。确实依赖 JS 时，尽量把同一次判断合并为一个命令，直接传入所需字段。高基数模式需保留专门的回归组。
 3. 若确认线上存在 JS 排队，再对不同命令共用队列、慢 DNS、GC、跨线程唤醒做分段测量。脚本依赖全局变量和串行顺序，多工作线程会改变语义。本轮没有切换引擎、引入超时或把有状态脚本并行化。

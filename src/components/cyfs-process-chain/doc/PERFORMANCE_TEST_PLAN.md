@@ -836,6 +836,25 @@ cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --clients
 - 新基准的 `--case` 支持逗号分隔。先看 `native` 和 `registered` 两组同一条内置规则，再单独看 JS 的 `bool`、`equal`、`env`、`glob`、`rotate8` 和 `rotate64`。每组预热 128 次，`--runs` 是各组所有客户端合计的计时样本数。每个客户端至多 1 个未完成请求，每次重新 fork 并校验返回值。四个 Tokio 工作线程共享同一 JS 执行线程。
 - 交替运行各版可执行文件，至少覆盖一轮正逆序。保留每窗吞吐、p50、p99、p99.9 和最大值，报告各窗中位数及同轮变化。闭环包含跨线程排队与唤醒，不能外推固定到达率的恢复时间。用 `perf stat` 单独测编译好的可执行文件，固定一种 case 和并发数，注明启动、预热与采样范围。见 [JS 使用盘点和实测](../../../../doc/process_chain_js.md)。
 
+### 15.13 JS 运行时统计
+
+使用 [运行时统计说明](../../../../doc/process_chain_js_stats.md) 的计量口径。在 `src` 下运行
+
+```bash
+cargo test --locked --release -p cyfs-process-chain -- --test-threads=1
+cargo test --locked --release -p cyfs_gateway --test test_js_runtime_stats -- --test-threads=1
+cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --test --js-stats
+for clients in 1 8
+do
+    cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --runs 65536 --clients "$clients"
+    cargo bench --locked -p cyfs-process-chain --bench process_chain_js -- --runs 65536 --clients "$clients" --js-stats
+done
+```
+
+- 正确性要求包括默认关闭、已注册但未调用、正常假值、异常和返回格式错误、排队与取消、并发快照、控制鉴权以及重载后的代次隔离。仅把测量窗口中完成的执行计入 `js_calls`。原生路由及仅注册 JS 时该列必须为 0。
+- 统计关闭时维持原有 CSV 列。加 `--js-stats` 后检查调用数、错误、异常、平均等待和执行纳秒。调用失败和排队由确定性测试覆盖，正常场景的错误和异常应为零。
+- 比较改动前和默认关闭时的 `native`、`registered`、分配预算和 Gateway `process_chain_load`。使用相同编译配置和旧版 benchmark 源码做对照，再用同一个新二进制交替开关统计。记录配对吞吐、p99、p99.9 和每请求指令数，持续退化需复测定位。不要用仅开关新二进制的结果推断本次修改的整体成本。
+
 ## 16. 报告格式建议
 
 每一轮正式 benchmark 建议输出一份独立报告，并把 Markdown 报告和机器可读快照都放在：
