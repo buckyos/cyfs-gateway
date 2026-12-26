@@ -4,6 +4,9 @@ version.workspace = true
 edition = "2024"
 license.workspace = true
 
+[features]
+bench-internals = []
+
 [dependencies]
 async-trait.workspace = true
 cyfs-process-chain = { path = "../cyfs-process-chain" }
@@ -14,4 +17,11 @@ wasmi = { version = "2", default-features = false, features = ["stable", "std", 
 wasmparser = { version = "0.228", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+libc = "0.2"
+serde_json.workspace = true
 wat = "1"
+
+[[bench]]
+name = "extension_cost"
+harness = false
+required-features = ["bench-internals"]

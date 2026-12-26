@@ -2,6 +2,18 @@
 //! Compiled code is shared. Each invocation has a fresh store and no imports.
 mod codec;
 
+/// Measure the actual private paths without adding clocks to production calls.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod benchmark {
+    pub use super::codec::{decode, encode};
+
+    pub fn instantiate(module: &super::WasmModule) -> Result<(), String> {
+        drop(std::hint::black_box(module.0.instantiate()?));
+        Ok(())
+    }
+}
+
 use std::sync::Arc;
 
 use cyfs_process_chain::{
