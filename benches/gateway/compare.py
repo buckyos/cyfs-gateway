@@ -19,7 +19,8 @@ import subprocess
 import tempfile
 import time
 
-from debug_cases import debug_cases
+from debug_cases import check_pairs, debug_cases
+from tcp_cases import verify_tcp
 from fixtures import HOST, IP, candidate, check, lab, verify
 
 
@@ -260,6 +261,13 @@ def run(args):
             cli = debug_cases(getattr(args, name), root / ("debug-" + name))
             (args.out / f"{name}-cli.json").write_text(json.dumps(cli, indent=2))
             print(name, len(cli), "CLI checks passed", flush=True)
+            pairs = check_pairs(getattr(args, name), root / ("pairs-" + name))
+            (args.out / f"{name}-pairs.json").write_text(json.dumps(pairs, indent=2))
+            print(name, len(pairs), "CLI pairs passed", flush=True)
+        for tag in ("cli", "pairs"):
+            check((args.out / f"base-{tag}.json").read_bytes() == (args.out / f"new-{tag}.json").read_bytes(),
+                  f"debug {tag} mismatch")
+        verify_tcp(args, root / "tcp")
         with lab(args, root) as (ports, origin_pid):
             reference = None
             for name in ORDER[0]:
@@ -291,6 +299,15 @@ def run(args):
     analyze(args.out)
 
 
+def validate_cpus(parser, args):
+    used = set()
+    for cpus in (args.server_cpus, args.load_cpus, args.origin_cpus):
+        for item in cpus.split(","):
+            if not item.isdecimal() or int(item) in used or int(item) not in os.sched_getaffinity(0):
+                parser.error("supply disjoint comma-separated CPU numbers available on this host")
+            used.add(int(item))
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
@@ -313,12 +330,7 @@ def parse_args():
         return args
     if args.rounds < 0 or args.requests < 256:
         parser.error("need nonnegative rounds and at least 256 requests")
-    used = set()
-    for cpus in (args.server_cpus, args.load_cpus, args.origin_cpus):
-        for item in cpus.split(","):
-            if not item.isdecimal() or int(item) in used or int(item) not in os.sched_getaffinity(0):
-                parser.error("supply disjoint comma-separated CPU numbers available on this host")
-            used.add(int(item))
+    validate_cpus(parser, args)
     for key in ("base", "new", "nginx", "h2load"):
         cmd = getattr(args, key)
         path = cmd if isinstance(cmd, Path) else shutil.which(cmd)

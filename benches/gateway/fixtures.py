@@ -235,14 +235,14 @@ def lab(args, root):
             worker.join()
 
 
-def candidate(args, root, ports, name, iteration):
+def candidate(args, root, ports, name, iteration, ready=("web", "rules")):
     directory = root / f"{iteration}-{name}"
     if name == "nginx":
         return nginx(args, root, ports, directory, False)
     env = dict(os.environ, BUCKYOS_ROOT=str(directory), BUCKY_LOG="off", RUST_LOG="off",
                TOKIO_WORKER_THREADS=str(len(args.server_cpus.split(","))))
     return process([getattr(args, name), "--config_file", str(root / "config.yaml")],
-                   directory, args.server_cpus, env, [ports["web"], ports["rules"]])
+                   directory, args.server_cpus, env, [ports[key] for key in ready])
 
 
 def query(conn, path, method="GET", host=HOST, headers=None, body=None):
