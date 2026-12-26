@@ -122,7 +122,11 @@ def child_cpu():
     return usage.ru_utime + usage.ru_stime
 
 
-def measure(args, child, ports, sc, number, name):
+def busy_pct(cpu_seconds, workers, count, rate):
+    return round(100 * cpu_seconds * rate / (workers * count), 2)
+
+
+def measure(args, child, ports, sc, number, name, origin_pid):
     count, clients, streams, threads = load_plan(args, sc)
     secure = sc.port in ("secure", "web_h2", "rules_h2")
     uri = ("https" if secure else "http") + "://" + HOST + sc.path
@@ -143,12 +147,14 @@ def measure(args, child, ports, sc, number, name):
     label = f"{number:02}-{name}-{sc.name}"
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "samples.tsv"  # h2load appends. Every window needs a fresh path.
+        origin_start = cpu_ticks(origin_pid)
         start = cpu_ticks(child.pid)
         stamp = time.time()
         client_start = child_cpu()
         run = subprocess.run([*cmd, "-n", str(count), "--log-file=" + str(path), uri],
                              timeout=max(45, 15 + count // 3000), capture_output=True, text=True)
         spent = cpu_ticks(child.pid) - start
+        origin_ticks = cpu_ticks(origin_pid) - origin_start
         load_s = child_cpu() - client_start
         (args.out / (label + ".log")).write_text(run.stdout + run.stderr)
         run.check_returncode()
@@ -161,7 +167,9 @@ def measure(args, child, ports, sc, number, name):
         json.dump(sorted(hist.items()), dst)
     return dict(round=number, version=name, case=sc.name, start=stamp, requests=count, rps=rate,
                 clients=count if sc.fresh else clients, streams=streams, threads=threads,
-                client_busy_pct=round(100 * load_s * rate / (threads * count), 2),
+                client_busy_pct=busy_pct(load_s, threads, count, rate), origin_ticks=origin_ticks,
+                origin_busy_pct=busy_pct(origin_ticks / os.sysconf("SC_CLK_TCK"),
+                                         len(args.origin_cpus.split(",")), count, rate),
                 p50_us=percentile(hist, .5), p99_us=percentile(hist, .99),
                 p999_us=percentile(hist, .999), max_us=max(hist), cpu_ticks=spent,
                 cpu_us=round(spent * 1e6 / os.sysconf("SC_CLK_TCK") / count, 4))
@@ -210,12 +218,17 @@ def analyze(out):
             check(sum(hist.values()) == int(r["requests"]), f"missing samples in {label}")
             for key, q in [("p50_us", .5), ("p99_us", .99), ("p999_us", .999), ("max_us", 1)]:
                 check(percentile(hist, q) == int(r[key]), f"bad {key} in {label}")
-        for key in ("rps", "p50_us", "p99_us", "p999_us", "max_us", "cpu_us", "client_busy_pct"):
+        metrics = ["rps", "p50_us", "p99_us", "p999_us", "max_us", "cpu_us", "client_busy_pct"]
+        if "origin_busy_pct" in rows[0]:
+            metrics.append("origin_busy_pct")
+        for key in metrics:
             values = {v: [float(r[key]) for r in sorted(rows, key=lambda a: int(a["round"]))
                           if r["version"] == v] for v in versions}
             medians = {v: round(statistics.median(a), 3) for v, a in values.items()}
             ratios = [100 * (y / x - 1) for x, y in zip(values["base"], values["new"]) if x]
             gains = sum(x > 0 if key == "rps" else x < 0 for x in ratios)
+            if key == "origin_busy_pct":
+                gains = None  # A busy shared origin can cap both candidates.
             change = round(statistics.median(ratios), 2) if len(ratios) == meta["rounds"] else None
             summary.append(dict(case=sc.name, metric=key, base=medians["base"], new=medians["new"],
                                 nginx=medians.get("nginx"), paired_pct=change, improved=gains))
@@ -247,7 +260,7 @@ def run(args):
             cli = debug_cases(getattr(args, name), root / ("debug-" + name))
             (args.out / f"{name}-cli.json").write_text(json.dumps(cli, indent=2))
             print(name, len(cli), "CLI checks passed", flush=True)
-        with lab(args, root) as ports:
+        with lab(args, root) as (ports, origin_pid):
             reference = None
             for name in ORDER[0]:
                 with candidate(args, root, ports, name, 0):
@@ -268,7 +281,7 @@ def run(args):
                         continue
                     with candidate(args, root, ports, name, i + 1) as child:
                         for sc in (tests if i % 2 == 0 else tests[::-1]):
-                            row = measure(args, child, ports, sc, i + 1, name)
+                            row = measure(args, child, ports, sc, i + 1, name, origin_pid)
                             if writer is None:
                                 writer = csv.DictWriter(f, fieldnames=list(row))
                                 writer.writeheader()

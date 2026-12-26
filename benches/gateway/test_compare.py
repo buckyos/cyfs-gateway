@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
-from compare import ORDER, SCENARIOS, equal_volume, load_plan, parse_load, percentile
+from compare import ORDER, SCENARIOS, busy_pct, equal_volume, load_plan, parse_load, percentile
 from fixtures import BINARY, INDEX, gateway_config
 
 
@@ -56,6 +56,11 @@ class CompareTests(unittest.TestCase):
         self.assertAlmostEqual(row["new"], 160)
         self.assertAlmostEqual(row["paired_pct"], 100)
         self.assertIsNone(row["nginx"])
+
+    def test_worker_utilization(self):
+        self.assertEqual(busy_pct(1, 1, 10000, 10000), 100)
+        self.assertEqual(busy_pct(1, 2, 10000, 10000), 50)
+        self.assertEqual(busy_pct(0, 1, 10000, 10000), 0)
 
     def test_response_gates(self):
         output = ("Application protocol: http/1.1\nfinished in 2ms, 1000.00 req/s, 1MB/s\n"

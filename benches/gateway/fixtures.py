@@ -228,8 +228,8 @@ def lab(args, root):
         worker = threading.Thread(target=echo.serve_forever, daemon=True)
         worker.start()
         try:
-            with nginx(args, root, ports, root / "origin", True):
-                yield ports
+            with nginx(args, root, ports, root / "origin", True) as origin:
+                yield ports, origin.pid
         finally:
             echo.shutdown()
             worker.join()
