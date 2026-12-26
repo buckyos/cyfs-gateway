@@ -20,8 +20,8 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
-def cargo(cwd, *args, target=TARGET, command="build"):
-    cmd = ["cargo", command, "--release", "--message-format=json-render-diagnostics", *args]
+def cargo(cwd, *args, target=TARGET):
+    cmd = ["cargo", "build", "--release", "--message-format=json-render-diagnostics", *args]
     out = subprocess.check_output(cmd, cwd=cwd, env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
     artifacts = [json.loads(line) for line in out.splitlines()]
     if "--example" in args:
@@ -35,8 +35,7 @@ def cargo(cwd, *args, target=TARGET, command="build"):
 def guest(small=False):
     args = ["--example", "policy", "--target", "wasm32-unknown-unknown"]
     if small:
-        return cargo(CRATE / "sdk", *args, "--", "-C", "link-arg=-zstack-size=65536",
-                     target=TARGET / "guest-small", command="rustc")
+        return cargo(CRATE / "sdk", "--config", "compact.toml", *args, target=TARGET / "guest-small")
     return cargo(CRATE / "sdk", *args)
 
 

@@ -1,0 +1,4 @@
+# Opt in with cargo build --config path/to/compact.toml --target wasm32-unknown-unknown.
+# This sets the guest's linear-memory stack only. Check your deepest call paths.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=65536"]
