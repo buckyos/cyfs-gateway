@@ -33,9 +33,10 @@ def summarize(path):
                 phases[key][r["round"]] = [r[name]["latency"]["p50_us"], r[name]["latency"]["p99_us"]]
         else:
             assert r["type"] == "stress" and r["round"] not in stress[r["variant"]]
-            assert sum(b["count"] for b in r["sustained"]) == meta["stress"]
-            assert r["burst"]["accepted"] + r["burst"]["rejected"] == meta["stress"]
-            assert r["state_checks"] == r["faults_per_kind"]*4
+            assert [b["count"] for b in r["sustained"]] == [meta["stress"] // 8] * 8
+            assert r["burst"]["accepted"] + r["burst"]["rejected"] == r["burst"]["count"] == meta["stress"]
+            assert r["state_checks"] == r["faults_per_kind"]*4 == meta["stress"] // 8
+            assert len(r["snapshots"]) == 12 and r["recovery"]["count"] == 1024
             stress[r["variant"]][r["round"]] = r
     assert set(stress) == {"default", "small"}
     assert len(groups) == (48 if meta["ref"] else 36) and len(phases) == 42
@@ -46,6 +47,30 @@ def summarize(path):
 
 def medians(group):
     return [median(a) for a in zip(*group.values())]
+
+
+def sustained_rate(row):
+    batches = row["sustained"]
+    return sum(x["count"] for x in batches) / sum(x["wall_ms"] for x in batches)
+
+
+def stress_summary(trials):
+    rows = trials.values()
+    rates = [sustained_rate(r) for r in rows]
+    # All eight sustained batches have equal counts. Burst ops_s also counts
+    # rejections, so report only admitted latency and the two totals there.
+    return {
+        "sustained_kops_s": median(rates),
+        "min_kops_s": min(rates),
+        "max_kops_s": max(rates),
+        "CPU_us": median(sum(b["cpu_us"] for b in r["sustained"]) / 8 for r in rows),
+        "RSS_warm_MiB": median(r["snapshots"][0]["rss_kib"] / 1024 for r in rows),
+        "RSS_sustained_MiB": median(r["snapshots"][8]["rss_kib"] / 1024 for r in rows),
+        "RSS_end_MiB": median(r["snapshots"][-1]["rss_kib"] / 1024 for r in rows),
+        "total_accepted": sum(r["burst"]["accepted"] for r in rows),
+        "total_rejected": sum(r["burst"]["rejected"] for r in rows),
+        "accepted_P99_us": median(r["burst"]["accepted_latency"]["p99_us"] for r in rows),
+    }
 
 
 if __name__ == "__main__":
@@ -59,7 +84,9 @@ if __name__ == "__main__":
     print("stack", "round", "sustained_kops_s", "burst_accepted", "burst_rejected", "isolation_checks", "recovery_ok", sep="\t")
     for kind, trials in stress.items():
         for i, r in trials.items():
-            batches = r["sustained"]
-            rate = sum(x["count"] for x in batches) / sum(x["wall_ms"] for x in batches)
-            print(kind, i, round(rate, 3), r["burst"]["accepted"], r["burst"]["rejected"],
+            print(kind, i, round(sustained_rate(r), 3), r["burst"]["accepted"], r["burst"]["rejected"],
                   r["state_checks"], r["recovery"]["count"], sep="\t")
+    summaries = {kind: stress_summary(trials) for kind, trials in stress.items()}
+    print("stack", *summaries["default"], sep="\t")
+    for kind, result in summaries.items():
+        print(kind, *(round(v, 3) for v in result.values()), sep="\t")

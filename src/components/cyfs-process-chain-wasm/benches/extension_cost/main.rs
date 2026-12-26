@@ -68,6 +68,12 @@ fn latency(mut ns: Vec<u64>) -> Value {
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    // Cargo may launch every harness-free bench during an all-targets test.
+    // Only run.py supplies the mode, sample counts and compiled guest path.
+    if args.first().is_none_or(|arg| arg.starts_with('-')) {
+        eprintln!("Use benches/extension_cost/run.py --out <new-file.jsonl> to run the comparison");
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

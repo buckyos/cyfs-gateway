@@ -2,6 +2,8 @@
 
 纯函数适合做路由选择、参数校验、字段转换和规则计算。脚本显式传入所需的值，函数返回计算结果或业务错误。读取请求、修改集合、选择是否转发等操作由 process-chain 执行。
 
+参见 [DSL、Wasm、JS 性能对比和插件压力测试](benches/extension_cost/results.md)及[本地复跑方法](benches/extension_cost/README.md)。
+
 ## 分层
 
 | 层 | 职责 |
