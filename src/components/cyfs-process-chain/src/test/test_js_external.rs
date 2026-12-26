@@ -623,3 +623,134 @@ async fn js_worker_explicit_finalize_stops_linked_commands() -> Result<(), Strin
     assert!(exec.fork().execute_lib().await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn js_stats_only_track_selected_executions_and_distinguish_exceptions() -> Result<(), String>
+{
+    let env = HookPointEnv::new("js-stats", std::env::temp_dir());
+    let stats = JsRuntimeStats::default();
+    env.register_js_external_command("untracked", "function untracked() {return true;}".into())
+        .await?;
+    env.register_js_external_command_with_stats(
+        "unused",
+        "function unused() {}".into(),
+        Some(&stats),
+    )
+    .await?;
+    assert!(
+        env.register_js_external_command_with_stats("bad", "function {".into(), Some(&stats))
+            .await
+            .is_err()
+    );
+    env.register_js_external_command_with_stats(
+        "check_js",
+        r#"
+        function check_js(ctx, token) {
+            if (token === "throw") throw new Error("private-error");
+            if (token === "getter") return {get state() {throw new Error("private-getter");}};
+            if (token === "invalid") return 123;
+            return token !== "deny";
+        }"#
+        .into(),
+        Some(&stats),
+    )
+    .await?;
+    let hook = HookPoint::new("js-stats");
+    hook.load_process_chain_lib(
+        "js",
+        0,
+        r#"<root><process_chain id="route"><block id="entry"><![CDATA[
+        call untracked;
+        call check_js $token && return --from lib "ok";
+        return --from lib "denied";
+    ]]></block></process_chain></root>"#,
+    )
+    .await?;
+    let exec = env.link_hook_point(&hook).await?.prepare_exec_lib("js")?;
+    drop(env);
+    let before = stats.snapshot();
+    assert_eq!(before.commands.len(), 2);
+    assert_eq!(before.commands["check_js"].calls, 0);
+    for token in [
+        "private-input",
+        "deny",
+        "throw",
+        "getter",
+        "invalid",
+        "again",
+    ] {
+        let fork = exec.fork();
+        fork.global_env()
+            .create("token", CollectionValue::String(token.into()))
+            .await?;
+        let result = fork.execute_lib().await;
+        match token {
+            "deny" => assert_eq!(result?.value(), "denied"),
+            "throw" | "getter" | "invalid" => assert!(result.is_err()),
+            _ => assert_eq!(result?.value(), "ok"),
+        }
+    }
+    let after = stats.clone().snapshot();
+    assert_eq!(before.generation, after.generation);
+    assert_eq!(after.commands["unused"].calls, 0);
+    let calls = &after.commands["check_js"];
+    assert_eq!(
+        (calls.calls, calls.errors, calls.exceptions, calls.panics),
+        (6, 3, 2, 0)
+    );
+    assert!(calls.calls_per_second.is_finite() && calls.calls_per_second > 0.0);
+    assert_eq!(calls.queue_wait.buckets.iter().sum::<u64>(), 6);
+    assert_eq!(calls.execution.buckets.iter().sum::<u64>(), 6);
+    assert!(!serde_json::to_string(&after).unwrap().contains("private-"));
+    assert_eq!(stats.snapshot().commands["check_js"].calls, 6);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn js_stats_concurrent_forks_and_snapshots_are_isolated() -> Result<(), String> {
+    let stats = JsRuntimeStats::default();
+    let other = JsRuntimeStats::default();
+    let factory = ExternalCommandFactory::new();
+    let src = "function probe(ctx) { return true; }";
+    factory
+        .register_js_external_command_with_stats("probe", src.into(), Some(&stats))
+        .await?;
+    let env = HookPointEnv::new("js-stats", std::env::temp_dir());
+    env.register_external_command("probe", factory.get_command("probe").unwrap())?;
+    let hook = HookPoint::new("js-stats");
+    hook.load_process_chain_lib(
+        "js",
+        0,
+        r#"<root><process_chain id="route"><block id="entry"><![CDATA[
+        call probe && return --from lib "ok";
+    ]]></block></process_chain></root>"#,
+    )
+    .await?;
+    let exec = Arc::new(env.link_hook_point(&hook).await?.prepare_exec_lib("js")?);
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let exec = exec.clone();
+        let reader = stats.clone();
+        tasks.spawn(async move {
+            for _ in 0..64 {
+                let result = exec.fork().execute_lib().await.unwrap();
+                assert_eq!(result.value(), "ok");
+                let snap = reader.snapshot();
+                let command = &snap.commands["probe"];
+                for latency in [&command.execution, &command.queue_wait] {
+                    assert_eq!(latency.buckets.iter().sum::<u64>(), command.calls);
+                    assert!(latency.total_ns >= latency.max_ns);
+                }
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    let snap = stats.snapshot();
+    assert_eq!(snap.commands["probe"].calls, 512);
+    assert_eq!(snap.commands["probe"].errors, 0);
+    assert_ne!(snap.generation, other.snapshot().generation);
+    assert!(other.snapshot().commands.is_empty());
+    Ok(())
+}

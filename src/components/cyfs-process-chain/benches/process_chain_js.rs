@@ -1,10 +1,14 @@
 //! Closed-loop latency through a linked process-chain and one shared JS worker.
 //! Each client waits for its reply. Registration, linking and warmup are excluded.
+//! --js-stats appends JS counters and mean timings for the measured window only.
 use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Arg, ArgAction, Command, value_parser};
-use cyfs_process_chain::{CollectionValue, HookPoint, HookPointEnv, ProcessChainLibExecutor};
+use cyfs_process_chain::{
+    CollectionValue, HookPoint, HookPointEnv, JsCommandStats, JsRuntimeStats,
+    ProcessChainLibExecutor,
+};
 use tokio::{sync::Barrier, task::JoinSet};
 
 const HOST: &str = "node.buckyos.com";
@@ -19,7 +23,10 @@ const CASES: &[&str] = &[
     "rotate64",
 ];
 
-async fn prepare(case: &str) -> (HookPointEnv, ProcessChainLibExecutor) {
+async fn prepare(
+    case: &str,
+    stats: Option<&JsRuntimeStats>,
+) -> (HookPointEnv, ProcessChainLibExecutor) {
     let env = HookPointEnv::new("bench-js", std::env::temp_dir());
     env.hook_point_env()
         .create("HOST", CollectionValue::String(HOST.into()))
@@ -39,9 +46,10 @@ async fn prepare(case: &str) -> (HookPointEnv, ProcessChainLibExecutor) {
             }
             _ => unreachable!(),
         };
-        env.register_js_external_command(
+        env.register_js_external_command_with_stats(
             "check_host",
             format!("let n = 0; function check_host(ctx,host) {{ {body} }}"),
+            stats,
         )
         .await
         .unwrap();
@@ -67,12 +75,23 @@ async fn prepare(case: &str) -> (HookPointEnv, ProcessChainLibExecutor) {
     (env, exec)
 }
 
-async fn run(case: &str, clients: usize, runs: usize) {
-    let (_env, exec) = prepare(case).await;
+fn snapshot(stats: &JsRuntimeStats, case: &str) -> JsCommandStats {
+    let mut snapshot = stats.snapshot();
+    if case == "native" {
+        assert!(snapshot.commands.is_empty());
+        return JsCommandStats::default();
+    }
+    snapshot.commands.remove("check_host").unwrap()
+}
+
+async fn run(case: &str, clients: usize, runs: usize, enabled: bool) {
+    let stats = enabled.then(JsRuntimeStats::default);
+    let (_env, exec) = prepare(case, stats.as_ref()).await;
     let exec = Arc::new(exec);
     for _ in 0..128 {
         assert_eq!(exec.fork().execute_lib().await.unwrap().value(), "matched");
     }
+    let warmup = stats.as_ref().map(|s| snapshot(s, case));
     let ready = Arc::new(Barrier::new(clients + 1));
     let start = Arc::new(Barrier::new(clients + 1));
     let mut jobs = JoinSet::new();
@@ -106,13 +125,33 @@ async fn run(case: &str, clients: usize, runs: usize) {
     samples.sort_unstable();
     let rank = |permille: usize| samples[(runs * permille).div_ceil(1000) - 1];
     let rps = runs as f64 / (last - begin).as_secs_f64();
-    println!(
+    let mut row = format!(
         "{case},{clients},{runs},{rps:.1},{},{},{},{}",
         rank(500),
         rank(990),
         rank(999),
         samples.last().unwrap()
     );
+    if let (Some(stats), Some(before)) = (stats.as_ref(), warmup) {
+        let after = snapshot(stats, case);
+        let calls = after.calls - before.calls;
+        let expected = if matches!(case, "native" | "registered") {
+            0
+        } else {
+            runs as u64
+        };
+        assert_eq!(calls, expected);
+        assert_eq!(after.errors, 0);
+        let mean = |total: u64| total.checked_div(calls).unwrap_or(0);
+        let wait = mean(after.queue_wait.total_ns - before.queue_wait.total_ns);
+        let exec = mean(after.execution.total_ns - before.execution.total_ns);
+        row.push_str(&format!(
+            ",{calls},{},{},{wait},{exec}",
+            after.errors - before.errors,
+            after.exceptions - before.exceptions
+        ));
+    }
+    println!("{row}");
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -124,6 +163,12 @@ async fn main() {
                 .long("bench")
                 .hide(true)
                 .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("js-stats")
+                .long("js-stats")
+                .action(ArgAction::SetTrue)
+                .help("Collect per-command statistics and check JS call counts"),
         )
         .arg(Arg::new("test").long("test").action(ArgAction::SetTrue))
         .arg(
@@ -157,14 +202,20 @@ async fn main() {
     } else {
         *args.get_one::<u32>("runs").unwrap() as usize
     };
-    println!("case,clients,requests,requests_per_sec,p50_ns,p99_ns,p999_ns,max_ns");
+    let enabled = args.get_flag("js-stats");
+    let extra = if enabled {
+        ",js_calls,js_errors,js_exceptions,js_mean_queue_ns,js_mean_exec_ns"
+    } else {
+        ""
+    };
+    println!("case,clients,requests,requests_per_sec,p50_ns,p99_ns,p999_ns,max_ns{extra}");
     for &clients in args.get_many::<u32>("clients").unwrap() {
         assert!(
             clients as usize <= runs,
             "each client needs at least one request"
         );
         for &case in &cases {
-            run(case, clients as usize, runs).await;
+            run(case, clients as usize, runs, enabled).await;
         }
     }
 }

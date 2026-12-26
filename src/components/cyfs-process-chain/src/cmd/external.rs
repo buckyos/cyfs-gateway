@@ -82,9 +82,20 @@ impl ExternalCommandFactory {
         name: &str,
         source: String,
     ) -> Result<(), String> {
+        self.register_js_external_command_with_stats(name, source, None)
+            .await
+    }
+
+    /// Attach a shared collector to this command only, at registration time.
+    pub async fn register_js_external_command_with_stats(
+        &self,
+        name: &str,
+        source: String,
+        stats: Option<&crate::JsRuntimeStats>,
+    ) -> Result<(), String> {
         let cmd = self
             .js_command_executor
-            .load_command(name.to_owned(), source)
+            .load_command(name.to_owned(), source, stats)
             .await
             .map_err(|e| {
                 let msg = format!(

@@ -1,4 +1,7 @@
-use super::exec::{JavaScriptExecutor, JavaScriptFunctionCaller, RuntimeHandleWrapper};
+use super::exec::{
+    JavaScriptExecutor, JavaScriptFunctionCaller, JsExecError, RuntimeHandleWrapper,
+};
+use super::stats::{CommandCounter, JsRuntimeStats, QueuedCall};
 use crate::block::CommandArgs;
 use crate::chain::Context;
 use crate::cmd::CommandResult;
@@ -79,14 +82,14 @@ impl JavaScriptExternalCommand {
         &self,
         env_manager: EnvManager,
         args: Vec<CollectionValue>,
-    ) -> Result<CommandResult, String> {
+    ) -> Result<CommandResult, JsExecError> {
         let mut js_context = self.context.context().lock().unwrap();
         self.exec
             .exec_call(&mut js_context, env_manager, args)
-            .map_err(|e| {
-                let msg = format!("Failed to execute command: {}, {}", self.name, e);
-                error!("{}", msg);
-                msg
+            .map_err(|mut e| {
+                e.message = format!("Failed to execute command: {}, {}", self.name, e.message);
+                error!("{}", e.message);
+                e
             })
             .map(|ret| {
                 info!("Command {} executed successfully {:?}", self.name, ret);
@@ -111,6 +114,7 @@ enum AsyncRequest {
         EnvManager,
         Vec<CollectionValue>,
         oneshot::Sender<Result<CommandResult, String>>,
+        Option<QueuedCall>,
     ),
 }
 
@@ -125,7 +129,7 @@ impl AsyncRequest {
             AsyncRequest::Load(_, _, _, _) => "Load",
             AsyncRequest::Help(_, _, _) => "Help",
             // AsyncRequest::Check(_, _, _) => "Check",
-            AsyncRequest::Exec(_, _, _, _) => "Exec",
+            AsyncRequest::Exec(..) => "Exec",
         }
     }
 }
@@ -161,11 +165,12 @@ impl AsyncJavaScriptCommandExecutor {
         &self,
         name: String,
         src: String,
+        stats: Option<&JsRuntimeStats>,
     ) -> Result<AsyncJavaScriptExternalCommand, String> {
         let sender = self.get_sender().await;
-        let ret = AsyncJavaScriptExternalCommand::new(name, sender.clone());
+        let mut ret = AsyncJavaScriptExternalCommand::new(name, sender.clone());
         ret.load(src).await?;
-
+        ret.counter = stats.map(|stats| stats.register(ret.name()));
         Ok(ret)
     }
 
@@ -223,8 +228,8 @@ impl AsyncJavaScriptCommandExecutor {
             AsyncRequest::Help(name, help_type, responder) => {
                 Self::on_help(name, help_type, responder)
             }
-            AsyncRequest::Exec(name, env_manager, args, responder) => {
-                Self::on_exec(name, env_manager, args, responder)
+            AsyncRequest::Exec(name, env_manager, args, responder, timing) => {
+                Self::on_exec(name, env_manager, args, responder, timing)
             }
             _ => unreachable!("Unexpected request type: {:?}", request._type()),
         }
@@ -286,17 +291,22 @@ impl AsyncJavaScriptCommandExecutor {
         env_manager: EnvManager,
         args: Vec<CollectionValue>,
         responder: oneshot::Sender<Result<CommandResult, String>>,
+        timing: Option<QueuedCall>,
     ) {
         COMMANDS.with(|cmds| {
             if let Some(cmd) = cmds.borrow().get(&name) {
-                match cmd.exec(env_manager, args) {
+                let result = match timing {
+                    Some(call) => call.measure(|| cmd.exec(env_manager, args)),
+                    None => cmd.exec(env_manager, args),
+                };
+                match result {
                     Ok(result) => {
                         if responder.send(Ok(result)).is_err() {
                             error!("Failed to send exec result for {}", name);
                         }
                     }
                     Err(e) => {
-                        if responder.send(Err(e)).is_err() {
+                        if responder.send(Err(e.message)).is_err() {
                             error!("Failed to send exec error for {}", name);
                         }
                     }
@@ -315,11 +325,16 @@ pub type AsyncJavaScriptCommandExecutorRef = Arc<AsyncJavaScriptCommandExecutor>
 pub struct AsyncJavaScriptExternalCommand {
     name: String,
     sender: AsyncRequestSenderRef,
+    counter: Option<CommandCounter>,
 }
 
 impl AsyncJavaScriptExternalCommand {
     fn new(name: String, sender: AsyncRequestSenderRef) -> Self {
-        Self { name, sender }
+        Self {
+            name,
+            sender,
+            counter: None,
+        }
     }
 
     pub async fn load(&self, src: String) -> Result<(), String> {
@@ -377,10 +392,16 @@ impl ExternalCommand for AsyncJavaScriptExternalCommand {
         _origin_args: &CommandArgs,
     ) -> Result<CommandResult, String> {
         let (tx, rx) = oneshot::channel();
-        let request =
-            AsyncRequest::Exec(self.name.clone(), context.env().clone(), args.to_vec(), tx);
-
-        let ret = self.sender.lock().unwrap().send(request);
+        let name = self.name.clone();
+        let env = context.env().clone();
+        let args = args.to_vec();
+        let ret = {
+            let sender = self.sender.lock().unwrap();
+            // Do not charge argument preparation or producer lock contention
+            // to the FIFO. Uninstrumented commands never read the clock.
+            let timing = self.counter.as_ref().map(QueuedCall::new);
+            sender.send(AsyncRequest::Exec(name, env, args, tx, timing))
+        };
         if ret.is_ok() {
             // Wait for the response
             match rx.await {
