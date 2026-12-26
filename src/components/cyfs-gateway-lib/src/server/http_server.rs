@@ -17,7 +17,9 @@ use crate::{
     ServerErrorCode, ServerFactory, ServerManagerWeakRef, ServerResult, StreamInfo, TunnelManager,
     get_external_commands,
 };
-use cyfs_process_chain::{CollectionValue, CommandControl, EnvRef, ProcessChainLibExecutor};
+use cyfs_process_chain::{
+    CollectionValue, CommandControl, EnvRef, FunctionErrorKind, ProcessChainLibExecutor,
+};
 use http::Version;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
@@ -2400,6 +2402,7 @@ impl ProcessChainHttpServer {
         resp: http::Response<BoxBody<Bytes, ServerError>>,
         info: Option<&StreamInfo>,
         sources: Option<&RequestSourceInfo>,
+        dispatch: Option<&str>,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         let post_executor = match &self.post_executor {
             Some(executor) => executor.lock().unwrap().fork(),
@@ -2465,10 +2468,15 @@ impl ProcessChainHttpServer {
 
         // Process-chain execution is intentionally unbounded; see
         // `HttpServerTimeouts`.
-        let ret = post_executor
-            .execute_lib()
-            .await
-            .map_err(|e| server_err!(ServerErrorCode::ProcessChainError, "{}", e))?;
+        let ret = match post_executor.execute_lib_classified().await {
+            Ok(ret) => ret,
+            Err(error) => {
+                if let Some(kind) = error.function_kind {
+                    return Ok(function_error_response(kind, dispatch));
+                }
+                return Err(server_err!(ServerErrorCode::ProcessChainError, "{}", error));
+            }
+        };
         if ret.is_control() {
             debug!(
                 "post_hook_point control result ignored hook_point={} final_value={:?}",
@@ -2486,18 +2494,61 @@ impl ProcessChainHttpServer {
     async fn apply_post_chain_result(
         &self,
         resp: ServerResult<http::Response<BoxBody<Bytes, ServerError>>>,
-        req_info: &CompressionRequestInfo,
+        req_info: &ResponseContext<'_>,
         info: Option<&StreamInfo>,
         sources: Option<&RequestSourceInfo>,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         match resp {
             Ok(resp) => {
-                let resp = self.apply_post_chain(resp, info, sources).await?;
-                apply_response_compression(resp, req_info, &self.compression)
+                let resp = self
+                    .apply_post_chain(resp, info, sources, req_info.dispatch)
+                    .await?;
+                apply_response_compression(resp, &req_info.compression, &self.compression)
             }
             Err(err) => Err(err),
         }
     }
+}
+
+struct ResponseContext<'a> {
+    compression: CompressionRequestInfo,
+    dispatch: Option<&'a str>,
+}
+
+// Keep DSL source, plugin messages and group names out of the wire response.
+// Only typed host failures enter this path. Business values stay in the DSL.
+fn function_error_response(
+    kind: FunctionErrorKind,
+    dispatch: Option<&str>,
+) -> http::Response<DispatchBody> {
+    use FunctionErrorKind::*;
+    let status = match kind {
+        GlobalConcurrency => StatusCode::SERVICE_UNAVAILABLE,
+        GroupInflight | GroupRunning | GroupBacklog => StatusCode::TOO_MANY_REQUESTS,
+        WorkerTimeout => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let code = kind.as_str();
+    let mut response = if let Some(target) = dispatch {
+        dispatch_rejected(status, target, code)
+    } else {
+        http::Response::builder()
+            .status(status)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(
+                Full::new(Bytes::from(serde_json::json!({"error": code}).to_string()))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
+            .unwrap()
+    };
+    let headers = response.headers_mut();
+    headers.insert("x-cyfs-function-error", http::HeaderValue::from_static(code));
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 /// True when the request asks for an HTTP/1.1 protocol upgrade
@@ -2618,7 +2669,10 @@ impl ProcessChainHttpServer {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let req_info = CompressionRequestInfo::from_request(&req);
+        let req_info = ResponseContext {
+            compression: CompressionRequestInfo::from_request(&req),
+            dispatch: dispatch.then_some(dispatch_target.as_str()),
+        };
         let sources = self.resolve_request_sources(&info, req.headers());
         let mut req = match apply_request_decompression(req, &self.compression) {
             Ok(req) => req,
@@ -2730,7 +2784,7 @@ impl ProcessChainHttpServer {
         let auth_env = global_env.clone();
         // Process-chain execution is intentionally unbounded; see
         // `HttpServerTimeouts`.
-        let ret = executor.execute_lib().await;
+        let ret = executor.execute_lib_classified().await;
         let verified_principal = auth_env
             .get("AUTH_principal")
             .await
@@ -2740,6 +2794,9 @@ impl ProcessChainHttpServer {
         drop(auth_env);
         let ret = match ret {
             Ok(ret) => ret,
+            Err(cyfs_process_chain::ClassifiedExecutionError {
+                function_kind: Some(kind), ..
+            }) => return Ok(function_error_response(kind, req_info.dispatch)),
             Err(_) if dispatch => {
                 return Ok(dispatch_rejected(
                     StatusCode::BAD_GATEWAY,

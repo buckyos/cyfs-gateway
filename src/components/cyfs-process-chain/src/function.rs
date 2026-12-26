@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::{
     COMMAND_PARSER_FACTORY, CollectionValue, CommandArgs, CommandResult, Context, ExternalCommand,
-    ExternalCommandFactory, ExternalCommandRef, HookPointEnv, MemoryListCollection,
-    MemoryMapCollection, NumberValue, OrderedStringMap,
+    ExternalCommandFactory, ExternalCommandRef, FunctionError, FunctionErrorKind, HookPointEnv,
+    MemoryListCollection, MemoryMapCollection, NumberValue, OrderedStringMap,
 };
 
 pub const MAX_FUNCTION_DEPTH: usize = 16;
@@ -57,6 +57,16 @@ pub trait PureFunction: Send + Sync {
 
     /// The outer error denotes a runtime failure. Success(false) is a normal value.
     async fn invoke(&self, args: Vec<FunctionValue>) -> Result<FunctionResult, String>;
+
+    /// Hosts can opt into typed failures without changing existing implementations.
+    async fn invoke_classified(
+        &self,
+        args: Vec<FunctionValue>,
+    ) -> Result<FunctionResult, FunctionError> {
+        self.invoke(args)
+            .await
+            .map_err(|message| FunctionError::new(FunctionErrorKind::Runtime, message))
+    }
 }
 
 pub type PureFunctionRef = Arc<dyn PureFunction>;
@@ -144,7 +154,16 @@ impl ExternalCommand for PureFunctionCommand {
         args: &[CollectionValue],
         _origin: &CommandArgs,
     ) -> Result<CommandResult, String> {
-        context.budget().charge_function_call()?;
+        // Only an outer Err aborts the executor. DSL fallbacks and match-result
+        // operate on business values and never set this per-execution field.
+        let failure = |kind, message| {
+            context.current_pointer().set_function_failure(kind);
+            message
+        };
+        context
+            .budget()
+            .charge_function_call()
+            .map_err(|e| failure(FunctionErrorKind::CallBudget, e))?;
         let args = args.get(1..).ok_or("missing function name")?;
         let mut snapshot = Snapshot {
             values_left: MAX_FUNCTION_VALUES,
@@ -152,12 +171,24 @@ impl ExternalCommand for PureFunctionCommand {
         };
         let mut values = Vec::new();
         for arg in args {
-            values.push(snapshot.copy(arg, 0).await?);
+            values.push(
+                snapshot
+                    .copy(arg, 0)
+                    .await
+                    .map_err(|e| failure(FunctionErrorKind::InvalidInput, e))?,
+            );
         }
-        Ok(match self.0.invoke(values).await? {
-            FunctionResult::Success(value) => CommandResult::Success(value.into()),
-            FunctionResult::Error(value) => CommandResult::Error(value.into()),
-        })
+        Ok(
+            match self
+                .0
+                .invoke_classified(values)
+                .await
+                .map_err(|e| failure(e.kind, e.message))?
+            {
+                FunctionResult::Success(value) => CommandResult::Success(value.into()),
+                FunctionResult::Error(value) => CommandResult::Error(value.into()),
+            },
+        )
     }
 }
 

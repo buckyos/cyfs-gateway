@@ -6,13 +6,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cyfs_process_chain::FunctionResult;
 use tokio::sync::oneshot;
 
 use crate::resource::{Group, Groups, Scheduler};
-use crate::{Admission, WasmResourceGroup};
-
-type Outcome = Result<FunctionResult, String>;
+use crate::{Admission, FunctionError, Kind, Outcome, WasmResourceGroup, worker_timeout};
 
 struct Job {
     id: u64,
@@ -23,15 +20,20 @@ struct Job {
 }
 
 impl Job {
-    fn execute(self, running: Option<Running<'_>>) {
+    fn execute(mut self, running: Option<Running<'_>>) {
         if self.reply.is_closed() {
             return;
         }
         let result = if Instant::now() >= self.deadline {
-            Err("Wasm worker timed out".into())
+            Err(worker_timeout())
         } else {
-            catch_unwind(AssertUnwindSafe(self.run))
-                .unwrap_or_else(|_| Err("Wasm worker failed: task panicked".into()))
+            let _execution = self.permit.activity.start();
+            catch_unwind(AssertUnwindSafe(self.run)).unwrap_or_else(|_| {
+                Err(FunctionError::new(
+                    Kind::WorkerFailure,
+                    "Wasm worker failed: task panicked",
+                ))
+            })
         };
         // The next call from the same client may arrive immediately after send.
         drop(running);
@@ -160,7 +162,7 @@ impl WorkerPool {
         self.groups.get(name).cloned()
     }
 
-    pub(super) fn try_inline(&self, group: &Group) -> Result<Running<'_>, String> {
+    pub(super) fn try_inline(&self, group: &Group) -> Result<Running<'_>, FunctionError> {
         let accepted = self
             .queue
             .state
@@ -168,12 +170,17 @@ impl WorkerPool {
             .unwrap()
             .jobs
             .try_inline(group.index);
-        if !accepted {
-            return Err(format!(
-                "Wasm resource group '{}' max_running reached or worker queued",
-                group.name
-            ));
-        }
+        accepted.map_err(|kind| {
+            let reason = if kind == Kind::GroupRunning {
+                "max_running reached"
+            } else {
+                "worker queued"
+            };
+            FunctionError::new(
+                kind,
+                format!("Wasm resource group '{}' {reason}", group.name),
+            )
+        })?;
         Ok(Running {
             queue: &self.queue,
             group: group.index,
@@ -217,9 +224,9 @@ impl WorkerPool {
         }
         let outcome = tokio::time::timeout_at(deadline.into(), result)
             .await
-            .map_err(|_| "Wasm worker timed out")?;
+            .map_err(|_| worker_timeout())?;
         pending.id = None;
-        outcome.map_err(|_| "Wasm worker stopped")?
+        outcome.map_err(|_| FunctionError::new(Kind::WorkerFailure, "Wasm worker stopped"))?
     }
 }
 
@@ -240,7 +247,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::{FunctionValue, WasmRuntime};
+    use crate::{FunctionResult, FunctionValue, WasmRuntime};
 
     const LIMIT: Duration = Duration::from_secs(5);
 
@@ -325,7 +332,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err, "Wasm worker timed out");
+        assert_eq!(err.kind, Kind::WorkerTimeout);
         assert_eq!(runtime.permits.available_permits(), 1);
         running.abort();
         assert!(running.await.unwrap_err().is_cancelled());
@@ -364,7 +371,12 @@ mod tests {
         );
         let (started, result) = tokio::join!(ready, job);
         started.unwrap();
-        assert_eq!(result.unwrap_err(), "Wasm worker timed out");
+        assert_eq!(result.unwrap_err().kind, Kind::WorkerTimeout);
+        let stats = runtime.metrics().snapshot().totals;
+        assert_eq!(
+            (stats.inflight, stats.running, stats.execution.count),
+            (1, 1, 0)
+        );
         assert!(runtime.acquire().is_err());
         assert_eq!(runtime.permits.available_permits(), 1);
         release.send(()).unwrap();
@@ -375,6 +387,10 @@ mod tests {
             .run_worker(other.acquire().unwrap(), LIMIT, success)
             .await
             .unwrap();
+        let stats = runtime.metrics().snapshot();
+        let app = &stats.groups["app"].counters;
+        assert_eq!((app.inflight, app.running, app.execution.count), (0, 0, 1));
+        assert!(app.execution.max_ns > 0);
         runtime
             .run_worker(runtime.acquire().unwrap(), LIMIT, success)
             .await
@@ -394,7 +410,8 @@ mod tests {
             .run_worker(survivor.acquire().unwrap(), LIMIT, || panic!("test panic"))
             .await
             .unwrap_err();
-        assert!(error.contains("panicked"));
+        assert_eq!(error.kind, Kind::WorkerFailure);
+        assert!(error.message.contains("panicked"));
         survivor
             .run_worker(survivor.acquire().unwrap(), LIMIT, || {
                 assert!(thread::current().name().unwrap().starts_with("cyfs-wasm-"));

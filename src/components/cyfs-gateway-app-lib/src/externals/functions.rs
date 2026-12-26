@@ -1,6 +1,7 @@
 //! Load value-only functions independently of the JS command registry.
 use std::path::Path;
 
+use super::FunctionMetrics;
 use anyhow::{Result, anyhow};
 use cyfs_gateway_lib::ProcessChainExternals;
 use serde_json::Value;
@@ -9,14 +10,14 @@ pub(super) async fn register_pure_functions(
     registry: &ProcessChainExternals,
     base_dir: &Path,
     raw: &Value,
-) -> Result<()> {
+) -> Result<FunctionMetrics> {
     if raw.get("function_modules").is_none()
         && raw.get("functions").is_none()
         && raw.get("function_concurrency").is_none()
         && raw.get("function_worker_threads").is_none()
         && raw.get("function_resource_groups").is_none()
     {
-        return Ok(());
+        return Ok(FunctionMetrics::default());
     }
     #[cfg(not(feature = "wasm"))]
     {
@@ -30,13 +31,13 @@ pub(super) async fn register_pure_functions(
         let config = wasm::Config::parse(raw)?;
         let dir = base_dir.to_owned();
         // Compile the whole library off the async executor before attaching its exports.
-        let functions = tokio::task::spawn_blocking(move || config.load(&dir)).await??;
+        let (functions, metrics) = tokio::task::spawn_blocking(move || config.load(&dir)).await??;
         for (name, function) in functions {
             registry
                 .add_pure_function(&name, function)
                 .map_err(|e| anyhow!("{}", e.msg()))?;
         }
-        Ok(())
+        Ok(metrics)
     }
 }
 
@@ -138,7 +139,10 @@ mod wasm {
             Ok(config)
         }
 
-        pub(super) fn load(self, dir: &Path) -> Result<Vec<(String, PureFunctionRef)>> {
+        pub(super) fn load(
+            self,
+            dir: &Path,
+        ) -> Result<(Vec<(String, PureFunctionRef)>, super::FunctionMetrics)> {
             let runtime = if !self.groups.is_empty() {
                 // A dedicated queue lets us choose the next runnable group.
                 let threads = self.worker_threads.unwrap_or(self.concurrency.min(4));
@@ -180,7 +184,8 @@ mod wasm {
                     .map_err(|e| anyhow!("function_modules.{id} ({}): {e}", path.display()))?;
                 modules.insert(id, module);
             }
-            self.bindings
+            let functions = self
+                .bindings
                 .into_iter()
                 .map(|(name, binding)| {
                     let function = modules[&binding.module]
@@ -188,7 +193,13 @@ mod wasm {
                         .map_err(|e| anyhow!("functions.{name} ({}): {e}", binding.module))?;
                     Ok((name, function))
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()?;
+            Ok((
+                functions,
+                super::FunctionMetrics {
+                    wasm: Some(runtime.metrics()),
+                },
+            ))
         }
     }
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 #[cfg(feature = "wasm")]
 #[tokio::test]
 async fn wasm_bindings_keep_their_linked_version_across_reloads() {
+    use crate::build_externals_from_raw_config;
     use cyfs_gateway_lib::create_process_chain_executor;
 
     let dir = tempfile::tempdir().unwrap();
@@ -40,13 +41,13 @@ async fn wasm_bindings_keep_their_linked_version_across_reloads() {
             });
             generation["function_modules"]["lib"]["resource_group"] = json!("app");
         }
-        let registry = build_externals_from_raw_config(dir.path(), &generation)
+        let (registry, metrics) = build_externals_with_metrics(dir.path(), &generation)
             .await
             .unwrap();
         let (exec, _) = create_process_chain_executor(&chains, None, None, None, Some(registry))
             .await
             .unwrap();
-        versions.push((version, exec));
+        versions.push((version, exec, metrics));
     }
     std::fs::write(&file, b"invalid").unwrap();
     assert!(
@@ -54,8 +55,17 @@ async fn wasm_bindings_keep_their_linked_version_across_reloads() {
             .await
             .is_err()
     );
-    for (expected, exec) in versions {
+    assert_ne!(
+        versions[0].2.snapshot()["wasm"]["runtime_id"],
+        versions[1].2.snapshot()["wasm"]["runtime_id"]
+    );
+    for (expected, exec, metrics) in versions {
+        assert_eq!(metrics.snapshot()["wasm"]["totals"]["calls"], 0);
         assert_eq!(exec.execute_lib().await.unwrap().value(), expected);
+        let stats = metrics.snapshot();
+        let group = if expected == "old" { "app" } else { "default" };
+        assert_eq!(stats["wasm"]["groups"][group]["successes"], 1);
+        assert_eq!(stats["wasm"]["totals"]["inflight"], 0);
     }
 }
 
@@ -127,11 +137,12 @@ fn external_cmd_registry_rejects_builtin_method() {
         )),
     );
 
-    let err = handler
-        .register_external_cmd("reload", test_external_cmd_handler())
-        .unwrap_err();
-
-    assert_eq!(err.code(), ControlErrorCode::InvalidParams);
+    for name in ["reload", "get_function_metrics"] {
+        let err = handler
+            .register_external_cmd(name, test_external_cmd_handler())
+            .unwrap_err();
+        assert_eq!(err.code(), ControlErrorCode::InvalidParams);
+    }
 }
 
 #[test]

@@ -217,6 +217,23 @@ impl ProcessChainLibExecutor {
 
     /// Consume the executor and execute the process chain lib
     pub async fn execute_lib(self) -> Result<CommandResult, String> {
+        self.execute_lib_inner().await
+    }
+
+    /// Preserve the original string diagnostic and expose a machine-readable
+    /// cause to hosts without interpreting any user-controlled text.
+    pub async fn execute_lib_classified(
+        self,
+    ) -> Result<CommandResult, crate::ClassifiedExecutionError> {
+        self.execute_lib_inner()
+            .await
+            .map_err(|message| crate::ClassifiedExecutionError {
+                function_kind: self.context.current_pointer().function_failure(),
+                message,
+            })
+    }
+
+    async fn execute_lib_inner(&self) -> Result<CommandResult, String> {
         let mut final_result = CommandResult::success();
 
         let _lib_guard = ExecPointerLibGuard::new(

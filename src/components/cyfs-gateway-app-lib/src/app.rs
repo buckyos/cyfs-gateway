@@ -43,7 +43,6 @@ use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::fs::create_dir_all;
 use tokio::task;
 use url::Url;
 
@@ -323,9 +322,6 @@ pub fn read_login_token(server: &str) -> Option<String> {
     let profile = active_app_profile();
     let data_dir = get_buckyos_service_data_dir(profile.service_data_namespace).join("token_key");
     let token_dir = get_buckyos_service_data_dir(profile.service_data_namespace).join("cli_token");
-    if !token_dir.exists() {
-        let _ = create_dir_all(token_dir.as_path());
-    }
 
     if server.to_lowercase() == CONTROL_SERVER {
         let private_key = data_dir.join("private_key.pem");
@@ -363,13 +359,29 @@ pub fn read_login_token(server: &str) -> Option<String> {
 }
 
 fn save_login_token(server: &str, token: &str) {
+    if let Err(e) = write_login_token(server, token) {
+        error!("save login token failed: {}", e);
+    }
+}
+
+fn write_login_token(server: &str, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
     if server.to_lowercase() == CONTROL_SERVER {
-        return;
+        return Ok(());
     }
     let token_dir =
         get_buckyos_service_data_dir(active_app_profile().service_data_namespace).join("cli_token");
+    std::fs::create_dir_all(&token_dir)?;
     let token_file = token_dir.join(hex::encode(server.to_lowercase()));
-    let _ = std::fs::write(token_file, token);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(token_file)?.write_all(token.as_bytes())
 }
 
 struct StartTemplateArgs {
@@ -925,6 +937,13 @@ pub async fn gateway_app_main(app: &GatewayApp) -> Result<()> {
                 .short('s')
                 .help("server url")
                 .required(false)
+                .default_value(CONTROL_SERVER)))
+        .subcommand(Command::new("function-metrics")
+            .about("Print current function runtime and resource group metrics as JSON")
+            .arg(Arg::new("server")
+                .long("server")
+                .short('s')
+                .help("server url")
                 .default_value(CONTROL_SERVER)))
         .subcommand(Command::new("show")
             .about("Show config")
@@ -1520,7 +1539,18 @@ pub async fn gateway_app_main(app: &GatewayApp) -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            save_login_token(server.as_str(), login_result.as_str());
+            write_login_token(server, &login_result)?;
+            return Ok(());
+        }
+        Some(("function-metrics", sub_matches)) => {
+            let server = sub_matches.get_one::<String>("server").unwrap();
+            let client = GatewayControlClient::new(server, read_login_token(server));
+            let metrics = client
+                .get_function_metrics()
+                .await
+                .map_err(|e| anyhow!("{}", e.msg()))?;
+            println!("{}", serde_json::to_string_pretty(&metrics)?);
+            return Ok(());
         }
         Some(("show", sub_matches)) => match sub_matches.subcommand() {
             Some(("config", config_matches)) => {

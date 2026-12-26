@@ -20,6 +20,7 @@ cargo build --manifest-path "$module/sdk/Cargo.toml" --config "$module/sdk/compa
   --target-dir "$CARGO_TARGET_DIR/guest"
 out=$(mktemp -d)
 python3 -B -m unittest discover -s "$bench" -p 'test_*.py'
+python3 -B "$bench/verify_metrics.py"
 python3 -B "$bench/run.py" --out "$out/samples.jsonl"
 python3 -B "$bench/summarize.py" "$out/samples.jsonl"
 
@@ -28,6 +29,8 @@ python3 -B "$bench/run.py" --split-cpus --overload-only --out "$out/split.jsonl"
 python3 -B "$bench/summarize.py" "$out/split.jsonl"
 ```
 
+- [verify_metrics.py](verify_metrics.py) 独立验证[运行指标](../../README.md#执行错误与运行指标)。在本机临时控制端口分别验证未登录拒绝和登录后查询，再对 FIFO 和隔离组各发起 24 路并发、每路 12 次慢请求。对照请求前后两次快照，核对全局和组内的成功、拒绝、排队与执行样本数，并检查最终占用归零。
+- 校验脚本还在隔离组内用极低的燃料上限和 1 ms 的等待上限分别触发 500、504，等待 Worker 释放名额，再重载配置并验证新一代计数。若本机在 1 ms 内完成了整批运算，脚本会报告未触发超时。
 - `--out` 使用新文件，逐行写入。首行记录实验参数、检出版本和三个可执行产物的 SHA-256。后续每行对应一次独立的网关进程。汇总工具拒绝缺失、重复或计数不一致的样本。加 `--json` 获取结构化结果。
 - `--rounds 1 --seconds 1` 可快速检查所有路径。正式默认跑 4 轮，每项预热 1 秒，测量 5 秒。每轮调整场景顺序，并轮换配置执行顺序。同一轮各配置重放相同的目标发送时间表。
 - 可指定 `--gateway` 和 `--guests` 覆盖网关二进制文件和插件所在目录。若本机计算性能不同，可用 `--overload-rps` 调整持续过载的慢请求速率。确认 FIFO 进入饱和状态，并检查客户端发送延迟。
@@ -66,6 +69,6 @@ python3 -B "$bench/summarize.py" "$out/split.jsonl"
 
 - [发送端](traffic.py)为三类请求分别提供 8、8、32 个独立的 Linux 客户端进程和持久连接。每条连接同时最多一个请求，使用绝对单调时钟按固定时刻发送。上次调用过长时保留原定时间，迟发请求仍计入。各轮复用客户端进程，每项新建连接。
 - `ok_us` 是成功请求从实际开始发送到读完响应并校验的 P50、P95、P99，按最近秩计算。`scheduled_ok_p99_us` 从计划发送时刻起算，包含发压端迟发时间。`send_lag_p99_us` 与 `send_lag_max_us` 包括全部请求。若迟发显著，应先检查客户端容量或时钟调度。
-- 当前 HTTP 执行错误会返回 500。只有响应中明确包含 `Wasm concurrency limit reached` 或对应组的 `max_inflight reached` 才计为拒绝，分别记录为 `global` 和 `group`。`rejected_p99_us` 记录拒绝延迟。`worker_timeout` 单列并使汇总校验失败。网络异常、未知错误、状态码或 Location 不符会直接终止测试。
+- 校验 HTTP 状态、`X-Cyfs-Function-Error` 和 JSON 正文是否一致。503 / `global_concurrency` 和 429 / `group_inflight` 分别记为 `global` 和 `group`。`rejected_p99_us` 记录拒绝延迟。504 / `worker_timeout` 单列并使汇总校验失败。仅为复跑历史版本保留旧 500 文本识别。网络异常、未知错误、状态码或 Location 不符会直接终止测试。
 - [汇总](summarize.py)取各轮成功延迟分位数的中位数，同时保留 P99 的最小和最大值。拒绝率用总拒绝数除以总请求数，成功吞吐用成功总数除以全部测量窗口秒数。延迟按计划落在窗口内的请求统计，等待末尾请求全部返回。
 - CPU 为测量窗口内网关 PID 的用户态与内核态 CPU 增量除以实际墙钟时间，1 表示占用一个逻辑核。每 50 ms 读取一次该进程的 RSS，记录窗口开始、采样峰值、窗口结束，单位 KiB。汇总表取各轮 CPU 和采样峰值的中位数。统计不含压测客户端，客户端和网关仍共享同一台机器。

@@ -7,10 +7,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use crate::config_loader::GatewayConfigParserRef;
-use crate::{
-    AcmeConfig, AcmeHostConfig, GatewayNameClientConfig, TlsCA, build_externals_from_raw_config,
-    merge,
-};
+use crate::externals::{FunctionMetrics, build_externals_with_metrics};
+use crate::{AcmeConfig, AcmeHostConfig, GatewayNameClientConfig, TlsCA, merge};
 use crate::{
     CertStatusReport, GATEWAY_CONTROL_SERVER_CONFIG, GATEWAY_CONTROL_SERVER_KEY, GatewayAppProfile,
     GatewayComposition, GatewayRuntimeCapabilities, GatewayRuntimeServiceHandle,
@@ -720,8 +718,8 @@ impl GatewayFactory {
             get_gateway_main_config_dir()
         };
 
-        let externals =
-            build_externals_from_raw_config(base_dir.as_path(), &config.raw_config).await?;
+        let (externals, function_metrics) =
+            build_externals_with_metrics(base_dir.as_path(), &config.raw_config).await?;
 
         let chain_cmds = get_buckyos_system_etc_dir()
             .join(profile.template_namespace)
@@ -809,6 +807,7 @@ impl GatewayFactory {
             self.composition
                 .start_runtime_services(&config, &stack_manager, &cert_manager);
         let gateway = Arc::new(Gateway {
+            function_metrics: Mutex::new(function_metrics),
             config_file: config_file.map(|v| v.to_path_buf()),
             init_config: Mutex::new(init_config),
             config: Arc::new(Mutex::new(config)),
@@ -895,6 +894,7 @@ fn apply_zone_locker_bypass(dids: Vec<DID>) -> Result<()> {
 }
 
 pub struct Gateway {
+    function_metrics: Mutex<FunctionMetrics>,
     config_file: Option<PathBuf>,
     init_config: Mutex<GatewayConfig>,
     config: Arc<Mutex<GatewayConfig>>,
@@ -2840,8 +2840,8 @@ impl Gateway {
             get_gateway_main_config_dir()
         };
 
-        let externals =
-            build_externals_from_raw_config(base_dir.as_path(), &config.raw_config).await?;
+        let (externals, function_metrics) =
+            build_externals_with_metrics(base_dir.as_path(), &config.raw_config).await?;
 
         let global_process_chains =
             build_global_process_chains_from_config(&config.global_process_chains).await?;
@@ -3085,7 +3085,14 @@ impl Gateway {
             self.composition
                 .start_runtime_services(&config, &self.stack_manager, &cert_manager);
         *self.config.lock().unwrap() = config;
+        *self.function_metrics.lock().unwrap() = function_metrics;
         Ok(())
+    }
+
+    /// Only the current configuration's collector is visible to control clients.
+    pub fn get_function_metrics(&self) -> Value {
+        let metrics = self.function_metrics.lock().unwrap().clone();
+        metrics.snapshot()
     }
 
     /// Every host a TLS stack or ACME is configured with.
@@ -3214,6 +3221,7 @@ impl GatewayCmdHandler {
             "get_config"
                 | "get_init_config"
                 | "get_system_info"
+                | "get_function_metrics"
                 | "get_cert_status"
                 | "restart_cert_order"
                 | "collection_list"
@@ -3620,6 +3628,7 @@ impl GatewayControlCmdHandler for GatewayCmdHandler {
             "get_init_config" => gateway
                 .get_init_config()
                 .map_err(|e| cmd_err!(ControlErrorCode::Failed, "{}", e)),
+            "get_function_metrics" => Ok(gateway.get_function_metrics()),
             "get_cert_status" => serde_json::to_value(gateway.get_cert_status())
                 .map_err(into_cmd_err!(ControlErrorCode::SerializeFailed)),
             "restart_cert_order" => {

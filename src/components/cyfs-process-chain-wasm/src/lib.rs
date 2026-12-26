@@ -3,12 +3,14 @@
 mod codec;
 #[cfg(test)]
 mod group_tests;
+mod metrics;
 mod resource;
 mod worker;
 
+pub use metrics::{WasmCounters, WasmGroupSnapshot, WasmMetrics, WasmMetricsSnapshot, WasmTiming};
 pub use resource::WasmResourceGroup;
 
-/// Measure the actual private paths without adding clocks to production calls.
+/// Expose the private paths for isolated benchmarks.
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub mod benchmark {
@@ -22,20 +24,22 @@ pub mod benchmark {
     pub async fn offload(runtime: &super::WasmRuntime) -> Result<super::FunctionResult, String> {
         runtime
             .run_worker(
-                runtime.acquire()?,
+                runtime.acquire().map_err(|e| e.message)?,
                 std::time::Duration::from_secs(1),
                 || Ok(super::FunctionResult::Success(super::FunctionValue::Null)),
             )
             .await
+            .map_err(|e| e.message)
     }
 }
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cyfs_process_chain::{
-    FunctionResult, FunctionValue, MAX_FUNCTION_BYTES, PureFunction, PureFunctionRef,
+    FunctionError, FunctionErrorKind as Kind, FunctionResult, FunctionValue, MAX_FUNCTION_BYTES,
+    PureFunction, PureFunctionRef,
 };
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -48,6 +52,21 @@ use wasmparser::{Parser, Payload};
 pub const ABI: &str = "pc-v1";
 pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_INITIAL_MEMORY_BYTES: u64 = 2 * 1024 * 1024;
+
+type Outcome = Result<FunctionResult, FunctionError>;
+
+fn worker_timeout() -> FunctionError {
+    FunctionError::new(Kind::WorkerTimeout, "Wasm worker timed out")
+}
+
+fn guest_error(name: &str, error: wasmi::Error) -> FunctionError {
+    let kind = match error.as_trap_code() {
+        Some(wasmi::TrapCode::OutOfFuel) => Kind::FuelExhausted,
+        Some(wasmi::TrapCode::GrowthOperationLimited) => Kind::MemoryLimit,
+        _ => Kind::GuestTrap,
+    };
+    FunctionError::new(kind, format!("{name}: {error}"))
+}
 
 #[derive(Clone, Copy, Default, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,19 +121,39 @@ pub struct WasmRuntime {
     permits: Arc<Semaphore>,
     workers: Option<Arc<worker::WorkerPool>>,
     group: Option<Arc<resource::Group>>,
+    metrics: Arc<WasmMetrics>,
+    counters: Arc<metrics::Counters>,
 }
 
 // Both permits travel with the job until the actual computation ends.
 struct Admission {
+    activity: metrics::Activity,
     _global: OwnedSemaphorePermit,
     group: Option<(usize, OwnedSemaphorePermit)>,
 }
 
 impl WasmRuntime {
     pub fn new(max_concurrent: usize) -> Result<Self, String> {
+        Self::build(max_concurrent, None, BTreeMap::new())
+    }
+
+    fn build(
+        max_concurrent: usize,
+        threads: Option<usize>,
+        groups: BTreeMap<String, WasmResourceGroup>,
+    ) -> Result<Self, String> {
         if !(1..=256).contains(&max_concurrent) {
             return Err("Wasm concurrency must be between 1 and 256".into());
         }
+        if threads.is_some_and(|n| !(1..=max_concurrent).contains(&n)) {
+            return Err(format!(
+                "Wasm worker threads must be between 1 and {max_concurrent}"
+            ));
+        }
+        let metrics = WasmMetrics::new(max_concurrent, threads, &groups);
+        let workers = threads
+            .map(|n| worker::WorkerPool::new(n, max_concurrent, groups).map(Arc::new))
+            .transpose()?;
         let mut config = Config::default();
         config
             .consume_fuel(true)
@@ -124,8 +163,12 @@ impl WasmRuntime {
         Ok(Self {
             engine: Engine::new(&config),
             permits: Arc::new(Semaphore::new(max_concurrent)),
-            workers: None,
-            group: None,
+            group: workers
+                .as_ref()
+                .and_then(|pool| pool.group(resource::DEFAULT_GROUP)),
+            workers,
+            counters: metrics.counters(resource::DEFAULT_GROUP),
+            metrics,
         })
     }
 
@@ -142,16 +185,12 @@ impl WasmRuntime {
         threads: usize,
         groups: BTreeMap<String, WasmResourceGroup>,
     ) -> Result<Self, String> {
-        let mut runtime = Self::new(max_concurrent)?;
-        if !(1..=max_concurrent).contains(&threads) {
-            return Err(format!(
-                "Wasm worker threads must be between 1 and {max_concurrent}"
-            ));
-        }
-        let pool = worker::WorkerPool::new(threads, max_concurrent, groups)?;
-        runtime.group = pool.group(resource::DEFAULT_GROUP);
-        runtime.workers = Some(Arc::new(pool));
-        Ok(runtime)
+        Self::build(max_concurrent, Some(threads), groups)
+    }
+
+    /// All scoped handles for the same runtime share this read-only collector.
+    pub fn metrics(&self) -> Arc<WasmMetrics> {
+        self.metrics.clone()
     }
 
     /// Bind subsequent loads to a group without creating new limits or threads.
@@ -164,22 +203,22 @@ impl WasmRuntime {
             .ok_or_else(|| format!("unknown Wasm resource group '{name}'"))?;
         Ok(Self {
             group: Some(group),
+            counters: self.metrics.counters(name),
             ..self.clone()
         })
     }
 
-    fn acquire(&self) -> Result<Admission, String> {
+    fn acquire(&self) -> Result<Admission, FunctionError> {
         // A group already at its limit must not consume another group's slot.
         let group = match &self.group {
             Some(group) => Some((group.index, group.acquire()?)),
             None => None,
         };
-        let global = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "Wasm concurrency limit reached")?;
+        let global = self.permits.clone().try_acquire_owned().map_err(|_| {
+            FunctionError::new(Kind::GlobalConcurrency, "Wasm concurrency limit reached")
+        })?;
         Ok(Admission {
+            activity: metrics::Activity::admitted(&self.counters),
             _global: global,
             group,
         })
@@ -187,28 +226,43 @@ impl WasmRuntime {
 
     async fn run_worker(
         &self,
-        permit: Admission,
+        mut permit: Admission,
         timeout: Duration,
-        run: impl FnOnce() -> Result<FunctionResult, String> + Send + 'static,
-    ) -> Result<FunctionResult, String> {
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|_| "Wasm worker execution requires Tokio")?;
+        run: impl FnOnce() -> Outcome + Send + 'static,
+    ) -> Outcome {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            FunctionError::new(Kind::WorkerFailure, "Wasm worker execution requires Tokio")
+        })?;
+        permit.activity.enqueue();
         if let Some(workers) = &self.workers {
             return workers.invoke(permit, timeout, run).await;
         }
         // Keep the permit until computation actually stops, including on caller cancellation.
-        let mut task = runtime.spawn_blocking(move || {
-            let _permit = permit;
+        let deadline = Instant::now() + timeout;
+        let task = runtime.spawn_blocking(move || {
+            let mut permit = permit;
+            if Instant::now() >= deadline {
+                return Err(worker_timeout());
+            }
+            let _execution = permit.activity.start();
             run()
         });
-        match tokio::time::timeout(timeout, &mut task).await {
-            Ok(result) => result.map_err(|e| format!("Wasm worker failed: {e}"))?,
-            Err(_) => {
-                // Cancels queued work. Running code is still subject to fuel.
-                task.abort();
-                Err("Wasm worker timed out".into())
+        // A dropped caller must also abort a task still in Tokio's blocking queue.
+        struct Cancel(tokio::task::JoinHandle<Outcome>);
+        impl Drop for Cancel {
+            fn drop(&mut self) {
+                if !self.0.is_finished() {
+                    self.0.abort();
+                }
             }
         }
+        let mut task = Cancel(task);
+        tokio::time::timeout_at(deadline.into(), &mut task.0)
+            .await
+            .map_err(|_| worker_timeout())?
+            .map_err(|e| {
+                FunctionError::new(Kind::WorkerFailure, format!("Wasm worker failed: {e}"))
+            })?
     }
 
     pub fn load(&self, bytes: &[u8], limits: WasmLimits) -> Result<WasmModule, String> {
@@ -290,39 +344,50 @@ impl Loaded {
         Ok((store, instance))
     }
 
-    fn call(&self, name: &str, args: &[FunctionValue]) -> Result<FunctionResult, String> {
-        let input = codec::encode(args, self.limits.input_bytes)?;
-        let (mut store, instance) = self.instantiate()?;
+    fn call(&self, name: &str, args: &[FunctionValue]) -> Outcome {
+        let input = codec::encode(args, self.limits.input_bytes)
+            .map_err(|e| FunctionError::new(Kind::InvalidInput, e))?;
+        let (mut store, instance) = self
+            .instantiate()
+            .map_err(|e| FunctionError::new(Kind::Runtime, e))?;
         let memory = instance
             .get_memory(&store, "memory")
-            .ok_or("missing memory")?;
+            .ok_or_else(|| FunctionError::new(Kind::Runtime, "missing memory"))?;
         let alloc = instance
             .get_typed_func::<i32, i32>(&store, "pc_alloc")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| FunctionError::new(Kind::Runtime, e.to_string()))?;
         let func = instance
             .get_typed_func::<(i32, i32), i64>(&store, name)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| FunctionError::new(Kind::Runtime, e.to_string()))?;
         let len = input.len() as i32;
         let ptr = alloc
             .call(&mut store, len)
-            .map_err(|e| format!("pc_alloc: {e}"))?;
+            .map_err(|e| guest_error("pc_alloc", e))?;
         memory
             .write(&mut store, ptr as u32 as usize, &input)
-            .map_err(|_| "pc_alloc returned an invalid input range")?;
+            .map_err(|_| {
+                FunctionError::new(
+                    Kind::InvalidOutput,
+                    "pc_alloc returned an invalid input range",
+                )
+            })?;
         let out = func
             .call(&mut store, (ptr, len))
-            .map_err(|e| format!("{name}: {e}"))? as u64;
+            .map_err(|e| guest_error(name, e))? as u64;
         let offset = (out >> 32) as usize;
         let size = out as u32 as usize;
         if size > self.limits.output_bytes {
-            return Err("Wasm output exceeds byte limit".into());
+            return Err(FunctionError::new(
+                Kind::InvalidOutput,
+                "Wasm output exceeds byte limit",
+            ));
         }
         let data = memory
             .data(&store)
             .get(offset..)
             .and_then(|tail| tail.get(..size))
-            .ok_or("invalid Wasm output range")?;
-        codec::decode(data)
+            .ok_or_else(|| FunctionError::new(Kind::InvalidOutput, "invalid Wasm output range"))?;
+        codec::decode(data).map_err(|e| FunctionError::new(Kind::InvalidOutput, e))
     }
 }
 
@@ -367,13 +432,31 @@ struct WasmFunction {
 #[async_trait::async_trait]
 impl PureFunction for WasmFunction {
     async fn invoke(&self, args: Vec<FunctionValue>) -> Result<FunctionResult, String> {
+        self.measured(args).await.map_err(|e| e.message)
+    }
+
+    async fn invoke_classified(&self, args: Vec<FunctionValue>) -> Outcome {
+        self.measured(args).await
+    }
+}
+
+impl WasmFunction {
+    async fn measured(&self, args: Vec<FunctionValue>) -> Outcome {
+        let caller = self.module.runtime.counters.begin();
+        let result = self.execute(args).await;
+        caller.finish(&result);
+        result
+    }
+
+    async fn execute(&self, args: Vec<FunctionValue>) -> Outcome {
         let runtime = &self.module.runtime;
-        let permit = runtime.acquire()?;
+        let mut permit = runtime.acquire()?;
         if matches!(self.execution, WasmExecution::Inline) {
             let _running = match (&runtime.workers, &runtime.group) {
                 (Some(pool), Some(group)) => Some(pool.try_inline(group)?),
                 _ => None,
             };
+            let _execution = permit.activity.start();
             return self.module.loaded.call(&self.name, &args);
         }
         let module = self.module.loaded.clone();
@@ -422,6 +505,9 @@ mod tests {
             for f in [worker, inline] {
                 assert!(f.invoke(vec![]).await.unwrap_err().contains("concurrency"));
             }
+            let stats = runtime.metrics().snapshot().totals;
+            assert_eq!(stats.rejections["global_concurrency"], 2);
+            assert_eq!((stats.queue_wait.count, stats.execution.count), (0, 0));
         }
     }
 
@@ -461,6 +547,11 @@ mod tests {
             assert!(result.unwrap_err().contains("timed out"));
             // Flush the blocking queue before checking the cancelled job's permit.
             tokio::task::spawn_blocking(|| {}).await.unwrap();
+            let stats = runtime.metrics().snapshot().totals;
+            assert_eq!(stats.failures["worker_timeout"], 1);
+            assert_eq!(stats.dropped_before_start, 1);
+            assert_eq!((stats.queue_wait.count, stats.execution.count), (1, 0));
+            assert_eq!((stats.inflight, stats.queued, stats.running), (0, 0, 0));
             assert_eq!(runtime.permits.available_permits(), 1);
             let next = test_function(&runtime, WasmLimits::default());
             assert_eq!(

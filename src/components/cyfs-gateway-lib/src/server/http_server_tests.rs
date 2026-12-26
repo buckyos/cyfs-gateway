@@ -2905,6 +2905,118 @@ async fn test_slow_upload_is_not_charged_against_response_head_budget() {
 }
 
 #[tokio::test]
+async fn function_errors_use_host_codes_in_both_hooks_and_preserve_dispatch() {
+    use cyfs_process_chain::{
+        FunctionError, FunctionErrorKind as Kind, FunctionResult, FunctionValue, PureFunction,
+    };
+
+    struct Failing(Kind);
+
+    struct Legacy;
+
+    #[async_trait::async_trait]
+    impl PureFunction for Legacy {
+        async fn invoke(&self, _: Vec<FunctionValue>) -> Result<FunctionResult, String> {
+            Err("private: Wasm concurrency limit reached".into())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PureFunction for Failing {
+        async fn invoke(&self, _: Vec<FunctionValue>) -> Result<FunctionResult, String> {
+            Err("Wasm concurrency limit reached".into())
+        }
+
+        async fn invoke_classified(
+            &self,
+            _: Vec<FunctionValue>,
+        ) -> Result<FunctionResult, FunctionError> {
+            // A message that would give the wrong status if interpreted as a code.
+            Err(FunctionError::new(
+                self.0,
+                "private: Wasm concurrency limit reached",
+            ))
+        }
+    }
+
+    fn chain(script: &str) -> ProcessChainConfigs {
+        serde_json::from_value(serde_json::json!([{
+            "id": "main", "blocks": [{"id": "entry", "block": script}]
+        }]))
+        .unwrap()
+    }
+
+    let manager = Arc::new(ServerManager::new());
+    for (kind, expected) in [
+        (Kind::GlobalConcurrency, 503),
+        (Kind::GroupInflight, 429),
+        (Kind::GroupRunning, 429),
+        (Kind::GroupBacklog, 429),
+        (Kind::WorkerTimeout, 504),
+        (Kind::FuelExhausted, 500),
+        (Kind::MemoryLimit, 500),
+        (Kind::GuestTrap, 500),
+        (Kind::InvalidInput, 500),
+        (Kind::InvalidOutput, 500),
+        (Kind::WorkerFailure, 500),
+        (Kind::CallBudget, 500),
+        (Kind::Runtime, 500),
+    ] {
+        let registry = Arc::new(ProcessChainExternals::new());
+        let function: Arc<dyn PureFunction> = if kind == Kind::Runtime {
+            Arc::new(Legacy)
+        } else {
+            Arc::new(Failing(kind))
+        };
+        registry.add_pure_function("failed_func", function).unwrap();
+        for post in [false, true] {
+            let mut builder = ProcessChainHttpServer::builder()
+                .id("classified")
+                .version("HTTP/1.1")
+                .server_mgr(Arc::downgrade(&manager))
+                .tunnel_manager(TunnelManager::new())
+                .externals(registry.clone());
+            builder = if post {
+                builder
+                    .hook_point(chain(r#"return "redirect /ok";"#))
+                    .post_hook_point(chain("call failed_func;"))
+            } else {
+                builder.hook_point(chain("local x=$(failed_func);"))
+            };
+            let server = builder.build().await.unwrap();
+            for dispatch in [false, true] {
+                let req = http::Request::builder()
+                    .uri(if dispatch {
+                        "/test?dispatch-status=1"
+                    } else {
+                        "/test"
+                    })
+                    .header("host", "shop.example.org")
+                    .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+                    .unwrap();
+                let response = server
+                    .serve_request(req, StreamInfo::default())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), expected, "{kind:?}, post={post}");
+                assert_eq!(response.headers()["x-cyfs-function-error"], kind.as_str());
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert!(!String::from_utf8_lossy(&body).contains("private"));
+                if dispatch {
+                    serde_json::from_slice::<ndn_lib::CyfsDispatchResult>(&body).unwrap();
+                } else {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        serde_json::json!({"error": kind.as_str()})
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_process_chain_http_server_redirect_default_status() {
     let mock_server_mgr = Arc::new(ServerManager::new());
     let chains = r#"

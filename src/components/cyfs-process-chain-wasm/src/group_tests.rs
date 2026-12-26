@@ -81,6 +81,11 @@ async fn slow_group_cannot_block_another_group_or_escape_via_aliases_or_inline()
             .contains("max_running")
     );
     let queued = enqueue(first.invoke(vec![])).await;
+    let stats = slow.metrics().snapshot();
+    assert_eq!(stats.runtime_id, rt.metrics().snapshot().runtime_id);
+    let active = &stats.groups["slow"].counters;
+    assert_eq!((active.inflight, active.queued, active.running), (2, 1, 1));
+    assert_eq!(active.rejections["group_running"], 1);
     for f in [&alias, &other, &inline] {
         let err = f.invoke(vec![]).await.unwrap_err();
         assert!(
@@ -114,6 +119,14 @@ async fn slow_group_cannot_block_another_group_or_escape_via_aliases_or_inline()
             .contains("max_inflight")
     );
     assert!(slow.acquire().is_ok());
+    let stats = rt.metrics().snapshot();
+    let group = &stats.groups["slow"].counters;
+    assert_eq!(group.rejections["group_inflight"], 3);
+    assert_eq!(group.rejections["group_running"], 1);
+    assert_eq!(group.successes, 3);
+    assert_eq!(stats.totals.rejections["global_concurrency"], 1);
+    assert_eq!(stats.totals.rejections["group_inflight"], 4);
+    assert_eq!((group.inflight, group.queued, group.running), (0, 0, 0));
 }
 
 #[tokio::test]
@@ -132,13 +145,38 @@ async fn inline_completion_wakes_waiters_and_cancelled_jobs_return_both_permits(
         .unwrap();
     let cancelled = enqueue(function.invoke(vec![])).await;
     drop(cancelled);
-    let error = rt
-        .run_worker(rt.acquire().unwrap(), Duration::from_millis(5), || {
-            panic!("an expired queued job must never run")
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(error, "Wasm worker timed out");
+    let timeout = rt
+        .load(
+            &wat::parse_str(include_str!("../tests/functions.wat")).unwrap(),
+            WasmLimits {
+                worker_timeout_ms: 5,
+                ..WasmLimits::default()
+            },
+        )
+        .unwrap()
+        .function("state")
+        .unwrap();
+    let error = timeout.invoke_classified(vec![]).await.unwrap_err();
+    assert_eq!(error.kind, Kind::WorkerTimeout);
+    let stats = rt.metrics().snapshot().totals;
+    assert_eq!(
+        (
+            stats.calls,
+            stats.cancelled,
+            stats.failures["worker_timeout"]
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        (
+            stats.dropped_before_start,
+            stats.queued,
+            stats.execution.count
+        ),
+        (2, 0, 0)
+    );
+    assert_eq!(stats.queue_wait.count, 2);
+    assert!(stats.queue_wait.max_ns > 0);
     let queued = enqueue(function.invoke(vec![])).await;
     drop(inline);
     drop(held);
@@ -147,6 +185,16 @@ async fn inline_completion_wakes_waiters_and_cancelled_jobs_return_both_permits(
         FunctionResult::Success(FunctionValue::Int(1))
     );
     assert_eq!(rt.permits.available_permits(), 2);
+    let stats = rt.metrics().snapshot().totals;
+    assert_eq!((stats.inflight, stats.queued, stats.running), (0, 0, 0));
+    assert_eq!(
+        (
+            stats.successes,
+            stats.execution.count,
+            stats.queue_wait.count
+        ),
+        (1, 1, 3)
+    );
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@
         (i64.add (i64.const 0x3fe00000002) (i64.extend_i32_u (local.get 1))))
     (func (export "spin") (param i32 i32) (result i64)
         (loop $again br $again) unreachable)
+    (func (export "trap") (param i32 i32) (result i64) unreachable)
     (func (export "grow") (param i32 i32) (result i64)
         (drop (memory.grow (i32.const 1))) i64.const 3)
     (func (export "bad_ptr") (param i32 i32) (result i64) i64.const 0xffffffff00000003)

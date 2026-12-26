@@ -68,11 +68,23 @@ def config(port, guests, mode):
     return cfg
 
 
-def classify(role, status, location, body):
+def classify(role, status, location, body, code=None):
     if status == 302 and location == f"/ok/{role}":
         return "ok"
-    # The current HTTP adapter maps *all* execution errors to 500. Never
-    # infer admission failures just from a status code or a dropped socket.
+    # Require the expected status AND stable host code. Never treat an
+    # arbitrary upstream 429/503, guest message or closed socket as a rejection.
+    if code is not None:
+        if json.loads(body) != {"error": code}:
+            raise RuntimeError("inconsistent gateway function error payload")
+        result = {
+            (503, "global_concurrency"): "global",
+            (429, "group_inflight"): "group",
+            (504, "worker_timeout"): "worker_timeout",
+        }.get((status, code))
+        if result is None:
+            raise RuntimeError(f"unexpected function failure {status} {code}")
+        return result
+    # Compatibility with the pre-classification gateway used for samples.jsonl.
     if status == 500:
         if b"Wasm concurrency limit reached" in body:
             return "global"
@@ -83,11 +95,15 @@ def classify(role, status, location, body):
     raise RuntimeError(f"unexpected {role} HTTP {status}, location={location}, body={body[:400]!r}")
 
 
-def request(conn, role):
+def request(conn, role, *, require_codes=False):
     conn.request("GET", PATHS[role], headers={"Host": "shop.example.org"})
     response = conn.getresponse()
     body = response.read()
-    return classify(role, response.status, response.getheader("Location"), body)
+    code = response.getheader("X-Cyfs-Function-Error")
+    if require_codes and response.status != 302:
+        if not code or response.getheader("Cache-Control") != "no-store":
+            raise RuntimeError(f"missing function error headers for {response.status}")
+    return classify(role, response.status, response.getheader("Location"), body, code)
 
 
 def probe(proc, port):
@@ -107,13 +123,16 @@ def probe(proc, port):
 
 
 @contextmanager
-def gateway(binary, guests, mode):
+def gateway(binary, guests, mode, *, configure=None):
     with tempfile.TemporaryDirectory(prefix="cyfs-mix-") as tmp:
         with socket.socket() as sock:
             sock.bind((ADDRESS, 0))
             port = sock.getsockname()[1]
         path = Path(tmp) / "gateway.json"
-        path.write_text(json.dumps(config(port, guests, mode)))
+        cfg = config(port, guests, mode)
+        if configure is not None:
+            configure(cfg)
+        path.write_text(json.dumps(cfg))
         env = dict(os.environ, BUCKYOS_ROOT=tmp, HOME=tmp, TMPDIR=tmp,
                    BUCKY_LOG="off", TOKIO_WORKER_THREADS="4")
         with tempfile.TemporaryFile() as log:

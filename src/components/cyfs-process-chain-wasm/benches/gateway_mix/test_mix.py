@@ -20,6 +20,17 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 classify("slow", *response)
 
+    def test_classified_response_requires_status_header_and_body_to_agree(self):
+        for status, code, expected in [(503, "global_concurrency", "global"),
+                                       (429, "group_inflight", "group"),
+                                       (504, "worker_timeout", "worker_timeout")]:
+            payload = ('{"error":"' + code + '"}').encode()
+            self.assertEqual(classify("normal", status, None, payload, code), expected)
+            for bad_status, bad_body, header in [(500, payload, code), (status, payload, None),
+                                                  (status, b'{"error":"guest_trap"}', code)]:
+                with self.assertRaises(RuntimeError):
+                    classify("normal", bad_status, None, bad_body, header)
+
     def test_fast_rejections_do_not_improve_success_latency(self):
         samples = [("group", 0, 1000)] * 100 + [("ok", 250_000, 2_000_000)]
         result = stats(samples, 101)

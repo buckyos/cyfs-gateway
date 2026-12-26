@@ -298,6 +298,11 @@ impl GatewayControlClient {
         self.call("get_system_info", Value::Null).await
     }
 
+    /// Authenticated, runtime-scoped function metrics for the active configuration.
+    pub async fn get_function_metrics(&self) -> ControlResult<Value> {
+        self.call("get_function_metrics", Value::Null).await
+    }
+
     pub async fn remove_rule(&self, id: &str) -> ControlResult<Value> {
         let mut params = HashMap::new();
         params.insert("id", id);

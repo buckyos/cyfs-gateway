@@ -15,6 +15,7 @@
 #   custom_auth: ./scripts/custom_auth.js
 
 # Optional value-only extensions (build with --features wasm)
+# Inspect runtime and per-group metrics with cyfs_gateway function-metrics
 # execution_budget:
 #   max_function_calls: 64  # per executor fork, defaults to 16 with Wasm bindings
 # function_concurrency: 8

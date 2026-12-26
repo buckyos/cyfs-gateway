@@ -85,6 +85,9 @@ impl ExecPointerInner {
 #[derive(Default)]
 struct ExecPointerStack {
     stack: Vec<ExecPointerInner>, // Stack of execution pointers
+    // Shared only by nested calls. Each top-level executor fork has a fresh
+    // stack. Preserve the fatal kind across the DSL's string context wrappers.
+    function_failure: Option<crate::FunctionErrorKind>,
 }
 
 impl ExecPointerStack {
@@ -186,6 +189,14 @@ pub struct ExecPointer {
 }
 
 impl ExecPointer {
+    pub(crate) fn set_function_failure(&self, kind: crate::FunctionErrorKind) {
+        self.stack.write().unwrap().function_failure = Some(kind);
+    }
+
+    pub(crate) fn function_failure(&self) -> Option<crate::FunctionErrorKind> {
+        self.stack.read().unwrap().function_failure
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

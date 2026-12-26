@@ -71,15 +71,39 @@ fn validate_names(raw: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Build privately, then publish the complete registry only if all sources succeeded.
+/// Does not own the registry, compiled code or worker pool.
+#[derive(Clone, Default)]
+pub(crate) struct FunctionMetrics {
+    #[cfg(feature = "wasm")]
+    wasm: Option<Arc<cyfs_process_chain_wasm::WasmMetrics>>,
+}
+
+impl FunctionMetrics {
+    pub(crate) fn snapshot(&self) -> Value {
+        #[cfg(feature = "wasm")]
+        let wasm = self.wasm.as_ref().map(|metrics| metrics.snapshot());
+        #[cfg(not(feature = "wasm"))]
+        let wasm = Value::Null;
+        serde_json::json!({"version": 1, "wasm": wasm})
+    }
+}
+
 pub async fn build_externals_from_raw_config(
     base_dir: &Path,
     raw_config: &Value,
 ) -> Result<ProcessChainExternalsRef> {
+    Ok(build_externals_with_metrics(base_dir, raw_config).await?.0)
+}
+
+/// Build privately, then publish the complete registry only if all sources succeeded.
+pub(crate) async fn build_externals_with_metrics(
+    base_dir: &Path,
+    raw_config: &Value,
+) -> Result<(ProcessChainExternalsRef, FunctionMetrics)> {
     validate_names(raw_config)?;
     let limits = execution_limits(raw_config)?;
     let registry = ProcessChainExternals::new().with_execution_limits(limits);
-    functions::register_pure_functions(&registry, base_dir, raw_config).await?;
+    let metrics = functions::register_pure_functions(&registry, base_dir, raw_config).await?;
     js::register_js_externals(&registry, base_dir, raw_config.get("js_externals")).await?;
-    Ok(Arc::new(registry))
+    Ok((Arc::new(registry), metrics))
 }

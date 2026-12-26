@@ -1,6 +1,90 @@
 use super::Context;
 use std::fmt::{Display, Formatter};
 
+/// Host failures only. A guest's business error is still FunctionResult::Error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum FunctionErrorKind {
+    GlobalConcurrency,
+    GroupInflight,
+    GroupRunning,
+    GroupBacklog,
+    WorkerTimeout,
+    WorkerFailure,
+    FuelExhausted,
+    MemoryLimit,
+    GuestTrap,
+    InvalidInput,
+    InvalidOutput,
+    CallBudget,
+    Runtime,
+}
+
+impl FunctionErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GlobalConcurrency => "global_concurrency",
+            Self::GroupInflight => "group_inflight",
+            Self::GroupRunning => "group_running",
+            Self::GroupBacklog => "group_backlog",
+            Self::WorkerTimeout => "worker_timeout",
+            Self::WorkerFailure => "worker_failure",
+            Self::FuelExhausted => "fuel_exhausted",
+            Self::MemoryLimit => "memory_limit",
+            Self::GuestTrap => "guest_trap",
+            Self::InvalidInput => "invalid_input",
+            Self::InvalidOutput => "invalid_output",
+            Self::CallBudget => "call_budget",
+            Self::Runtime => "runtime",
+        }
+    }
+
+    pub fn is_rejection(self) -> bool {
+        matches!(
+            self,
+            Self::GlobalConcurrency | Self::GroupInflight | Self::GroupRunning | Self::GroupBacklog
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct FunctionError {
+    pub kind: FunctionErrorKind,
+    pub message: String,
+}
+
+impl FunctionError {
+    pub fn new(kind: FunctionErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for FunctionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FunctionError {}
+
+/// The original diagnostic can include DSL source and is for the host only.
+#[derive(Debug)]
+pub struct ClassifiedExecutionError {
+    pub function_kind: Option<FunctionErrorKind>,
+    pub message: String,
+}
+
+impl std::fmt::Display for ClassifiedExecutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClassifiedExecutionError {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcessChainErrorCode {
     Unknown,

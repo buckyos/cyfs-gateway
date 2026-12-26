@@ -3,17 +3,28 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use crate::{FunctionError, Kind};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Per-runtime hard limits and relative weight for competing Worker queues.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WasmResourceGroup {
     pub max_inflight: usize,
     pub max_running: usize,
     #[serde(default = "unit_weight")]
     pub weight: u16,
+}
+
+impl WasmResourceGroup {
+    pub(super) fn unrestricted(max: usize) -> Self {
+        Self {
+            max_inflight: max,
+            max_running: max,
+            weight: 1,
+        }
+    }
 }
 
 fn unit_weight() -> u16 {
@@ -29,11 +40,13 @@ pub(super) struct Group {
 }
 
 impl Group {
-    pub fn acquire(&self) -> Result<OwnedSemaphorePermit, String> {
-        self.inflight
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| format!("Wasm resource group '{}' max_inflight reached", self.name))
+    pub fn acquire(&self) -> Result<OwnedSemaphorePermit, FunctionError> {
+        self.inflight.clone().try_acquire_owned().map_err(|_| {
+            FunctionError::new(
+                Kind::GroupInflight,
+                format!("Wasm resource group '{}' max_inflight reached", self.name),
+            )
+        })
     }
 }
 
@@ -67,11 +80,7 @@ impl<T> Scheduler<T> {
         }
         config
             .entry(DEFAULT_GROUP.into())
-            .or_insert(WasmResourceGroup {
-                max_inflight: max_concurrent,
-                max_running: max_concurrent,
-                weight: 1,
-            });
+            .or_insert(WasmResourceGroup::unrestricted(max_concurrent));
         let mut lines = Vec::with_capacity(config.len());
         for (name, limits) in config {
             if name.trim().is_empty() || name.trim() != name {
@@ -187,16 +196,19 @@ impl<T> Scheduler<T> {
     }
 
     // Inline cannot wait on a worker or jump ahead of its own backlog.
-    pub fn try_inline(&mut self, index: usize) -> bool {
+    pub fn try_inline(&mut self, index: usize) -> Result<(), Kind> {
         let Self::Fair { lines, .. } = self else {
             unreachable!()
         };
         let line = &mut lines[index];
-        if line.running >= line.max_running || !line.pending.is_empty() {
-            return false;
+        if line.running >= line.max_running {
+            return Err(Kind::GroupRunning);
+        }
+        if !line.pending.is_empty() {
+            return Err(Kind::GroupBacklog);
         }
         line.running += 1;
-        true
+        Ok(())
     }
 
     pub fn finish(&mut self, index: usize) -> bool {
@@ -267,11 +279,11 @@ mod tests {
         }
         assert!(scheduler.finish(0));
         assert!(scheduler.push(1, 21));
-        assert!(!scheduler.try_inline(1));
+        assert_eq!(scheduler.try_inline(1), Err(Kind::GroupBacklog));
         assert_eq!(scheduler.remove(1, |&n| n == 21), Some(21));
         assert_eq!(scheduler.pop(), Some((12, Some(0))));
         scheduler.finish(0);
-        assert!(scheduler.try_inline(1));
+        scheduler.try_inline(1).unwrap();
         assert_eq!(scheduler.pop(), None);
         assert!(!scheduler.finish(1));
     }

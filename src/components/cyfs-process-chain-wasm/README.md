@@ -11,7 +11,7 @@
 | [cyfs-process-chain](../cyfs-process-chain/src/function.rs) | 定义 `PureFunction`、`FunctionValue` 和 `FunctionResult`。把函数接到现有命令和表达式中，负责值快照和可选的[执行预算](../cyfs-process-chain/src/chain/budget.rs)。 |
 | [cyfs-process-chain-wasm](src/lib.rs) | 用 Wasmi 执行 Core Wasm，校验模块、绑定导出、编解码 pc-v1、管理资源。依赖 process-chain 的接口，可脱离网关使用。 |
 | [cyfs-gateway-lib](../cyfs-gateway-lib/src/externals.rs) | `ProcessChainExternals` 保存已注册命令和执行限制，同一个配置版本的服务、协议栈和定时器可以共享它。 |
-| [cyfs-gateway-app-lib](../cyfs-gateway-app-lib/src/externals/mod.rs) | 启动、重载和离线调试共用 `build_externals_from_raw_config`。JS 和纯函数分别加载，两个网关通过可选的 `wasm` feature 引入 Wasm 后端。 |
+| [cyfs-gateway-app-lib](../cyfs-gateway-app-lib/src/externals/mod.rs) | 启动、重载和离线调试共用构建流程。公开的 `build_externals_from_raw_config` 返回注册表，网关同时保留指标句柄。JS 和纯函数分别加载，两个网关通过可选的 `wasm` feature 引入 Wasm 后端。 |
 | [Rust 插件 SDK](sdk/src/lib.rs) | 在独立的 Cargo 工作区构建 wasm32 插件，仅需 Serde 和 MessagePack，不依赖网关或 BuckyOS。 |
 
 `FunctionValue` 只用于函数边界。DSL 继续使用 `CollectionValue`，持久化格式不变。其他语言可直接实现 pc-v1，其他运行时也可以实现 `PureFunction`。原生 Rust 实现须自行遵守纯函数约定，Wasm 的资源限制仅适用于 Wasm 后端。
@@ -142,6 +142,48 @@ end
 - 成功返回 `false` 仍是命令执行成功。布尔分支用 `eq $(is_read $REQ.method) true` 显式比较。直接使用命令的 `&&` / `||` 判断执行状态。
 - 插件返回业务错误时，`match-result` 的 `err` 分支可以取得错误值。
 - 运行时故障包括越界、超时、非法编码和燃料耗尽。它们以执行错误向上传递，不会被转换为 `false` 或正常的业务错误。
+
+## 执行错误与运行指标
+
+在已授权的网关主机上执行 `cyfs_gateway function-metrics` 获取 JSON。查询其他控制端时，先用已有的 `login` 命令登录，再为查询传入相同的 `--server` 地址。命令调用需要鉴权的控制 RPC `get_function_metrics`，Rust 客户端可用 `GatewayControlClient::get_function_metrics()`。不需要额外的监听端口或配置。没有加载 Wasm 运行时时返回 `{"version":1,"wasm":null}`。
+
+### HTTP 行为
+
+HTTP Server 的前置链、后置链均按宿主错误类型返回状态码。响应包含 `Cache-Control: no-store` 和 `X-Cyfs-Function-Error`。普通 HTTP 的 JSON 正文只含稳定错误码，例如 `{"error":"group_inflight"}`。Dispatch 保留原有拒绝响应格式。响应不会包含函数参数、组名、DSL 源码或插件诊断文本。
+
+| HTTP | 错误码 | 含义 |
+| --- | --- | --- |
+| 429 | `group_inflight` | 资源组的在途名额已用完，包含排队和执行中的调用 |
+| 429 | `group_running`、`group_backlog` | Inline 触及组运行上限，或同组已有 Worker 等待，禁止插队 |
+| 503 | `global_concurrency` | 全局在途名额已用完 |
+| 504 | `worker_timeout` | Worker 等待超时，包含排队和计算时间 |
+| 500 | `fuel_exhausted`、`memory_limit`、`guest_trap` | 燃料耗尽、资源增长受限或其他 Wasm 陷阱 |
+| 500 | `invalid_input`、`invalid_output`、`call_budget` | 输入快照或编码失败、返回值违反 ABI 或超出执行器调用预算 |
+| 500 | `worker_failure`、`runtime` | Worker 故障或其他运行时错误 |
+
+429 表示共享组限额，无法推断某个客户端的独立配额。组内在途检查先于全局检查。网关无法预测何时有空位，不发送固定的 `Retry-After`。尤其是后置链失败时，上游可能已经处理了请求，调用方应根据幂等性决定是否重试。
+
+插件返回的 `FunctionResult::Error` 仍交给 DSL 处理。原有 `invoke` 和 `execute_lib` 保留字符串错误接口，宿主可用 `invoke_classified` 和 `execute_lib_classified` 获取类型。已有纯函数如只实现 `invoke`，外层错误归为 `runtime`。普通 DSL 错误沿用原有行为。
+
+### 快照与统计口径
+
+独立使用时，可以保留 `let metrics = runtime.metrics();` 并按需调用 `metrics.snapshot()`。句柄只持有统计数据。网关返回 `version: 1`，其中 `wasm` 是当前运行时的快照。
+
+- `runtime_id` 在同一进程中区分运行时。成功重建后从零计数，旧执行器继续使用旧运行时。进程重启、ID 改变或 `uptime_ms` 回退时应重建采样基线。需要历史记录时由采集端定期保存。
+- `max_inflight`、`worker_threads`、`grouped` 表示全局上限、专用线程数（使用 Tokio 时为 null）和是否启用分组。每个 `groups.<组名>` 带有效的 `limits`，未分组调用计入 `default`。所有组共用同一份 `totals` 汇总。
+- `calls` 从进入 Wasm 函数开始计数，包含准入拒绝。调用结束后只计入 `successes`、`business_errors`、`cancelled`、`rejections.<错误码>` 或 `failures.<错误码>` 之一。其中两个错误表分别对应 429/503 和 504/500。执行器预算、DSL 参数快照在进入 Wasm 前检查，失败时不会增加 Wasm 计数。
+- `inflight`、`queued`、`running` 是当前持有名额、等待 Worker、实际执行的数量。调用方取消或超时后，已开始执行的任务继续占用名额直到退出。`dropped_before_start` 单独统计入队后未执行的任务，可与取消或超时重叠。
+- `queue_wait` 从提交给 Worker 计至开始执行或移出队列，包含排队中取消和过期的任务。Inline 和直接拒绝没有排队样本。`execution` 统计实际工作耗时，包含实例化、编解码和插件运算，也包含执行失败和调用方超时后才完成的工作。两者均不含 HTTP 传输和其他 DSL 逻辑。
+
+两个耗时分布都提供 `count`、`total_ns`、`max_ns` 和累计桶 `buckets`。每个桶计入耗时不超过对应 `bucket_upper_us` 上界的样本。超过最后一档的样本仍计入 `count`。取同一运行时的两次快照，当计数增量大于零时，区间均值（毫秒）为 `Δtotal_ns / Δcount / 1_000_000`。第一个满足 `Δbuckets[i] >= 0.99 × Δcount` 的上界可估算 P99 的上限。若没有命中，P99 超出最后一档。快照独立读取原子计数，在并发更新时各项可能短暂不一致，精确核对请等所有调用结束。
+
+### 排查过载
+
+先比较相邻快照里的拒绝增量。若只有某组的 `group_inflight` 上升，查看该组的 `queued` 和 `running`。若多组同时出现 `global_concurrency`，先查全局名额和线程占用。
+
+再对照两个耗时分布。排队时间上升而执行耗时稳定时，检查 Worker 数、组权重及 `max_running`。执行耗时也在增加时，检查插件的计算量、输入大小和燃料消耗。超时和 `dropped_before_start` 同时上升说明有任务还没开始计算就离开了队列，单纯提高在途上限可能进一步增加等待。
+
+可用[真实网关校验脚本](benches/gateway_mix/README.md)对照 HTTP 返回和控制端增量。
 
 ## 嵌入其他 Rust 应用
 

@@ -46,6 +46,81 @@ fn rejects_incompatible_modules_before_linking() {
 }
 
 #[tokio::test]
+async fn classified_guest_failures_and_timings_across_worker_backends() {
+    use cyfs_process_chain::FunctionErrorKind as K;
+    for runtime in [
+        WasmRuntime::new(4).unwrap(),
+        WasmRuntime::with_dedicated_workers(4, 2).unwrap(),
+    ] {
+        let metrics = runtime.metrics();
+        let module = runtime
+            .load(
+                &wat::parse_str(LIB).unwrap(),
+                WasmLimits {
+                    memory_bytes: 65536,
+                    input_bytes: 32,
+                    fuel: 10_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for (name, args, kind) in [
+            ("state", vec![Text("x".repeat(64))], K::InvalidInput),
+            ("bad_ptr", vec![], K::InvalidOutput),
+            ("spin", vec![], K::FuelExhausted),
+            ("grow", vec![], K::MemoryLimit),
+            ("trap", vec![], K::GuestTrap),
+        ] {
+            let e = module
+                .function(name)
+                .unwrap()
+                .invoke_classified(args)
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, kind, "{name}: {e}");
+        }
+        assert_eq!(
+            module
+                .function("business")
+                .unwrap()
+                .invoke(vec![])
+                .await
+                .unwrap(),
+            Error(Text("bad".into()))
+        );
+        assert_eq!(
+            module
+                .function_with_execution("state", WasmExecution::Inline)
+                .unwrap()
+                .invoke(vec![])
+                .await
+                .unwrap(),
+            Success(Int(1))
+        );
+        drop(module);
+        drop(runtime);
+        let report = metrics.snapshot();
+        assert!(!report.grouped);
+        let totals = report.totals;
+        assert_eq!(
+            (totals.calls, totals.successes, totals.business_errors),
+            (7, 1, 1)
+        );
+        assert_eq!((totals.queued, totals.running, totals.inflight), (0, 0, 0));
+        assert_eq!(totals.failures.values().sum::<u64>(), 5);
+        assert_eq!(totals.failures["fuel_exhausted"], 1);
+        assert_eq!(totals.rejections.values().sum::<u64>(), 0);
+        assert_eq!(totals.execution.count, 7);
+        assert_eq!(totals.queue_wait.count, 6);
+        for timer in [totals.execution, totals.queue_wait] {
+            assert!(timer.total_ns >= timer.max_ns && timer.max_ns > 0);
+            assert!(timer.buckets.is_sorted());
+            assert!(timer.buckets.last().unwrap() <= &timer.count);
+        }
+    }
+}
+
+#[tokio::test]
 async fn structured_values_and_outcomes() {
     let module = load(WasmLimits::default());
     let nested = V::Map(OrderedStringMap::from_iter([
@@ -212,10 +287,25 @@ async fn grouped_plugins_recover_from_repeated_traps_under_mixed_load() {
             });
         }
     }
+    let metrics = runtime.metrics();
     drop(runtime);
     while let Some(done) = tasks.join_next().await {
         done.unwrap();
     }
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.totals.calls, 1152);
+    assert_eq!(snapshot.totals.execution.count, snapshot.totals.calls);
+    assert_eq!(snapshot.totals.successes, 768);
+    assert_eq!(snapshot.totals.failures["fuel_exhausted"], 384);
+    assert_eq!(
+        snapshot.groups["normal"].counters.failures["fuel_exhausted"],
+        0
+    );
+    assert_eq!(
+        snapshot.groups["noisy"].counters.failures["fuel_exhausted"],
+        384
+    );
+    assert_eq!(snapshot.totals.inflight, 0);
 }
 
 async fn chain(body: &str) -> cyfs_process_chain::ProcessChainLibExecutor {

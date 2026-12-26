@@ -143,11 +143,54 @@ async fn mixed_registry_shares_budget_between_wasm_aliases_but_not_js() {
 
 #[tokio::test]
 async fn no_configuration_registers_nothing() {
-    let manager = build_externals_from_raw_config(Path::new("."), &json!({}))
+    let (manager, metrics) = build_externals_with_metrics(Path::new("."), &json!({}))
         .await
         .unwrap();
+    assert_eq!(metrics.snapshot(), json!({"version": 1, "wasm": null}));
     assert!(manager.get_external_commands().is_empty());
     assert_eq!(manager.execution_limits().max_function_calls, None);
+}
+
+#[cfg(feature = "wasm")]
+#[tokio::test]
+async fn typed_failure_survives_nested_commands_and_is_local_to_a_fork() {
+    use cyfs_process_chain::FunctionErrorKind;
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = wat::parse_str(include_str!(
+        "../../../cyfs-process-chain-wasm/tests/functions.wat"
+    ))
+    .unwrap();
+    std::fs::write(dir.path().join("test.wasm"), wasm).unwrap();
+    let mut raw = json!({
+        "function_modules": {"guest": {"type":"wasm", "abi":"pc-v1", "file":"test.wasm"}},
+        "functions": {"fail_guest":{"module":"guest","export":"spin"},
+                      "bad_rule":{"module":"guest","export":"business"}},
+    });
+    let (registry, metrics) = build_externals_with_metrics(dir.path(), &raw)
+        .await
+        .unwrap();
+    let trap = link(&registry, "eq $(call fail_guest) true;").await;
+    let err = trap.fork().execute_lib_classified().await.unwrap_err();
+    assert_eq!(err.function_kind, Some(FunctionErrorKind::FuelExhausted));
+    assert!(err.message.contains("fuel"));
+    assert_eq!(trap.context().budget().remaining_function_calls(), Some(16));
+    let business = link(&registry, "bad_rule || return --from lib handled;").await;
+    assert_eq!(
+        business.execute_lib_classified().await.unwrap().value(),
+        "handled"
+    );
+    assert_eq!(metrics.snapshot()["wasm"]["totals"]["business_errors"], 1);
+    raw["execution_budget"] = json!({"max_function_calls": 0});
+    let (registry, limited) = build_externals_with_metrics(dir.path(), &raw)
+        .await
+        .unwrap();
+    let err = link(&registry, "fail_guest;")
+        .await
+        .execute_lib_classified()
+        .await
+        .unwrap_err();
+    assert_eq!(err.function_kind, Some(FunctionErrorKind::CallBudget));
+    assert_eq!(limited.snapshot()["wasm"]["totals"]["calls"], 0);
 }
 
 #[cfg(not(feature = "wasm"))]
