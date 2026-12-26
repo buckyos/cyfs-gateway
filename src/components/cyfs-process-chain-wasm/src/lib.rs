@@ -1,6 +1,7 @@
 //! Core Wasm implementation of process-chain pure functions (pc-v1).
 //! Compiled code is shared. Each invocation has a fresh store and no imports.
 mod codec;
+mod worker;
 
 /// Measure the actual private paths without adding clocks to production calls.
 #[cfg(feature = "bench-internals")]
@@ -9,18 +10,29 @@ pub mod benchmark {
     pub use super::codec::{decode, encode};
 
     pub fn instantiate(module: &super::WasmModule) -> Result<(), String> {
-        drop(std::hint::black_box(module.0.instantiate()?));
+        drop(std::hint::black_box(module.loaded.instantiate()?));
         Ok(())
+    }
+
+    pub async fn offload(runtime: &super::WasmRuntime) -> Result<super::FunctionResult, String> {
+        runtime
+            .run_worker(
+                runtime.acquire()?,
+                std::time::Duration::from_secs(1),
+                || Ok(super::FunctionResult::Success(super::FunctionValue::Null)),
+            )
+            .await
     }
 }
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cyfs_process_chain::{
     FunctionResult, FunctionValue, MAX_FUNCTION_BYTES, PureFunction, PureFunctionRef,
 };
 use serde::Deserialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wasmi::{
     CompilationMode, Config, Engine, ExternType, Instance, Linker, Module, Store, StoreLimits,
     StoreLimitsBuilder, ValType,
@@ -82,6 +94,7 @@ impl WasmLimits {
 pub struct WasmRuntime {
     engine: Engine,
     permits: Arc<Semaphore>,
+    workers: Option<Arc<worker::WorkerPool>>,
 }
 
 impl WasmRuntime {
@@ -98,7 +111,54 @@ impl WasmRuntime {
         Ok(Self {
             engine: Engine::new(&config),
             permits: Arc::new(Semaphore::new(max_concurrent)),
+            workers: None,
         })
+    }
+
+    /// Run Worker exports on a fixed set of private threads. Queued, running
+    /// and Inline calls still share a single non-waiting admission limit.
+    pub fn with_dedicated_workers(max_concurrent: usize, threads: usize) -> Result<Self, String> {
+        let mut runtime = Self::new(max_concurrent)?;
+        if !(1..=max_concurrent).contains(&threads) {
+            return Err(format!(
+                "Wasm worker threads must be between 1 and {max_concurrent}"
+            ));
+        }
+        runtime.workers = Some(Arc::new(worker::WorkerPool::new(threads)?));
+        Ok(runtime)
+    }
+
+    fn acquire(&self) -> Result<OwnedSemaphorePermit, String> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "Wasm concurrency limit reached".into())
+    }
+
+    async fn run_worker(
+        &self,
+        permit: OwnedSemaphorePermit,
+        timeout: Duration,
+        run: impl FnOnce() -> Result<FunctionResult, String> + Send + 'static,
+    ) -> Result<FunctionResult, String> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| "Wasm worker execution requires Tokio")?;
+        if let Some(workers) = &self.workers {
+            return workers.invoke(permit, timeout, run).await;
+        }
+        // Keep the permit until computation actually stops, including on caller cancellation.
+        let mut task = runtime.spawn_blocking(move || {
+            let _permit = permit;
+            run()
+        });
+        match tokio::time::timeout(timeout, &mut task).await {
+            Ok(result) => result.map_err(|e| format!("Wasm worker failed: {e}"))?,
+            Err(_) => {
+                // Cancels queued work. Running code is still subject to fuel.
+                task.abort();
+                Err("Wasm worker timed out".into())
+            }
+        }
     }
 
     pub fn load(&self, bytes: &[u8], limits: WasmLimits) -> Result<WasmModule, String> {
@@ -126,15 +186,17 @@ impl WasmRuntime {
             _ => return Err("pc-v1 requires an exported wasm32 memory named 'memory'".into()),
         }
         signature(&module, "pc_alloc", &[ValType::I32], ValType::I32)?;
-        let loaded = WasmModule(Arc::new(Loaded {
-            runtime: self.clone(),
+        let loaded = Arc::new(Loaded {
             linker: Linker::new(&self.engine),
             module,
             limits,
-        }));
+        });
         // Fail the load on oversized initial memory, invalid data segments, etc.
-        loaded.0.instantiate()?;
-        Ok(loaded)
+        loaded.instantiate()?;
+        Ok(WasmModule {
+            loaded,
+            runtime: self.clone(),
+        })
     }
 }
 
@@ -151,7 +213,6 @@ fn signature(
 }
 
 struct Loaded {
-    runtime: WasmRuntime,
     linker: Linker<StoreLimits>,
     module: Module,
     limits: WasmLimits,
@@ -167,7 +228,7 @@ impl Loaded {
             .instances(1)
             .trap_on_grow_failure(true)
             .build();
-        let mut store = Store::new(&self.runtime.engine, limits);
+        let mut store = Store::new(self.module.engine(), limits);
         store.limiter(|limits| limits);
         store
             .set_fuel(self.limits.fuel)
@@ -216,7 +277,11 @@ impl Loaded {
 }
 
 #[derive(Clone)]
-pub struct WasmModule(Arc<Loaded>);
+pub struct WasmModule {
+    // A queued job owns the compiled code but must not own its own pool.
+    loaded: Arc<Loaded>,
+    runtime: WasmRuntime,
+}
 
 impl WasmModule {
     /// Only exports explicitly selected by the host become commands.
@@ -230,13 +295,13 @@ impl WasmModule {
         execution: WasmExecution,
     ) -> Result<PureFunctionRef, String> {
         signature(
-            &self.0.module,
+            &self.loaded.module,
             export,
             &[ValType::I32, ValType::I32],
             ValType::I64,
         )?;
         Ok(Arc::new(WasmFunction {
-            module: self.0.clone(),
+            module: self.clone(),
             name: export.to_owned(),
             execution,
         }))
@@ -244,7 +309,7 @@ impl WasmModule {
 }
 
 struct WasmFunction {
-    module: Arc<Loaded>,
+    module: WasmModule,
     name: String,
     execution: WasmExecution,
 }
@@ -252,34 +317,17 @@ struct WasmFunction {
 #[async_trait::async_trait]
 impl PureFunction for WasmFunction {
     async fn invoke(&self, args: Vec<FunctionValue>) -> Result<FunctionResult, String> {
-        let permit = self
-            .module
-            .runtime
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "Wasm concurrency limit reached")?;
+        let runtime = &self.module.runtime;
+        let permit = runtime.acquire()?;
         if matches!(self.execution, WasmExecution::Inline) {
-            return self.module.call(&self.name, &args);
+            return self.module.loaded.call(&self.name, &args);
         }
-        let module = self.module.clone();
+        let module = self.module.loaded.clone();
         let name = self.name.clone();
-        let timeout = std::time::Duration::from_millis(module.limits.worker_timeout_ms);
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|_| "Wasm worker execution requires Tokio")?;
-        // Keep the permit until computation actually stops, including on caller cancellation.
-        let mut task = runtime.spawn_blocking(move || {
-            let _permit = permit;
-            module.call(&name, &args)
-        });
-        match tokio::time::timeout(timeout, &mut task).await {
-            Ok(result) => result.map_err(|e| format!("Wasm worker failed: {e}"))?,
-            Err(_) => {
-                // Cancels queued work. Running code is still subject to fuel.
-                task.abort();
-                Err("Wasm worker timed out".into())
-            }
-        }
+        let timeout = Duration::from_millis(module.limits.worker_timeout_ms);
+        runtime
+            .run_worker(permit, timeout, move || module.call(&name, &args))
+            .await
     }
 }
 
@@ -302,10 +350,25 @@ mod tests {
 
     #[tokio::test]
     async fn busy_runtime_rejects_without_queueing() {
-        let runtime = WasmRuntime::new(1).unwrap();
-        let f = test_function(&runtime, WasmLimits::default());
-        let _busy = runtime.permits.try_acquire().unwrap();
-        assert!(f.invoke(vec![]).await.unwrap_err().contains("concurrency"));
+        for runtime in [
+            WasmRuntime::new(1).unwrap(),
+            WasmRuntime::with_dedicated_workers(1, 1).unwrap(),
+        ] {
+            let worker = test_function(&runtime, WasmLimits::default());
+            let inline = runtime
+                .clone()
+                .load(
+                    &wat::parse_str(include_str!("../tests/functions.wat")).unwrap(),
+                    WasmLimits::default(),
+                )
+                .unwrap()
+                .function_with_execution("state", WasmExecution::Inline)
+                .unwrap();
+            let _busy = runtime.permits.try_acquire().unwrap();
+            for f in [worker, inline] {
+                assert!(f.invoke(vec![]).await.unwrap_err().contains("concurrency"));
+            }
+        }
     }
 
     #[test]
@@ -331,6 +394,13 @@ mod tests {
                 let _ = wait.recv();
             });
             ready.await.unwrap();
+            // Saturating Tokio's blocking pool must not delay dedicated calls.
+            let private = WasmRuntime::with_dedicated_workers(1, 1).unwrap();
+            let isolated = test_function(&private, WasmLimits::default());
+            assert_eq!(
+                isolated.invoke(vec![]).await.unwrap(),
+                FunctionResult::Success(FunctionValue::Null)
+            );
             let result = f.invoke(vec![]).await;
             release.send(()).unwrap();
             blocker.await.unwrap();

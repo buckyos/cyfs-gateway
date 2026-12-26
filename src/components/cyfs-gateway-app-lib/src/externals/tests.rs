@@ -93,6 +93,8 @@ async fn mixed_registry_shares_budget_between_wasm_aliases_but_not_js() {
     .unwrap();
     let mut raw = json!({
         "js_externals": {"label": "label.js"},
+        "function_concurrency": 2,
+        "function_worker_threads": 1,
         "function_modules": {"lib": {"type":"wasm", "abi":"pc-v1", "file":"lib.wasm"}},
         "functions": {
             "check_a": {"module":"lib", "export":"check"},
@@ -119,6 +121,9 @@ async fn mixed_registry_shares_budget_between_wasm_aliases_but_not_js() {
     assert!(err.contains("function call limit (2)"), "{err}");
     drop(registry);
     raw["execution_budget"]["max_function_calls"] = json!("unlimited");
+    raw.as_object_mut()
+        .unwrap()
+        .remove("function_worker_threads");
     let unlimited = build_externals_from_raw_config(dir.path(), &raw)
         .await
         .unwrap();
@@ -155,6 +160,12 @@ async fn disabled_feature_reports_unsupported_configuration() {
     .err()
     .expect("disabled Wasm must reject function configuration");
     assert!(err.to_string().contains("--features wasm"));
+    let err =
+        build_externals_from_raw_config(Path::new("."), &json!({"function_worker_threads": 1}))
+            .await
+            .err()
+            .unwrap();
+    assert!(err.to_string().contains("--features wasm"));
 }
 
 #[cfg(feature = "wasm")]
@@ -178,6 +189,15 @@ async fn rejects_invalid_configs_and_command_collisions() {
         .await
         .unwrap();
     assert_eq!(manager.execution_limits().max_function_calls, Some(16));
+    for threads in [json!(0), json!(5), json!(-1), json!("1"), json!(null)] {
+        let mut bad = config.clone();
+        bad["function_worker_threads"] = threads;
+        let err = build_externals_from_raw_config(dir.path(), &bad)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("function_worker_threads"), "{err}");
+    }
     for (path, value) in [
         ("/function_modules/lib/abi", json!("pc-v2")),
         ("/function_modules/lib/file", json!("absent")),

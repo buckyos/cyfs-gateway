@@ -13,6 +13,7 @@ pub(super) async fn register_pure_functions(
     if raw.get("function_modules").is_none()
         && raw.get("functions").is_none()
         && raw.get("function_concurrency").is_none()
+        && raw.get("function_worker_threads").is_none()
     {
         return Ok(());
     }
@@ -76,6 +77,7 @@ mod wasm {
         modules: BTreeMap<String, ModuleConfig>,
         bindings: BTreeMap<String, Binding>,
         concurrency: usize,
+        worker_threads: Option<usize>,
     }
 
     impl Config {
@@ -92,6 +94,12 @@ mod wasm {
                     .transpose()
                     .context("invalid function_concurrency")?
                     .unwrap_or(4),
+                worker_threads: raw
+                    .get("function_worker_threads")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .context("invalid function_worker_threads")?,
             };
             for (name, binding) in &config.bindings {
                 ensure!(
@@ -105,7 +113,11 @@ mod wasm {
         }
 
         pub(super) fn load(self, dir: &Path) -> Result<Vec<(String, PureFunctionRef)>> {
-            let runtime = WasmRuntime::new(self.concurrency).map_err(anyhow::Error::msg)?;
+            let runtime = match self.worker_threads {
+                Some(threads) => WasmRuntime::with_dedicated_workers(self.concurrency, threads)
+                    .map_err(|e| anyhow!("function_worker_threads: {e}"))?,
+                None => WasmRuntime::new(self.concurrency).map_err(anyhow::Error::msg)?,
+            };
             let mut modules = BTreeMap::new();
             for (id, config) in self.modules {
                 ensure!(

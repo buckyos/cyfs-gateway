@@ -85,12 +85,27 @@ async fn structured_values_and_outcomes() {
 
 #[tokio::test]
 async fn isolated_even_after_traps() {
-    let module = load(WasmLimits {
-        memory_bytes: 65536,
-        fuel: 10000,
-        input_bytes: 8,
-        ..WasmLimits::default()
-    });
+    for runtime in [
+        WasmRuntime::new(4).unwrap(),
+        WasmRuntime::with_dedicated_workers(4, 2).unwrap(),
+    ] {
+        verify_isolation(runtime).await;
+    }
+}
+
+async fn verify_isolation(runtime: WasmRuntime) {
+    let module = runtime
+        .load(
+            &wat::parse_str(LIB).unwrap(),
+            WasmLimits {
+                memory_bytes: 65536,
+                fuel: 10000,
+                input_bytes: 8,
+                ..WasmLimits::default()
+            },
+        )
+        .unwrap();
+    drop(runtime);
     let state = module.function("state").unwrap();
     let inline = module
         .function_with_execution("state", WasmExecution::Inline)
