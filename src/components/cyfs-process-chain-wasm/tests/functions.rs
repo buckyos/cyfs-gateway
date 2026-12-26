@@ -6,7 +6,9 @@ use cyfs_process_chain::{
     FunctionValue::{self as V, Bool, Int, String as Text},
     HookPoint, HookPointEnv, OrderedStringMap,
 };
-use cyfs_process_chain_wasm::{WasmExecution, WasmLimits, WasmModule, WasmRuntime};
+use cyfs_process_chain_wasm::{
+    WasmExecution, WasmLimits, WasmModule, WasmResourceGroup, WasmRuntime,
+};
 
 const LIB: &str = include_str!("functions.wat");
 
@@ -88,6 +90,22 @@ async fn isolated_even_after_traps() {
     for runtime in [
         WasmRuntime::new(4).unwrap(),
         WasmRuntime::with_dedicated_workers(4, 2).unwrap(),
+        WasmRuntime::with_resource_groups(
+            4,
+            2,
+            [(
+                "plugin".into(),
+                WasmResourceGroup {
+                    max_inflight: 2,
+                    max_running: 1,
+                    weight: 1,
+                },
+            )]
+            .into(),
+        )
+        .unwrap()
+        .for_group("plugin")
+        .unwrap(),
     ] {
         verify_isolation(runtime).await;
     }
@@ -137,6 +155,67 @@ async fn verify_isolation(runtime: WasmRuntime) {
             .unwrap_err()
             .contains("input range")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouped_plugins_recover_from_repeated_traps_under_mixed_load() {
+    // Six callers share two threads. Each group can run one guest at a time.
+    let limits = WasmResourceGroup {
+        max_inflight: 3,
+        max_running: 1,
+        weight: 1,
+    };
+    let runtime = WasmRuntime::with_resource_groups(
+        6,
+        2,
+        [
+            ("noisy".into(), limits),
+            (
+                "normal".into(),
+                WasmResourceGroup {
+                    weight: 2,
+                    ..limits
+                },
+            ),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let wasm = wat::parse_str(LIB).unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(6));
+    for group in ["noisy", "normal"] {
+        let module = runtime
+            .for_group(group)
+            .unwrap()
+            .load(
+                &wasm,
+                WasmLimits {
+                    fuel: 10_000,
+                    ..WasmLimits::default()
+                },
+            )
+            .unwrap();
+        for _ in 0..3 {
+            let start = start.clone();
+            let state = module.function("state").unwrap();
+            let spin = module.function("spin").unwrap();
+            tasks.spawn(async move {
+                start.wait().await;
+                for _ in 0..128 {
+                    if group == "noisy" {
+                        let error = spin.invoke(vec![]).await.unwrap_err();
+                        assert!(error.contains("fuel"), "{error}");
+                    }
+                    assert_eq!(state.invoke(vec![]).await.unwrap(), Success(Int(1)));
+                }
+            });
+        }
+    }
+    drop(runtime);
+    while let Some(done) = tasks.join_next().await {
+        done.unwrap();
+    }
 }
 
 async fn chain(body: &str) -> cyfs_process_chain::ProcessChainLibExecutor {

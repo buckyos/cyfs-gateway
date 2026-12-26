@@ -45,13 +45,13 @@ cargo run -p cyfs_gateway --features wasm -- debug \
 
 ## 网关配置
 
-使用 `cargo build -p cyfs_gateway --features wasm` 或 `cargo build -p web3_gateway --features wasm`。默认构建的两个网关均不链接 Wasm 后端。未启用 feature 时仍可使用 `js_externals` 和 `execution_budget`。若配置了 `function_modules`、`functions`、`function_concurrency` 或 `function_worker_threads`，网关会提示启用 Wasm。
+使用 `cargo build -p cyfs_gateway --features wasm` 或 `cargo build -p web3_gateway --features wasm`。默认构建的两个网关均不链接 Wasm 后端。未启用 feature 时仍可使用 `js_externals` 和 `execution_budget`。若配置了 `function_modules`、`functions`、`function_concurrency`、`function_worker_threads` 或 `function_resource_groups`，网关会提示启用 Wasm。
 
 ```yaml
 execution_budget:
   max_function_calls: 64
 function_concurrency: 4
-function_worker_threads: 2  # 可选，省略时使用 Tokio 阻塞线程池
+function_worker_threads: 2  # 可选，未分组且省略时使用 Tokio 阻塞线程池
 function_modules:
   routing:
     type: wasm
@@ -77,13 +77,50 @@ functions:
 - `function_modules` 声明模块文件和资源上限。文件路径按网关配置的基目录解析。每次加载配置时按模块 ID 编译一次，同一模块的多个导出共享编译结果。
 - `functions` 只把显式列出的导出注册为命令，名称可以与导出名不同。名称以 ASCII 字母或下划线开头，后续允许字母、数字、下划线、连字符和点。不能与内置命令、网关命令或已注册的 JS 命令重名。
 - `execution` 按函数选择，默认 `worker`。示例仅为可信的短函数 `is_read` 显式开启 `inline`。第三方插件建议保留默认值。
-- `function_worker_threads` 只影响 `worker` 的执行位置。设置后会在加载时建立专用线程池，同一运行时的所有模块和别名共用。上例允许总共 4 个调用在途，其中最多 2 个 Worker 同时计算。只有 Worker 调用时，2 个计算、2 个排队后，第 5 个调用立即被拒绝。`inline` 占用同一并发额度，直接在调用线程执行。只用 Inline 时可省略线程数。
+- `function_worker_threads` 只影响 `worker` 的执行位置。设置后会在加载时建立专用线程池，同一运行时的所有模块和别名共用。上例允许总共 4 个调用在途，其中最多 2 个 Worker 同时计算。只有 Worker 调用时，2 个计算、2 个排队后，第 5 个调用立即被拒绝。`inline` 占用同一并发额度，直接在调用线程执行。启用资源组时，即使省略线程数也会创建专用池。
 - 模块、ABI、导出签名和限制在加载时校验。更新文件后需触发网关配置重载。已链接的调用持有原模块引用，不会在一次计算中途替换模块。
 - 同一份配置可同时包含 `js_externals` 和 `functions`。注册表会在加载前检查两者与网关命令之间的重名，加载全部成功才交给调用方。仍支持 Rust 类型别名 `JsExternalsManager` 和 `JsExternalsManagerRef`。
 
+### 资源组与公平调度
+
+按应用或信任边界分组。同一组内的所有模块、导出和别名共享额度，注册多个别名不会增加份额。组名由宿主在模块加载时绑定，函数参数不能改变归属。
+
+```yaml
+function_concurrency: 8
+function_worker_threads: 2
+function_resource_groups:
+  builtin: { max_inflight: 4, max_running: 2, weight: 4 }
+  shop:    { max_inflight: 3, max_running: 1, weight: 2 }
+  default: { max_inflight: 1, max_running: 1, weight: 1 }
+function_modules:
+  routing:  { type: wasm, abi: pc-v1, file: ./routing.wasm, resource_group: builtin }
+  pricing:  { type: wasm, abi: pc-v1, file: ./pricing.wasm, resource_group: shop }
+  coupons:  { type: wasm, abi: pc-v1, file: ./coupons.wasm, resource_group: shop }
+  language: { type: wasm, abi: pc-v1, file: ./language.wasm }
+functions:
+  route:  { module: routing, export: choose_pool }
+  price:  { module: pricing, export: price }
+  coupon: { module: coupons, export: check }
+  locale: { module: language, export: select_language }
+```
+
+| 参数 | 范围 | 行为 |
+| --- | --- | --- |
+| `max_inflight` | 必填，1 至 `function_concurrency` | 组内所有在途调用，含排队和执行。组或全局达到上限时立即拒绝 |
+| `max_running` | 必填，1 至本组 `max_inflight` | 同时执行的调用数，包括 Inline。Worker 还受线程池大小约束 |
+| `weight` | 1 至 65,535，默认 1 | 多个可运行组都在排队时的相对调度权重 |
+
+例如 `shop` 有 3 个请求时，最多 1 个正在计算、2 个排队，第 4 个直接拒绝。即使 `shop` 先入队，另一个 Worker 也可以执行 `builtin` 或 `default` 的任务。给第三方组设置小于全局容量的上限，可以避免单个组占满全部名额。多个组的上限之和允许超过全局容量，此时仍可能共同占满全局名额。权重无法为尚未获准入队的请求预留资源。
+
+- **启用方式**。省略 `function_resource_groups` 或提供空映射时沿用原路径。非空时所有 Worker 共用一个专用池，省略线程数时取 `min(4, function_concurrency)`。加载时拒绝空白组名、未知组、非法额度和未知配置字段。
+- **未绑定的模块**。分组模式中使用同一 `default` 组。未显式定义该组时，两个上限均取全局并发上限，权重为 1。建议显式设置 `default` 的上限，防止漏填组名的模块占满资源。
+- **队列**。组内按入队顺序取任务，组间使用[平滑加权轮询](src/resource.rs)。每次选择时给有积压且未达运行上限的组加上各自权重，选取累计值最大的组，再从它的累计值中扣除本次参与的总权重。空闲或已满的组保留原值，暂停累计。权重分配的是出队机会，实际 CPU 时间还取决于插件成本。运行中的计算不会被抢占。
+- **Inline**。同步调用也检查全局和分组额度。达到本组运行上限或同组已有排队任务时会立即报错，不等待或插队。Inline 不参与 Worker 权重分配，第三方插件建议使用 Worker。
+- **失败与回收**。超限属于执行错误。取消排队或计算结束时归还名额。调用已开始后，即使调用方超时或取消，运行及在途额度仍保留到实际退出。额度按运行时独立计算，重载期间新旧配置分别生效。
+
 ### 一次执行的累计预算
 
-配置中绑定了 Wasm 函数时，网关默认允许每个执行器分支累计调用 16 次纯函数。上例将额度调到 64。可将 `execution_budget.max_function_calls` 设为非负整数，0 会拒绝所有纯函数调用。仅在可信场景使用字符串 `"unlimited"` 关闭累计次数限制。单次 Wasm 调用的燃料和内存限制始终独立生效。
+配置中绑定了 Wasm 函数时，网关默认允许每个执行器分支累计调用 16 次纯函数。可将 `execution_budget.max_function_calls` 设为非负整数，0 会拒绝所有纯函数调用。仅在可信场景使用字符串 `"unlimited"` 关闭累计次数限制。单次 Wasm 调用的燃料和内存限制始终独立生效。
 
 同一执行器中的所有纯函数、别名、表达式、子 block、跨 chain 调用和 `map` 迭代共享额度。进入纯函数命令时先扣一次，再复制参数。失败也计数。额度耗尽时返回执行错误。普通命令和 JS 外部命令不扣额度。每次新建顶层执行或调用 `fork()` 都获得完整额度，同一请求经过的多个独立 hook 各自计数。
 
@@ -123,6 +160,22 @@ async fn bind(env: &HookPointEnv, bytes: &[u8]) -> Result<FunctionResult, String
 ```
 
 绑定应在链接 process-chain 之前完成。也可以直接调用 `module.function(...)` 返回的函数，省去网关配置和 DSL。若需要专用线程，改用 `WasmRuntime::with_dedicated_workers(4, 2)?`，两个参数依次为在途上限和专用线程数。复制运行时或绑定多个导出不会新建线程池。两种 Worker 路径都需要启用计时器的 Tokio 运行时。
+
+独立应用可以先创建分组运行时，再用 `for_group` 取得共享同一引擎、线程池和额度的加载入口。已加载模块的归属不会随其他模块的加载而改变。
+
+```rust
+use cyfs_process_chain_wasm::{WasmLimits, WasmModule, WasmResourceGroup, WasmRuntime};
+
+fn load_shop(pricing: &[u8], coupons: &[u8]) -> Result<(WasmModule, WasmModule), String> {
+    let shop = WasmResourceGroup { max_inflight: 3, max_running: 1, weight: 2 };
+    let runtime = WasmRuntime::with_resource_groups(8, 2, [("shop".into(), shop)].into())?;
+    let group = runtime.for_group("shop")?;
+    Ok((
+        group.load(pricing, WasmLimits::default())?,
+        group.load(coupons, WasmLimits::default())?,
+    ))
+}
+```
 
 独立使用 process-chain 时，默认没有累计次数上限。可在链接前设置策略，也可以通过 `ProcessChainLibExecutor::with_execution_limits` 为单个执行器及其后续 fork 指定策略。
 
@@ -181,7 +234,8 @@ SDK 以字段名编码返回的结构体，将 `Err(String)` 编码为业务错�
 | 限制 | 默认值 | 生效范围 |
 | --- | --- | --- |
 | `function_concurrency` | 4 | 同一运行时所有模块的排队和执行总数，范围 1 到 256。满载立即拒绝 |
-| `function_worker_threads` | 省略 | 省略时使用 Tokio 阻塞池。指定时取 1 到 `function_concurrency` 之间的整数 |
+| `function_worker_threads` | 省略 | 无组时默认使用 Tokio 阻塞池，启用组时默认至多 4 个专用线程。指定时取 1 到 `function_concurrency` 之间的整数 |
+| `function_resource_groups` | 空 | 按模块绑定[资源组](#资源组与公平调度)，共享在途和执行上限，组间加权调度 |
 | `memory_bytes` | 4 MiB | 每实例线性内存，允许 64 KiB 到 64 MiB。初始内存还须不超过 2 MiB |
 | `fuel` | 1,000,000 | 每次调用，包括分配和业务函数，范围 1 到 100,000,000。由 Wasmi 计量，与实际毫秒数无固定换算 |
 | `input_bytes`、`output_bytes` | 各 64 KiB | 各自包含 MessagePack 封装，允许 1 到 65,536 字节 |
@@ -190,7 +244,7 @@ SDK 以字段名编码返回的结构体，将 `Err(String)` 编码为业务错�
 | 固定模块上限 | 文件 2 MiB，表元素 4,096，递归深度 128 | 单实例最多一块线性内存、一张表 |
 | `execution_budget.max_function_calls` | 网关绑定 Wasm 时为 16，独立使用默认不限 | 每个执行器分支的所有纯函数共享 |
 
-`worker` 默认通过 Tokio 的阻塞线程池运行计算。等待超时会尝试取消尚未执行的任务。专用池按先进先出顺序取任务，优先唤醒最近空闲的线程。每个任务仍然创建新实例。等待超时或调用方取消时会移除尚未出队的任务并释放名额，出队时再次检查截止时间和接收方。两种路径中已在执行的任务都受燃料和内存限制，直到实际退出才归还并发名额。超时无法强制停止已运行的计算。
+`worker` 默认通过 Tokio 的阻塞线程池运行计算。等待超时会尝试取消尚未执行的任务。专用池无分组时按先进先出顺序取任务，优先唤醒最近空闲的线程。每个任务仍然创建新实例。等待超时或调用方取消时会移除尚未出队的任务并释放名额，出队时再次检查截止时间和接收方。两种路径中已在执行的任务都受燃料和内存限制，直到实际退出才归还并发名额。超时无法强制停止已运行的计算。
 
 配置重载时，旧执行器可继续使用原来的线程池。最后一个运行时、模块或函数引用释放后，空闲线程会退出，忙碌线程在当前计算结束后退出。新旧配置短时间内可能各有一个池和一套并发额度。线程池共享宿主 CPU，未为每个模块预留线程。
 
@@ -205,3 +259,11 @@ cargo test -p cyfs-process-chain -p cyfs-process-chain-wasm -p cyfs-gateway-app-
   --features cyfs-gateway-app-lib/wasm --lib --tests -- --test-threads=1
 cargo test -p cyfs-gateway-app-lib --no-default-features --lib -- --test-threads=1
 ```
+
+分组测试从三个角度验证调度行为。
+
+- [队列算法](src/resource.rs)分别模拟持续积压和每次只排一个任务的组。三个组始终可运行时，权重为 4、2、1，每 7 次取出任务的数量应分别为 4、2、1，连续检查 100 轮。
+- [专用 Worker](src/group_tests.rs)先阻塞唯一的线程，分别向三组各提交 24 个任务，再释放线程。前 35 次应分别执行 20、10、5 个任务，最终全部执行完毕且组内顺序不变。另用两个线程验证慢组达到运行上限后，其他组仍可继续执行。
+- [插件混合调用](tests/functions.rs)在两个线程上并发运行两组 Wasm。一个组反复耗尽燃料，两组的正常调用都必须成功，且每次读到全新实例的初始状态。
+
+这些用例验证执行顺序、隔离和额度回收。评估真实请求的延迟还需结合网关流量和具体插件成本。

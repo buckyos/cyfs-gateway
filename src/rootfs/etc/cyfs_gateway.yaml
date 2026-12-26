@@ -17,8 +17,13 @@
 # Optional value-only extensions (build with --features wasm)
 # execution_budget:
 #   max_function_calls: 64  # per executor fork, defaults to 16 with Wasm bindings
+# function_concurrency: 8
+# function_worker_threads: 2
+# function_resource_groups:  # optional, enables weighted queues on a dedicated pool
+#   builtin: { max_inflight: 4, max_running: 2, weight: 4 }
+#   default: { max_inflight: 3, max_running: 1, weight: 1 }  # unassigned modules
 # function_modules:
-#   routing: { type: wasm, abi: pc-v1, file: ./plugins/routing.wasm }
+#   routing: { type: wasm, abi: pc-v1, file: ./plugins/routing.wasm, resource_group: builtin }
 # functions:
 #   route: { module: routing, export: choose_pool }
 #   is_read: { module: routing, export: is_read }

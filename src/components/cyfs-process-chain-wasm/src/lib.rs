@@ -1,7 +1,12 @@
 //! Core Wasm implementation of process-chain pure functions (pc-v1).
 //! Compiled code is shared. Each invocation has a fresh store and no imports.
 mod codec;
+#[cfg(test)]
+mod group_tests;
+mod resource;
 mod worker;
+
+pub use resource::WasmResourceGroup;
 
 /// Measure the actual private paths without adding clocks to production calls.
 #[cfg(feature = "bench-internals")]
@@ -25,6 +30,7 @@ pub mod benchmark {
     }
 }
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,6 +101,13 @@ pub struct WasmRuntime {
     engine: Engine,
     permits: Arc<Semaphore>,
     workers: Option<Arc<worker::WorkerPool>>,
+    group: Option<Arc<resource::Group>>,
+}
+
+// Both permits travel with the job until the actual computation ends.
+struct Admission {
+    _global: OwnedSemaphorePermit,
+    group: Option<(usize, OwnedSemaphorePermit)>,
 }
 
 impl WasmRuntime {
@@ -112,32 +125,69 @@ impl WasmRuntime {
             engine: Engine::new(&config),
             permits: Arc::new(Semaphore::new(max_concurrent)),
             workers: None,
+            group: None,
         })
     }
 
     /// Run Worker exports on a fixed set of private threads. Queued, running
     /// and Inline calls still share a single non-waiting admission limit.
     pub fn with_dedicated_workers(max_concurrent: usize, threads: usize) -> Result<Self, String> {
+        Self::with_resource_groups(max_concurrent, threads, BTreeMap::new())
+    }
+
+    /// Create one dedicated pool shared by all groups. Unqualified loads use
+    /// "default". An empty map preserves the ordinary dedicated FIFO path.
+    pub fn with_resource_groups(
+        max_concurrent: usize,
+        threads: usize,
+        groups: BTreeMap<String, WasmResourceGroup>,
+    ) -> Result<Self, String> {
         let mut runtime = Self::new(max_concurrent)?;
         if !(1..=max_concurrent).contains(&threads) {
             return Err(format!(
                 "Wasm worker threads must be between 1 and {max_concurrent}"
             ));
         }
-        runtime.workers = Some(Arc::new(worker::WorkerPool::new(threads)?));
+        let pool = worker::WorkerPool::new(threads, max_concurrent, groups)?;
+        runtime.group = pool.group(resource::DEFAULT_GROUP);
+        runtime.workers = Some(Arc::new(pool));
         Ok(runtime)
     }
 
-    fn acquire(&self) -> Result<OwnedSemaphorePermit, String> {
-        self.permits
+    /// Bind subsequent loads to a group without creating new limits or threads.
+    /// Already loaded modules and all their exports keep their original group.
+    pub fn for_group(&self, name: &str) -> Result<Self, String> {
+        let group = self
+            .workers
+            .as_ref()
+            .and_then(|pool| pool.group(name))
+            .ok_or_else(|| format!("unknown Wasm resource group '{name}'"))?;
+        Ok(Self {
+            group: Some(group),
+            ..self.clone()
+        })
+    }
+
+    fn acquire(&self) -> Result<Admission, String> {
+        // A group already at its limit must not consume another group's slot.
+        let group = match &self.group {
+            Some(group) => Some((group.index, group.acquire()?)),
+            None => None,
+        };
+        let global = self
+            .permits
             .clone()
             .try_acquire_owned()
-            .map_err(|_| "Wasm concurrency limit reached".into())
+            .map_err(|_| "Wasm concurrency limit reached")?;
+        Ok(Admission {
+            _global: global,
+            group,
+        })
     }
 
     async fn run_worker(
         &self,
-        permit: OwnedSemaphorePermit,
+        permit: Admission,
         timeout: Duration,
         run: impl FnOnce() -> Result<FunctionResult, String> + Send + 'static,
     ) -> Result<FunctionResult, String> {
@@ -320,6 +370,10 @@ impl PureFunction for WasmFunction {
         let runtime = &self.module.runtime;
         let permit = runtime.acquire()?;
         if matches!(self.execution, WasmExecution::Inline) {
+            let _running = match (&runtime.workers, &runtime.group) {
+                (Some(pool), Some(group)) => Some(pool.try_inline(group)?),
+                _ => None,
+            };
             return self.module.loaded.call(&self.name, &args);
         }
         let module = self.module.loaded.clone();

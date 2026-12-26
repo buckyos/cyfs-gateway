@@ -7,6 +7,7 @@
 - [纯函数与 Wasm 扩展](../../cyfs-process-chain-wasm/README.md)
   - 按值传参、模块配置、Rust SDK、pc-v1 ABI 和执行限制。
   - [累计调用预算](../../cyfs-process-chain-wasm/README.md#一次执行的累计预算)由宿主设置，独立使用 process-chain 时默认不限。
+  - [资源组与公平调度](../../cyfs-process-chain-wasm/README.md#资源组与公平调度)支持多个 Wasm 模块共享在途和运行上限，Worker 按组加权调度。
   - [DSL、Wasm、JS 性能对比和插件压力测试](../../cyfs-process-chain-wasm/benches/extension_cost/results.md)
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md)

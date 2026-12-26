@@ -35,6 +35,10 @@ async fn wasm_bindings_keep_their_linked_version_across_reloads() {
         let mut generation = config.clone();
         if version == "old" {
             generation["function_worker_threads"] = json!(1);
+            generation["function_resource_groups"] = json!({
+                "app": {"max_inflight": 2, "max_running": 1}
+            });
+            generation["function_modules"]["lib"]["resource_group"] = json!("app");
         }
         let registry = build_externals_from_raw_config(dir.path(), &generation)
             .await

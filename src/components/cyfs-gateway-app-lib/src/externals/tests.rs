@@ -95,7 +95,8 @@ async fn mixed_registry_shares_budget_between_wasm_aliases_but_not_js() {
         "js_externals": {"label": "label.js"},
         "function_concurrency": 2,
         "function_worker_threads": 1,
-        "function_modules": {"lib": {"type":"wasm", "abi":"pc-v1", "file":"lib.wasm"}},
+        "function_resource_groups": {"app": {"max_inflight": 1, "max_running": 1, "weight": 2}},
+        "function_modules": {"lib": {"type":"wasm", "abi":"pc-v1", "file":"lib.wasm","resource_group":"app"}},
         "functions": {
             "check_a": {"module":"lib", "export":"check"},
             "check_b": {"module":"lib", "export":"check", "execution":"inline"}
@@ -128,6 +129,8 @@ async fn mixed_registry_shares_budget_between_wasm_aliases_but_not_js() {
         .await
         .unwrap();
     assert_eq!(unlimited.execution_limits().max_function_calls, None);
+    let auto = link(&unlimited, "return --from lib $(check_a);").await;
+    assert_eq!(auto.execute_lib().await.unwrap().value(), "ok");
     // Failure in the last source must not touch a previously linked configuration.
     raw["js_externals"]["label"] = json!("missing.js");
     assert!(
@@ -166,6 +169,60 @@ async fn disabled_feature_reports_unsupported_configuration() {
             .err()
             .unwrap();
     assert!(err.to_string().contains("--features wasm"));
+    let err =
+        build_externals_from_raw_config(Path::new("."), &json!({"function_resource_groups": {}}))
+            .await
+            .err()
+            .unwrap();
+    assert!(err.to_string().contains("--features wasm"));
+}
+
+#[cfg(feature = "wasm")]
+#[tokio::test]
+async fn rejects_invalid_resource_groups_before_publishing_commands() {
+    let module = json!({"type":"wasm","abi":"pc-v1","file":"missing.wasm","resource_group":"app"});
+    let mut raw = json!({
+        "function_concurrency": 3,
+        "function_modules": {"lib": module},
+        "functions": {"my_fn": {"module": "lib", "export": "f"}}
+    });
+    let build = |config: Value| async move {
+        build_externals_from_raw_config(Path::new("."), &config)
+            .await
+            .err()
+            .expect("invalid group must not load")
+            .to_string()
+    };
+    for groups in [
+        json!(null),
+        json!({"app": [1, 1]}),
+        json!({" ": {"max_inflight":1, "max_running":1}}),
+        json!({"app": {"max_inflight":0, "max_running":1}}),
+        json!({"app": {"max_inflight":4, "max_running":1}}),
+        json!({"app": {"max_inflight":2, "max_running":0}}),
+        json!({"app": {"max_inflight":2, "max_running":3}}),
+        json!({"app": {"max_inflight":2, "max_running":1, "weight":0}}),
+        json!({"app": {"max_inflight":2, "max_running":1, "weight":65536}}),
+        json!({"app": {"max_inflight":2, "max_running":1, "weights":1}}),
+        json!({"app": {"max_inflight":2}}),
+    ] {
+        raw["function_resource_groups"] = groups;
+        let err = build(raw.clone()).await;
+        assert!(err.contains("function_resource_groups"), "{err}");
+    }
+    for groups in [
+        json!({}),
+        json!({"other":{"max_inflight": 2, "max_running": 1}}),
+    ] {
+        raw["function_resource_groups"] = groups;
+        let err = build(raw.clone()).await;
+        assert!(
+            err.contains("function_modules.lib.resource_group") && err.contains("app"),
+            "{err}"
+        );
+    }
+    raw["function_modules"]["lib"]["resource_group"] = Value::Null;
+    assert!(build(raw).await.contains("function_modules"));
 }
 
 #[cfg(feature = "wasm")]
