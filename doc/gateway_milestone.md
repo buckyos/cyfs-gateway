@@ -1,5 +1,7 @@
 # CYFS Gateway 性能优化里程碑
 
+后续[合并主干复测](gateway_main_crosscheck.md)以 `6d3746bf` 为基线，增加了 Rust 用例清单对齐、改动行覆盖、TCP A/A、单连接等待和恢复检查。以下保留首次里程碑结果。
+
 2026-12-26 · `codex/process-chain-perf` · `d8b7684f` → `bb2f8c85` · 对照 nginx 1.28.3
 
 ## 结论
