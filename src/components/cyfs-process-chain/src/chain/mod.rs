@@ -1,3 +1,4 @@
+mod budget;
 mod context;
 mod env;
 mod env_manager;
@@ -9,6 +10,7 @@ mod stack;
 #[path = "chain.rs"]
 mod types;
 
+pub use budget::*;
 pub use context::*;
 pub use env::*;
 pub use env_manager::*;

@@ -1,5 +1,5 @@
 use super::loader::{ProcessChainJSONLoader, ProcessChainXMLLoader};
-use crate::chain::{EnvRef, ExecutionPolicy};
+use crate::chain::{EnvRef, ExecutionLimits, ExecutionPolicy};
 use crate::chain::{
     ProcessChainLibExecutor, ProcessChainLibRef, ProcessChainLinkedManagerRef, ProcessChainManager,
 };
@@ -69,6 +69,7 @@ pub struct HookPointExecutor {
     hook_point_env: EnvRef,
     pipe: CommandPipe,
     execution_policy: ExecutionPolicy,
+    execution_limits: ExecutionLimits,
 }
 
 impl HookPointExecutor {
@@ -78,6 +79,7 @@ impl HookPointExecutor {
         hook_point_env: EnvRef,
         pipe: CommandPipe,
         execution_policy: ExecutionPolicy,
+        execution_limits: ExecutionLimits,
     ) -> Self {
         Self {
             id: id.into(),
@@ -85,6 +87,7 @@ impl HookPointExecutor {
             hook_point_env,
             pipe,
             execution_policy,
+            execution_limits,
         }
     }
 
@@ -117,7 +120,8 @@ impl HookPointExecutor {
             process_chain_manager,
             Some(self.hook_point_env.clone()),
             self.pipe.clone(),
-        );
+        )
+        .with_execution_limits(self.execution_limits);
         exec.context().env().set_policy(self.execution_policy);
 
         Ok(exec)

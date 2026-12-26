@@ -1,5 +1,6 @@
 use log::Level;
 
+use super::budget::{ExecutionBudget, ExecutionLimits};
 use super::env::{Env, EnvLevel};
 use super::stack::*;
 use crate::chain::{
@@ -20,6 +21,7 @@ pub struct SearchResult {
 #[derive(Clone)]
 pub struct Context {
     current_pointer: ExecPointer, // The current execution pointer
+    budget: ExecutionBudget,
     process_chain_manager: ProcessChainLinkedManagerRef,
     env: EnvManager,
     goto_counter: GotoCounterRef, // Counter for goto command executions
@@ -38,11 +40,20 @@ impl Context {
 
         Self {
             current_pointer: ExecPointer::new(), // Initialize with a new execution pointer
+            budget: ExecutionBudget::default(),
             process_chain_manager,
             env: env_manager,
             goto_counter,
             pipe,
         }
+    }
+
+    pub(crate) fn set_execution_limits(&mut self, limits: ExecutionLimits) {
+        self.budget = ExecutionBudget::new(limits);
+    }
+
+    pub fn budget(&self) -> &ExecutionBudget {
+        &self.budget
     }
 
     pub fn current_pointer(&self) -> &ExecPointer {
@@ -284,6 +295,7 @@ impl Context {
         env.set_policy(self.env.policy());
         Self {
             current_pointer: self.current_pointer.clone(),
+            budget: self.budget.clone(),
             process_chain_manager: self.process_chain_manager.clone(),
             env,
             goto_counter: self.goto_counter.clone(), // Use the same goto counter for the block context
@@ -299,6 +311,7 @@ impl Context {
 
         Self {
             current_pointer: self.current_pointer.clone(),
+            budget: self.budget.clone(),
             process_chain_manager: self.process_chain_manager.clone(),
             env,
             goto_counter: self.goto_counter.clone(), // Use the same goto counter for the chain context

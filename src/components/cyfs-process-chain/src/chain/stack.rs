@@ -85,7 +85,6 @@ impl ExecPointerInner {
 #[derive(Default)]
 struct ExecPointerStack {
     stack: Vec<ExecPointerInner>, // Stack of execution pointers
-    function_calls: u32,
 }
 
 impl ExecPointerStack {
@@ -187,16 +186,6 @@ pub struct ExecPointer {
 }
 
 impl ExecPointer {
-    // Blocks and nested chains share the pointer. A new executor fork has a fresh one.
-    pub(crate) fn charge_function_call(&self, limit: u32) -> Result<(), String> {
-        let mut stack = self.stack.write().unwrap();
-        if stack.function_calls >= limit {
-            return Err(format!("pure function call limit ({limit}) exceeded"));
-        }
-        stack.function_calls += 1;
-        Ok(())
-    }
-
     pub fn new() -> Self {
         Self::default()
     }

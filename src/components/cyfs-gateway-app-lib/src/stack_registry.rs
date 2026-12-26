@@ -4,7 +4,7 @@ use std::sync::Arc;
 use cyfs_gateway_lib::{config_err, ConfigErrorCode, ConfigResult};
 use cyfs_gateway_lib::{
     stack_err, ConnectionManagerRef, GlobalCollectionManagerRef, GlobalProcessChainsRef,
-    JsExternalsManagerRef, LimiterManagerRef, QuicStackContext, QuicStackFactory, RtcpStackContext,
+    ProcessChainExternalsRef, LimiterManagerRef, QuicStackContext, QuicStackFactory, RtcpStackContext,
     RtcpStackFactory, SelfCertMgrRef, ServerManagerRef, StackConfig, StackContext, StackErrorCode,
     StackFactory, StackManagerWeakRef, StackProtocol, StackRef, StackResult, StatManagerRef,
     TcpStackContext, TcpStackFactory, TlsStackContext, TlsStackFactory, TunnelManager,
@@ -33,11 +33,18 @@ pub struct GatewayStackRuntime {
     pub stat_manager: StatManagerRef,
     pub global_process_chains: Option<GlobalProcessChainsRef>,
     pub global_collection_manager: Option<GlobalCollectionManagerRef>,
-    pub js_externals: Option<JsExternalsManagerRef>,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: Option<ProcessChainExternalsRef>,
     pub self_cert_manager: SelfCertMgrRef,
     /// Weak handle to the live stack manager so stacks can hand off streams to
     /// sibling stacks (call-stack).
     pub stack_manager: StackManagerWeakRef,
+}
+
+impl GatewayStackRuntime {
+    pub fn externals(&self) -> &Option<ProcessChainExternalsRef> {
+        &self.js_externals
+    }
 }
 
 pub trait GatewayStackFactoryBuilder: Send + Sync {
@@ -287,7 +294,7 @@ pub(crate) fn register_core_gateway_stacks(
                     runtime.stat_manager.clone(),
                     runtime.global_process_chains.clone(),
                     runtime.global_collection_manager.clone(),
-                    runtime.js_externals.clone(),
+                    runtime.externals().clone(),
                 )
                 .with_stack_manager(runtime.stack_manager.clone()),
             ) as Arc<dyn StackContext>)
@@ -311,7 +318,7 @@ pub(crate) fn register_core_gateway_stacks(
                 runtime.stat_manager.clone(),
                 runtime.global_process_chains.clone(),
                 runtime.global_collection_manager.clone(),
-                runtime.js_externals.clone(),
+                runtime.externals().clone(),
             )) as Arc<dyn StackContext>)
         },
     ))?;
@@ -333,7 +340,7 @@ pub(crate) fn register_core_gateway_stacks(
                 runtime.stat_manager.clone(),
                 runtime.global_process_chains.clone(),
                 runtime.global_collection_manager.clone(),
-                runtime.js_externals.clone(),
+                runtime.externals().clone(),
             )) as Arc<dyn StackContext>)
         },
     ))?;
@@ -357,7 +364,7 @@ pub(crate) fn register_core_gateway_stacks(
                     runtime.self_cert_manager.clone(),
                     runtime.global_process_chains.clone(),
                     runtime.global_collection_manager.clone(),
-                    runtime.js_externals.clone(),
+                    runtime.externals().clone(),
                 )
                 .with_stack_manager(runtime.stack_manager.clone())
                 .with_acme_manager(runtime.acme_manager.clone()),
@@ -383,7 +390,7 @@ pub(crate) fn register_core_gateway_stacks(
                 runtime.self_cert_manager.clone(),
                 runtime.global_process_chains.clone(),
                 runtime.global_collection_manager.clone(),
-                runtime.js_externals.clone(),
+                runtime.externals().clone(),
             )) as Arc<dyn StackContext>)
         },
     ))?;
@@ -530,7 +537,7 @@ mod tests {
                     runtime.stat_manager.clone(),
                     runtime.global_process_chains.clone(),
                     runtime.global_collection_manager.clone(),
-                    runtime.js_externals.clone(),
+                    runtime.externals().clone(),
                 )) as Arc<dyn StackContext>)
             },
         )

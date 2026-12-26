@@ -6,9 +6,10 @@
 
 | 层 | 职责 |
 | --- | --- |
-| [cyfs-process-chain](../cyfs-process-chain/src/function.rs) | 定义 `PureFunction`、`FunctionValue` 和 `FunctionResult`。把函数接到现有命令和表达式中，负责值快照与调用次数限制。 |
+| [cyfs-process-chain](../cyfs-process-chain/src/function.rs) | 定义 `PureFunction`、`FunctionValue` 和 `FunctionResult`。把函数接到现有命令和表达式中，负责值快照和可选的[执行预算](../cyfs-process-chain/src/chain/budget.rs)。 |
 | [cyfs-process-chain-wasm](src/lib.rs) | 用 Wasmi 执行 Core Wasm，校验模块、绑定导出、编解码 pc-v1、管理资源。依赖 process-chain 的接口，可脱离网关使用。 |
-| [cyfs-gateway-app-lib](../cyfs-gateway-app-lib/src/functions.rs) | 网关启动、重载和离线调试共用配置解析与函数注册。两个网关通过可选的 `wasm` feature 引入运行时。 |
+| [cyfs-gateway-lib](../cyfs-gateway-lib/src/externals.rs) | `ProcessChainExternals` 保存已注册命令和执行限制，同一个配置版本的服务、协议栈和定时器可以共享它。 |
+| [cyfs-gateway-app-lib](../cyfs-gateway-app-lib/src/externals/mod.rs) | 启动、重载和离线调试共用 `build_externals_from_raw_config`。JS 和纯函数分别加载，两个网关通过可选的 `wasm` feature 引入 Wasm 后端。 |
 | [Rust 插件 SDK](sdk/src/lib.rs) | 在独立的 Cargo 工作区构建 wasm32 插件，仅需 Serde 和 MessagePack，不依赖网关或 BuckyOS。 |
 
 `FunctionValue` 只用于函数边界。DSL 继续使用 `CollectionValue`，持久化格式不变。其他语言可直接实现 pc-v1，其他运行时也可以实现 `PureFunction`。原生 Rust 实现须自行遵守纯函数约定，Wasm 的资源限制仅适用于 Wasm 后端。
@@ -42,9 +43,11 @@ cargo run -p cyfs_gateway --features wasm -- debug \
 
 ## 网关配置
 
-使用 `cargo build -p cyfs_gateway --features wasm` 或 `cargo build -p web3_gateway --features wasm`。默认构建的两个网关均不链接 Wasm 后端。没有以下配置时跳过加载。关闭 feature 的网关遇到这些配置会返回明确错误，避免静默忽略规则。
+使用 `cargo build -p cyfs_gateway --features wasm` 或 `cargo build -p web3_gateway --features wasm`。默认构建的两个网关均不链接 Wasm 后端。未启用 feature 时仍可使用 `js_externals` 和 `execution_budget`。若配置了 `function_modules`、`functions` 或 `function_concurrency`，网关会提示启用 Wasm。
 
 ```yaml
+execution_budget:
+  max_function_calls: 64
 function_concurrency: 4
 function_modules:
   routing:
@@ -72,6 +75,13 @@ functions:
 - `functions` 只把显式列出的导出注册为命令，名称可以与导出名不同。名称以 ASCII 字母或下划线开头，后续允许字母、数字、下划线、连字符和点。不能与内置命令、网关命令或已注册的 JS 命令重名。
 - `execution` 按函数选择，默认 `worker`。示例仅为可信的短函数 `is_read` 显式开启 `inline`。第三方插件建议保留默认值。
 - 模块、ABI、导出签名和限制在加载时校验。更新文件后需触发网关配置重载。已链接的调用持有原模块引用，不会在一次计算中途替换模块。
+- 同一份配置可同时包含 `js_externals` 和 `functions`。注册表会在加载前检查两者与网关命令之间的重名，加载全部成功才交给调用方。仍支持 Rust 类型别名 `JsExternalsManager` 和 `JsExternalsManagerRef`。
+
+### 一次执行的累计预算
+
+配置中绑定了 Wasm 函数时，网关默认允许每个执行器分支累计调用 16 次纯函数。上例将额度调到 64。可将 `execution_budget.max_function_calls` 设为非负整数，0 会拒绝所有纯函数调用。仅在可信场景使用字符串 `"unlimited"` 关闭累计次数限制。单次 Wasm 调用的燃料和内存限制始终独立生效。
+
+同一执行器中的所有纯函数、别名、表达式、子 block、跨 chain 调用和 `map` 迭代共享额度。进入纯函数命令时先扣一次，再复制参数。失败也计数。额度耗尽时返回执行错误。普通命令和 JS 外部命令不扣额度。每次新建顶层执行或调用 `fork()` 都获得完整额度，同一请求经过的多个独立 hook 各自计数。
 
 ## 在表达式中调用
 
@@ -109,6 +119,17 @@ async fn bind(env: &HookPointEnv, bytes: &[u8]) -> Result<FunctionResult, String
 ```
 
 绑定应在链接 process-chain 之前完成。也可以直接调用 `module.function(...)` 返回的函数，省去网关配置和 DSL。默认的 worker 模式需要启用计时器的 Tokio 运行时。
+
+独立使用 process-chain 时，默认没有累计次数上限。可在链接前设置策略，也可以通过 `ProcessChainLibExecutor::with_execution_limits` 为单个执行器及其后续 fork 指定策略。
+
+```rust
+use cyfs_process_chain::{ExecutionLimits, HookPointEnv};
+
+let env = HookPointEnv::new("routing", Default::default())
+    .with_execution_limits(ExecutionLimits { max_function_calls: Some(64) });
+```
+
+`ExecutionLimits` 只存策略，实时余额属于 `Context` 中的 `ExecutionBudget`。用 `context.budget().remaining_function_calls()` 查询余额，`None` 表示未计数。直接调用 `PureFunction::invoke` 不经过 DSL 执行上下文，由嵌入方自行管理累计次数。
 
 ## 插件协议 pc-v1
 
@@ -160,7 +181,7 @@ SDK 以字段名编码返回的结构体，将 `Err(String)` 编码为业务错�
 | `worker_timeout_ms` | 1,000 ms | worker 模式含排队的等待上限，允许 1 到 60,000 ms |
 | 固定结构上限 | 深度 16，值 4,096 个 | 每组输入或单个输出。根值深度为 0 |
 | 固定模块上限 | 文件 2 MiB，表元素 4,096，递归深度 128 | 单实例最多一块线性内存、一张表 |
-| 纯函数调用次数 | 16 | 同一个执行器分支共享，包含嵌套调用。新建 fork 重新计数 |
+| `execution_budget.max_function_calls` | 网关绑定 Wasm 时为 16，独立使用默认不限 | 每个执行器分支的所有纯函数共享 |
 
 `worker` 通过 Tokio 的阻塞线程池运行计算。等待超时会尝试取消尚未执行的任务。已在执行的任务仍受燃料和内存限制，直到实际退出才归还并发名额。`inline` 同步占用当前线程，没有等待超时，仍受燃料、并发和内存限制。线性内存限制不涵盖宿主编译缓存、线程栈和编解码开销。
 

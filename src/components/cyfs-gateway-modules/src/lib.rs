@@ -247,7 +247,7 @@ impl GatewayModule for DnsGatewayModule {
                 Ok(Some(Arc::new(DnsServerContext::new(
                     runtime.server_manager.clone(),
                     runtime.global_process_chains.clone(),
-                    runtime.js_externals.clone(),
+                    runtime.externals().clone(),
                     runtime.global_collection_manager.clone(),
                     record_manager,
                 )) as ServerContextRef))
@@ -298,7 +298,7 @@ impl GatewayModule for SocksGatewayModule {
             |runtime: &GatewayServerRuntime| {
                 Ok(Some(Arc::new(SocksServerContext::new(
                     runtime.global_process_chains.clone(),
-                    runtime.js_externals.clone(),
+                    runtime.externals().clone(),
                     runtime.global_collection_manager.clone(),
                     SocksTunnelBuilder::new_ref(runtime.tunnel_manager.clone()),
                 )) as ServerContextRef))
@@ -346,7 +346,7 @@ impl GatewayModule for TunGatewayModule {
                     runtime.stat_manager.clone(),
                     runtime.global_process_chains.clone(),
                     runtime.global_collection_manager.clone(),
-                    runtime.js_externals.clone(),
+                    runtime.externals().clone(),
                 )) as Arc<dyn StackContext>)
             },
         ))?;

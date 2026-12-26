@@ -6,7 +6,7 @@ use cyfs_gateway_lib::{
     config_err, server_err, AcmeHttpChallengeServerContext, AcmeHttpChallengeServerFactory,
     CyfsDirServerContext, CyfsDirServerFactory, CyfsTokenFactory, CyfsTokenVerifier,
     DirServerFactory, GatewayControlCmdHandler, GlobalCollectionManagerRef, GlobalProcessChainsRef,
-    HttpServerContext, JsExternalsManagerRef, ProcessChainHttpServerFactory, Server, ServerConfig,
+    HttpServerContext, ProcessChainExternalsRef, ProcessChainHttpServerFactory, Server, ServerConfig,
     ServerContextRef, ServerErrorCode, ServerFactory, ServerManagerWeakRef, ServerResult,
     TunnelManager,
 };
@@ -30,7 +30,8 @@ pub enum GatewayServerContextMode {
 pub struct GatewayServerRuntime {
     pub server_manager: ServerManagerWeakRef,
     pub global_process_chains: GlobalProcessChainsRef,
-    pub js_externals: JsExternalsManagerRef,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: ProcessChainExternalsRef,
     pub tunnel_manager: TunnelManager,
     pub global_collection_manager: GlobalCollectionManagerRef,
     pub acme_manager: AcmeCertManagerRef,
@@ -38,6 +39,12 @@ pub struct GatewayServerRuntime {
     pub control_handler: Weak<dyn GatewayControlCmdHandler>,
     pub control_token_verifier: Arc<dyn CyfsTokenVerifier>,
     pub control_token_factory: Arc<dyn CyfsTokenFactory>,
+}
+
+impl GatewayServerRuntime {
+    pub fn externals(&self) -> &ProcessChainExternalsRef {
+        &self.js_externals
+    }
 }
 
 pub trait GatewayServerContextBuilder: Send + Sync {
@@ -258,7 +265,7 @@ pub(crate) fn register_core_gateway_servers(
             Ok(Some(Arc::new(HttpServerContext::new(
                 runtime.server_manager.clone(),
                 runtime.global_process_chains.clone(),
-                runtime.js_externals.clone(),
+                runtime.externals().clone(),
                 runtime.tunnel_manager.clone(),
                 runtime.global_collection_manager.clone(),
             )) as ServerContextRef))
@@ -282,7 +289,7 @@ pub(crate) fn register_core_gateway_servers(
             Ok(Some(Arc::new(CyfsDirServerContext::new(
                 runtime.server_manager.clone(),
                 runtime.global_process_chains.clone(),
-                runtime.js_externals.clone(),
+                runtime.externals().clone(),
                 runtime.global_collection_manager.clone(),
             )) as ServerContextRef))
         },
@@ -331,7 +338,7 @@ mod tests {
 
     use cyfs_acme::CertManagerConfig;
     use cyfs_gateway_lib::{
-        ControlResult, GlobalCollectionManager, GlobalProcessChains, JsExternalsManager,
+        ControlResult, GlobalCollectionManager, GlobalProcessChains, ProcessChainExternals,
         ServerContext, ServerManager,
     };
     use serde_json::{json, Value};
@@ -605,7 +612,7 @@ mod tests {
         let runtime = GatewayServerRuntime {
             server_manager: Arc::downgrade(&server_manager),
             global_process_chains: Arc::new(GlobalProcessChains::new()),
-            js_externals: Arc::new(JsExternalsManager::new()),
+            js_externals: Arc::new(ProcessChainExternals::new()),
             tunnel_manager: TunnelManager::new(),
             global_collection_manager: GlobalCollectionManager::new(),
             acme_manager,

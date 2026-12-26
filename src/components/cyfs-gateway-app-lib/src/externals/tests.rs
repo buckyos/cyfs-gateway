@@ -1,0 +1,212 @@
+use super::*;
+use cyfs_gateway_lib::create_process_chain_executor;
+use serde_json::json;
+
+async fn link(
+    registry: &ProcessChainExternalsRef,
+    block: &str,
+) -> cyfs_process_chain::ProcessChainLibExecutor {
+    let chains = serde_json::from_value(json!([{
+        "id": "test", "blocks": [{"id": "entry", "block": block}]
+    }]))
+    .unwrap();
+    create_process_chain_executor(&chains, None, None, None, Some(registry.clone()))
+        .await
+        .unwrap()
+        .0
+}
+
+#[test]
+fn parses_explicit_budget_and_rejects_ambiguous_values() {
+    for (config, expected) in [
+        (json!({}), None),
+        (
+            json!({"execution_budget":{"max_function_calls": 0}}),
+            Some(0),
+        ),
+        (
+            json!({"execution_budget":{"max_function_calls": 200}}),
+            Some(200),
+        ),
+        (
+            json!({"execution_budget":{"max_function_calls": "unlimited"}}),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            execution_limits(&config).unwrap().max_function_calls,
+            expected
+        );
+    }
+    for bad in [
+        json!(-1),
+        json!(null),
+        json!("17"),
+        json!(1.1),
+        json!(4294967296u64),
+    ] {
+        assert!(execution_limits(&json!({"execution_budget":{"max_function_calls":bad}})).is_err());
+    }
+    assert!(execution_limits(&json!({"execution_budget":{"max_function_call": 10}})).is_err());
+}
+
+#[tokio::test]
+async fn js_only_uses_the_shared_builder_even_without_wasm() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tag.js"),
+        r#"function tag(ctx) { return { state: true, result: "from-js" }; }"#,
+    )
+    .unwrap();
+    let registry = build_externals_from_raw_config(
+        dir.path(),
+        &json!({
+            "js_externals": {"tag": "./tag.js"},
+            "execution_budget": {"max_function_calls": 0}
+        }),
+    )
+    .await
+    .unwrap();
+    let exec = link(&registry, "return --from lib $(call tag);").await;
+    assert_eq!(exec.execute_lib().await.unwrap().value(), "from-js");
+}
+
+#[cfg(feature = "wasm")]
+#[tokio::test]
+async fn mixed_registry_shares_budget_between_wasm_aliases_but_not_js() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = wat::parse_str(
+        r#"(module
+        (memory (export "memory") 1)
+        (data (i32.const 0) "\92\c3\a2ok")
+        (func (export "pc_alloc") (param i32) (result i32) i32.const 64)
+        (func (export "check") (param i32 i32) (result i64) i64.const 5)
+    )"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("lib.wasm"), bytes).unwrap();
+    std::fs::write(
+        dir.path().join("label.js"),
+        r#"function label(ctx, value) { return { state: true, result: "js-" + value }; }"#,
+    )
+    .unwrap();
+    let mut raw = json!({
+        "js_externals": {"label": "label.js"},
+        "function_modules": {"lib": {"type":"wasm", "abi":"pc-v1", "file":"lib.wasm"}},
+        "functions": {
+            "check_a": {"module":"lib", "export":"check"},
+            "check_b": {"module":"lib", "export":"check", "execution":"inline"}
+        },
+        "execution_budget": {"max_function_calls": 2}
+    });
+    let registry = build_externals_from_raw_config(dir.path(), &raw)
+        .await
+        .unwrap();
+    let exec = link(
+        &registry,
+        "check_a; return --from lib $(call label $(check_b));",
+    )
+    .await;
+    for _ in 0..2 {
+        assert_eq!(exec.fork().execute_lib().await.unwrap().value(), "js-ok");
+    }
+    let err = link(&registry, "check_a; check_b; check_a;")
+        .await
+        .execute_lib()
+        .await
+        .unwrap_err();
+    assert!(err.contains("function call limit (2)"), "{err}");
+    raw["execution_budget"]["max_function_calls"] = json!("unlimited");
+    let unlimited = build_externals_from_raw_config(dir.path(), &raw)
+        .await
+        .unwrap();
+    assert_eq!(unlimited.execution_limits().max_function_calls, None);
+    // Failure in the last source must not touch a previously linked configuration.
+    raw["js_externals"]["label"] = json!("missing.js");
+    assert!(
+        build_externals_from_raw_config(dir.path(), &raw)
+            .await
+            .is_err()
+    );
+    assert_eq!(exec.execute_lib().await.unwrap().value(), "js-ok");
+}
+
+#[tokio::test]
+async fn no_configuration_registers_nothing() {
+    let manager = build_externals_from_raw_config(Path::new("."), &json!({}))
+        .await
+        .unwrap();
+    assert!(manager.get_external_commands().is_empty());
+    assert_eq!(manager.execution_limits().max_function_calls, None);
+}
+
+#[cfg(not(feature = "wasm"))]
+#[tokio::test]
+async fn disabled_feature_reports_unsupported_configuration() {
+    let err = build_externals_from_raw_config(
+        Path::new("."),
+        &json!({
+            "function_modules": {"lib": {"type": "wasm"}}
+        }),
+    )
+    .await
+    .err()
+    .expect("disabled Wasm must reject function configuration");
+    assert!(err.to_string().contains("--features wasm"));
+}
+
+#[cfg(feature = "wasm")]
+#[tokio::test]
+async fn rejects_invalid_configs_and_command_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = wat::parse_str(
+        r#"(module
+        (memory (export "memory") 1)
+        (func (export "pc_alloc") (param i32) (result i32) i32.const 64)
+        (func (export "f") (param i32 i32) (result i64) i64.const 0)
+    )"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("lib.wasm"), wasm).unwrap();
+    let config = json!({
+        "function_modules":{"lib":{"type":"wasm","abi":"pc-v1","file":"lib.wasm"}},
+        "functions":{"my_fn":{"module":"lib","export":"f","execution":"inline"}}
+    });
+    let manager = build_externals_from_raw_config(dir.path(), &config)
+        .await
+        .unwrap();
+    assert_eq!(manager.execution_limits().max_function_calls, Some(16));
+    for (path, value) in [
+        ("/function_modules/lib/abi", json!("pc-v2")),
+        ("/function_modules/lib/file", json!("absent")),
+        ("/function_modules/lib/type", json!("unknown")),
+        ("/functions/my_fn/module", json!("missing")),
+        ("/functions/my_fn/export", json!("unlisted")),
+        ("/functions/my_fn/execution", json!("invalid")),
+        ("/functions", json!({"eq":{"module":"lib","export":"f"}})),
+        (
+            "/functions",
+            json!({"forward":{"module":"lib","export":"f"}}),
+        ),
+    ] {
+        let mut bad = config.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(
+            build_externals_from_raw_config(dir.path(), &bad)
+                .await
+                .is_err(),
+            "{path}"
+        );
+    }
+    let mut bad = config;
+    bad["js_externals"] = json!({"my_fn":"also.js"});
+    let err = build_externals_from_raw_config(dir.path(), &bad)
+        .await
+        .err()
+        .expect("duplicate JS and Wasm name");
+    assert!(
+        err.to_string()
+            .contains("command name already in use by js_externals")
+    );
+    assert_eq!(manager.get_external_commands().len(), 1);
+}

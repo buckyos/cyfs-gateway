@@ -6,6 +6,7 @@
 
 - [纯函数与 Wasm 扩展](../../cyfs-process-chain-wasm/README.md)
   - 按值传参、模块配置、Rust SDK、pc-v1 ABI 和执行限制。
+  - [累计调用预算](../../cyfs-process-chain-wasm/README.md#一次执行的累计预算)由宿主设置，独立使用 process-chain 时默认不限。
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md)
   - 工程结构、执行模型、DSL 语法、变量与集合、扩展机制、已知限制。

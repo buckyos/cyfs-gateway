@@ -5,7 +5,7 @@ use crate::{
 use buckyos_kit::AsyncStream;
 use cyfs_gateway_lib::{
     connect_timeout_from_secs, server_err, stream_idle_timeout_from_secs,
-    GlobalCollectionManagerRef, GlobalProcessChainsRef, JsExternalsManagerRef, Server,
+    GlobalCollectionManagerRef, GlobalProcessChainsRef, ProcessChainExternalsRef, Server,
     ServerConfig, ServerContext, ServerContextRef, ServerErrorCode, ServerFactory, ServerResult,
     StreamInfo, StreamServer,
 };
@@ -50,21 +50,26 @@ impl StreamServer for SocksServer {
 #[derive(Clone)]
 pub struct SocksServerContext {
     pub global_process_chains: GlobalProcessChainsRef,
-    pub js_externals: JsExternalsManagerRef,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: ProcessChainExternalsRef,
     pub global_collection_manager: GlobalCollectionManagerRef,
     pub tunnel_provider: SocksDataTunnelProviderRef,
 }
 
 impl SocksServerContext {
+    pub fn externals(&self) -> &ProcessChainExternalsRef {
+        &self.js_externals
+    }
+
     pub fn new(
         global_process_chains: GlobalProcessChainsRef,
-        js_externals: JsExternalsManagerRef,
+        externals: ProcessChainExternalsRef,
         global_collection_manager: GlobalCollectionManagerRef,
         tunnel_provider: SocksDataTunnelProviderRef,
     ) -> Self {
         Self {
             global_process_chains,
-            js_externals,
+            js_externals: externals,
             global_collection_manager,
             tunnel_provider,
         }
@@ -172,7 +177,7 @@ mod tests {
     use crate::{SocksDataTunnelProvider, SocksError, SocksResult};
     use buckyos_kit::AsyncStream;
     use cyfs_gateway_lib::{
-        BlockConfig, GlobalCollectionManager, GlobalProcessChains, JsExternalsManager,
+        BlockConfig, GlobalCollectionManager, GlobalProcessChains, ProcessChainExternals,
         ProcessChainConfig,
     };
     use fast_socks5::consts;
@@ -292,7 +297,7 @@ mod tests {
 
         let context = SocksServerContext::new(
             Arc::new(GlobalProcessChains::new()),
-            Arc::new(JsExternalsManager::new()),
+            Arc::new(ProcessChainExternals::new()),
             GlobalCollectionManager::create(vec![]).await.unwrap(),
             provider,
         );

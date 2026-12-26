@@ -7,7 +7,6 @@ use crate::{
     MemoryMapCollection, NumberValue, OrderedStringMap,
 };
 
-pub const MAX_FUNCTION_CALLS: u32 = 16;
 pub const MAX_FUNCTION_DEPTH: usize = 16;
 pub const MAX_FUNCTION_VALUES: usize = 4096;
 pub const MAX_FUNCTION_BYTES: usize = 64 * 1024;
@@ -145,9 +144,7 @@ impl ExternalCommand for PureFunctionCommand {
         args: &[CollectionValue],
         _origin: &CommandArgs,
     ) -> Result<CommandResult, String> {
-        context
-            .current_pointer()
-            .charge_function_call(MAX_FUNCTION_CALLS)?;
+        context.budget().charge_function_call()?;
         let args = args.get(1..).ok_or("missing function name")?;
         let mut snapshot = Snapshot {
             values_left: MAX_FUNCTION_VALUES,
@@ -199,7 +196,7 @@ impl ExternalCommandFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HookPoint, MemorySetCollection};
+    use crate::{ExecutionLimits, HookPoint, MemorySetCollection};
 
     struct Identity;
 
@@ -241,6 +238,82 @@ mod tests {
                 assert!(linked.is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn map_over_native_functions_is_unlimited_unless_requested() {
+        let env = HookPointEnv::new("test", Default::default());
+        env.register_pure_function("identity", Arc::new(Identity))
+            .unwrap();
+        let point = HookPoint::new("test");
+        let entries = (0..32)
+            .map(|n| format!(r#"map-add routes "k{n}" "v{n}";"#))
+            .collect::<String>();
+        let xml = format!(
+            r#"<root><process_chain id="main"><block id="entry"><![CDATA[
+                map-create --block routes;
+                {entries}
+                return --from lib $(map $routes $(identity $__value));
+            ]]></block></process_chain></root>"#
+        );
+        point.load_process_chain_lib("lib", 0, &xml).await.unwrap();
+        let hook = env.link_hook_point(&point).await.unwrap();
+        assert_eq!(hook.execute_lib("lib").await.unwrap().value(), "v31");
+        let exec = hook
+            .prepare_exec_lib("lib")
+            .unwrap()
+            .with_execution_limits(ExecutionLimits {
+                max_function_calls: Some(31),
+            });
+        assert!(
+            exec.execute_lib()
+                .await
+                .unwrap_err()
+                .contains("function call limit (31)")
+        );
+    }
+
+    #[tokio::test]
+    async fn child_calls_share_one_budget_and_independent_executions_reset_it() {
+        let point = HookPoint::new("test");
+        let xml = r#"<root>
+            <process_chain id="main" priority="1"><block id="entry"><![CDATA[
+                identity "a";
+                return --from lib $(invoke --chain child);
+            ]]></block></process_chain>
+            <process_chain id="child" priority="2"><block id="worker"><![CDATA[
+                return --from chain $(identity "b");
+            ]]></block></process_chain>
+        </root>"#;
+        point.load_process_chain_lib("lib", 0, xml).await.unwrap();
+        let env =
+            HookPointEnv::new("test", Default::default()).with_execution_limits(ExecutionLimits {
+                max_function_calls: Some(2),
+            });
+        env.register_pure_function("identity", Arc::new(Identity))
+            .unwrap();
+        let hook = env.link_hook_point(&point).await.unwrap();
+        let exec = hook.prepare_exec_lib("lib").unwrap();
+        let budget = exec.context().budget().clone();
+        let fork = exec.fork();
+        assert_eq!(exec.execute_lib().await.unwrap().value(), "b");
+        assert_eq!(budget.remaining_function_calls(), Some(0));
+        assert_eq!(fork.context().budget().remaining_function_calls(), Some(2));
+        assert_eq!(fork.execute_lib().await.unwrap().value(), "b");
+        assert_eq!(hook.execute_lib("lib").await.unwrap().value(), "b");
+        let limited =
+            hook.prepare_exec_lib("lib")
+                .unwrap()
+                .with_execution_limits(ExecutionLimits {
+                    max_function_calls: Some(1),
+                });
+        assert!(
+            limited
+                .execute_lib()
+                .await
+                .unwrap_err()
+                .contains("function call limit (1)")
+        );
     }
 
     #[tokio::test]

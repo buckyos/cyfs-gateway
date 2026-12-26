@@ -32,7 +32,7 @@ async fn wasm_bindings_keep_their_linked_version_across_reloads() {
         ))
         .unwrap();
         std::fs::write(&file, module).unwrap();
-        let registry = build_js_externals_from_raw_config(dir.path(), &config)
+        let registry = build_externals_from_raw_config(dir.path(), &config)
             .await
             .unwrap();
         let (exec, _) = create_process_chain_executor(&chains, None, None, None, Some(registry))
@@ -42,7 +42,7 @@ async fn wasm_bindings_keep_their_linked_version_across_reloads() {
     }
     std::fs::write(&file, b"invalid").unwrap();
     assert!(
-        build_js_externals_from_raw_config(dir.path(), &config)
+        build_externals_from_raw_config(dir.path(), &config)
             .await
             .is_err()
     );
@@ -1765,7 +1765,7 @@ async fn test_build_servers_skips_dir_server_with_missing_root() {
         &configs,
         GatewayServerRuntimeInputs {
             global_process_chains: Arc::new(GlobalProcessChains::new()),
-            js_externals: Arc::new(JsExternalsManager::new()),
+            externals: Arc::new(ProcessChainExternals::new()),
             tunnel_manager: TunnelManager::new(),
             global_collection_manager: GlobalCollectionManager::new(),
             acme_manager,

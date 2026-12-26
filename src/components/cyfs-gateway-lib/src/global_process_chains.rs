@@ -1,5 +1,5 @@
 use crate::{
-    ConfigErrorCode, ConfigResult, GlobalCollectionManagerRef, JsExternalsManagerRef,
+    ConfigErrorCode, ConfigResult, GlobalCollectionManagerRef, ProcessChainExternalsRef,
     ProcessChainConfig, config_err,
 };
 use buckyos_kit::AsyncStream;
@@ -741,7 +741,7 @@ pub async fn create_process_chain_executor(
     global_process_chains: Option<GlobalProcessChainsRef>,
     global_collection_manager: Option<GlobalCollectionManagerRef>,
     external_commands: Option<Vec<(String, ExternalCommandRef)>>,
-    js_externals: Option<JsExternalsManagerRef>,
+    externals: Option<ProcessChainExternalsRef>,
 ) -> ConfigResult<(ProcessChainLibExecutor, HookPointEnv)> {
     let hook_point = HookPoint::new("cyfs_server_hook_point");
     let process_chain_lib = ProcessChainListLib::new_empty("main", 0);
@@ -758,7 +758,12 @@ pub async fn create_process_chain_executor(
         global_process_chains.register_global_process_chain(&hook_point)?;
     }
 
-    let hook_point_env = HookPointEnv::new("cyfs_server_hook_point_env", PathBuf::new());
+    let limits = externals
+        .as_ref()
+        .map(|registry| registry.execution_limits())
+        .unwrap_or_default();
+    let hook_point_env = HookPointEnv::new("cyfs_server_hook_point_env", PathBuf::new())
+        .with_execution_limits(limits);
 
     if let Some(external_commands) = external_commands {
         for (name, cmd) in external_commands {
@@ -768,8 +773,8 @@ pub async fn create_process_chain_executor(
         }
     }
 
-    if let Some(js_externals) = js_externals {
-        for (name, cmd) in js_externals.get_external_commands() {
+    if let Some(externals) = externals {
+        for (name, cmd) in externals.get_external_commands() {
             hook_point_env
                 .register_external_command(name.as_str(), cmd)
                 .map_err(|e| {

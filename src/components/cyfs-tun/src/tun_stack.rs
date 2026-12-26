@@ -22,10 +22,15 @@ pub struct TunStackContext {
     pub stat_manager: StatManagerRef,
     pub global_process_chains: Option<GlobalProcessChainsRef>,
     pub global_collection_manager: Option<GlobalCollectionManagerRef>,
-    pub js_externals: Option<JsExternalsManagerRef>,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: Option<ProcessChainExternalsRef>,
 }
 
 impl TunStackContext {
+    pub fn externals(&self) -> &Option<ProcessChainExternalsRef> {
+        &self.js_externals
+    }
+
     pub fn new(
         servers: ServerManagerRef,
         tunnel_manager: TunnelManager,
@@ -33,7 +38,7 @@ impl TunStackContext {
         stat_manager: StatManagerRef,
         global_process_chains: Option<GlobalProcessChainsRef>,
         global_collection_manager: Option<GlobalCollectionManagerRef>,
-        js_externals: Option<JsExternalsManagerRef>,
+        externals: Option<ProcessChainExternalsRef>,
     ) -> Self {
         Self {
             servers,
@@ -42,7 +47,7 @@ impl TunStackContext {
             stat_manager,
             global_process_chains,
             global_collection_manager,
-            js_externals,
+            js_externals: externals,
         }
     }
 }
@@ -74,7 +79,7 @@ impl TunConnectionHandler {
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),
             Some(get_external_commands(Arc::downgrade(&env.servers))),
-            env.js_externals.clone(),
+            env.externals().clone(),
         )
         .await
         .map_err(into_stack_err!(StackErrorCode::ProcessChainError))?;

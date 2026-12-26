@@ -7,8 +7,7 @@ use buckyos_kit::{
 };
 use cyfs_gateway_lib::{
     create_process_chain_executor, get_external_commands, normalize_all_path_value_config,
-    normalize_config_file_path, GlobalCollectionManager, GlobalCollectionManagerRef,
-    GlobalProcessChains, GlobalProcessChainsRef, JsExternalsManager, JsExternalsManagerRef,
+    GlobalCollectionManager, GlobalCollectionManagerRef, GlobalProcessChains, GlobalProcessChainsRef,
     ProcessChainConfig, ProcessChainConfigs,
 };
 use cyfs_process_chain::{
@@ -18,45 +17,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::{
-    merge, parse_collections_from_raw_config, ConfigMerger, GATEWAY_CONTROL_SERVER_CONFIG,
+    build_externals_from_raw_config, merge, parse_collections_from_raw_config, ConfigMerger,
+    GATEWAY_CONTROL_SERVER_CONFIG,
 };
-
-async fn build_js_externals_from_raw_config(
-    base_dir: &Path,
-    raw_config: &Value,
-) -> Result<JsExternalsManagerRef> {
-    let manager = Arc::new(JsExternalsManager::new());
-    crate::functions::register_functions(&manager, base_dir, raw_config).await?;
-    let js_externals = raw_config
-        .get("js_externals")
-        .and_then(|value| value.as_object());
-
-    let Some(js_externals) = js_externals else {
-        return Ok(manager);
-    };
-
-    for (name, source_path) in js_externals {
-        let source_path = source_path
-            .as_str()
-            .ok_or_else(|| anyhow!("js_externals.{} must be a string file path", name))?;
-        let source_path = normalize_config_file_path(PathBuf::from(source_path), base_dir);
-        let source = std::fs::read_to_string(source_path.as_path()).map_err(|e| {
-            anyhow!(
-                "read js external {} from {} failed: {}",
-                name,
-                source_path.to_string_lossy(),
-                e
-            )
-        })?;
-
-        manager
-            .add_js_external(name, source)
-            .await
-            .map_err(|e| anyhow!("register js external {} failed: {}", name, e))?;
-    }
-
-    Ok(manager)
-}
 
 async fn build_global_process_chains_from_config(
     global_process_configs: &ProcessChainConfigs,
@@ -724,8 +687,7 @@ async fn build_debug_result(
     let config_base_dir = config_file
         .parent()
         .ok_or_else(|| anyhow!("cannot get config dir: {}", config_file.to_string_lossy()))?;
-    let js_externals: JsExternalsManagerRef =
-        build_js_externals_from_raw_config(config_base_dir, &config_json).await?;
+    let externals = build_externals_from_raw_config(config_base_dir, &config_json).await?;
     let global_process_chains: GlobalProcessChainsRef =
         build_global_process_chains_from_config(&global_process_chain_configs).await?;
 
@@ -741,7 +703,7 @@ async fn build_debug_result(
         Some(global_process_chains),
         Some(global_collections),
         Some(get_external_commands(Weak::new())),
-        Some(js_externals),
+        Some(externals),
     )
     .await
     .map_err(|e| anyhow!("create process chain executor failed: {}", e.msg()))?;
@@ -936,7 +898,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("test.wasm"), wasm).unwrap();
-        let config = json!({
+        let mut config = json!({
+            "execution_budget": {"max_function_calls": 1},
             "function_modules":{"lib":{"type":"wasm","abi":"pc-v1","file":"test.wasm"}},
             "functions":{"verify":{"module":"lib","export":"check"}},
             "global_process_chains":{"demo":{"priority":1,"blocks":{"main":{
@@ -945,10 +908,19 @@ mod tests {
         });
         std::fs::write(&path, config.to_string()).unwrap();
         let request = write_json_temp(&build_req(Some("demo"), vec![]));
-        let result = build_debug_result(request.path().to_str().unwrap(), path.to_str(), None, 1)
+        let request_path = request.path().to_str().unwrap();
+        let result = build_debug_result(request_path, path.to_str(), None, 2)
             .await
             .unwrap();
-        assert_eq!(result["control_result"]["value"], json!({"ok": true}));
+        for index in 0..2 {
+            assert_eq!(result["results"][index]["control_result"]["value"], json!({"ok": true}));
+        }
+        config["execution_budget"]["max_function_calls"] = json!(0);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let error = build_debug_result(request_path, path.to_str(), None, 1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("function call limit (0)"));
     }
 
     #[tokio::test]

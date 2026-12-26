@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use cyfs_process_chain::{
+    ExecutionLimits,
     FunctionResult::{Error, Success},
     FunctionValue::{self as V, Bool, Int, String as Text},
-    HookPoint, HookPointEnv, MAX_FUNCTION_CALLS, OrderedStringMap,
+    HookPoint, HookPointEnv, OrderedStringMap,
 };
 use cyfs_process_chain_wasm::{WasmExecution, WasmLimits, WasmModule, WasmRuntime};
 
@@ -206,10 +207,17 @@ async fn direct_call_substitution_and_explicit_call_share_the_adapter() {
 
 #[tokio::test]
 async fn call_budget_is_per_fork() {
-    let exec = chain(&"serial;\n".repeat(MAX_FUNCTION_CALLS as usize + 1)).await;
+    let limits = ExecutionLimits {
+        max_function_calls: Some(2),
+    };
+    let exec = chain("serial; check_flag; serial;")
+        .await
+        .with_execution_limits(limits);
     let e = exec.execute_lib().await.unwrap_err();
     assert!(e.contains("function call limit"), "{e}");
-    let exec = chain(&"serial;\n".repeat(MAX_FUNCTION_CALLS as usize)).await;
+    let exec = chain("serial; check_flag;")
+        .await
+        .with_execution_limits(limits);
     for _ in 0..2 {
         exec.fork().execute_lib().await.unwrap();
     }

@@ -55,7 +55,7 @@ use std::collections::HashMap;
 
 use crate::global_process_chains::{GlobalProcessChainsRef, create_process_chain_executor};
 use crate::{
-    GlobalCollectionManagerRef, HttpRequestHeaderMap, JsExternalsManagerRef, ProcessChainConfigs,
+    GlobalCollectionManagerRef, HttpRequestHeaderMap, ProcessChainExternalsRef, ProcessChainConfigs,
     RequestSourceInfo, Server, ServerConfig, ServerContext, ServerContextRef, ServerErrorCode,
     ServerFactory, ServerManagerWeakRef, ServerResult, get_external_commands, into_server_err,
     server_err,
@@ -162,21 +162,26 @@ impl ServerConfig for CyfsDirServerConfig {
 pub struct CyfsDirServerContext {
     pub server_mgr: ServerManagerWeakRef,
     pub global_process_chains: GlobalProcessChainsRef,
-    pub js_externals: JsExternalsManagerRef,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: ProcessChainExternalsRef,
     pub global_collection_manager: GlobalCollectionManagerRef,
 }
 
 impl CyfsDirServerContext {
+    pub fn externals(&self) -> &ProcessChainExternalsRef {
+        &self.js_externals
+    }
+
     pub fn new(
         server_mgr: ServerManagerWeakRef,
         global_process_chains: GlobalProcessChainsRef,
-        js_externals: JsExternalsManagerRef,
+        externals: ProcessChainExternalsRef,
         global_collection_manager: GlobalCollectionManagerRef,
     ) -> Self {
         Self {
             server_mgr,
             global_process_chains,
-            js_externals,
+            js_externals: externals,
             global_collection_manager,
         }
     }
@@ -531,7 +536,7 @@ impl ServerFactory for CyfsDirServerFactory {
                 Some(context.global_process_chains.clone()),
                 Some(context.global_collection_manager.clone()),
                 external_commands,
-                Some(context.js_externals.clone()),
+                Some(context.externals().clone()),
             )
             .await
             .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;

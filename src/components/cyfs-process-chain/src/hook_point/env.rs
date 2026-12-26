@@ -28,6 +28,7 @@ pub struct HookPointEnv {
     pipe: SharedMemoryPipe,
     parser_context: ParserContextRef,
     execution_policy: Arc<RwLock<ExecutionPolicy>>,
+    execution_limits: ExecutionLimits,
 
     // Each hook point env has its own JavaScript command executor, which is used to execute JavaScript commands in the hook point
     // This allows the hook point to execute JavaScript commands independently in its own thread
@@ -69,6 +70,7 @@ impl HookPointEnv {
             pipe,
             parser_context: Arc::new(parser_context),
             execution_policy,
+            execution_limits: ExecutionLimits::default(),
             js_command_executor,
         }
     }
@@ -91,6 +93,12 @@ impl HookPointEnv {
 
     pub fn pipe(&self) -> &SharedMemoryPipe {
         &self.pipe
+    }
+
+    /// Each top-level invocation of a linked hook receives its own budget.
+    pub fn with_execution_limits(mut self, limits: ExecutionLimits) -> Self {
+        self.execution_limits = limits;
+        self
     }
 
     pub fn execution_policy(&self) -> ExecutionPolicy {
@@ -324,6 +332,7 @@ impl HookPointEnv {
             hook_point_env,
             pipe,
             execution_policy,
+            self.execution_limits,
         );
         let executor = Arc::new(executor);
 

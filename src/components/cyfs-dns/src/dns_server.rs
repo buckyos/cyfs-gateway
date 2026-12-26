@@ -445,7 +445,7 @@ impl ProcessChainDnsServer {
         global_collection_manager: Option<GlobalCollectionManagerRef>,
         hook_point: ProcessChainConfigs,
         inner_record_manager: InnerDnsRecordManagerRef,
-        js_externals: Option<JsExternalsManagerRef>,
+        externals: Option<ProcessChainExternalsRef>,
     ) -> ServerResult<Self> {
         let resolve_cmd = CmdResolve::new(server_mgr.clone());
         let mut commands = get_external_commands(server_mgr.clone());
@@ -458,7 +458,7 @@ impl ProcessChainDnsServer {
             global_process_chains.clone(),
             global_collection_manager.clone(),
             Some(commands),
-            js_externals,
+            externals,
         )
         .await
         .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;
@@ -1135,23 +1135,28 @@ pub struct ProcessChainDnsServerFactory;
 pub struct DnsServerContext {
     pub server_mgr: ServerManagerWeakRef,
     pub global_process_chains: GlobalProcessChainsRef,
-    pub js_externals: JsExternalsManagerRef,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: ProcessChainExternalsRef,
     pub global_collection_manager: GlobalCollectionManagerRef,
     pub inner_record_manager: InnerDnsRecordManagerRef,
 }
 
 impl DnsServerContext {
+    pub fn externals(&self) -> &ProcessChainExternalsRef {
+        &self.js_externals
+    }
+
     pub fn new(
         server_mgr: ServerManagerWeakRef,
         global_process_chains: GlobalProcessChainsRef,
-        js_externals: JsExternalsManagerRef,
+        externals: ProcessChainExternalsRef,
         global_collection_manager: GlobalCollectionManagerRef,
         inner_record_manager: InnerDnsRecordManagerRef,
     ) -> Self {
         Self {
             server_mgr,
             global_process_chains,
-            js_externals,
+            js_externals: externals,
             global_collection_manager,
             inner_record_manager,
         }
@@ -1206,7 +1211,7 @@ impl ServerFactory for ProcessChainDnsServerFactory {
                 Some(context.global_collection_manager.clone()),
                 config.hook_point.clone(),
                 context.inner_record_manager.clone(),
-                Some(context.js_externals.clone()),
+                Some(context.externals().clone()),
             )
             .await?,
         );

@@ -9,7 +9,7 @@ fn the_access_log_never_shows_a_query() {
 
 use super::*;
 use crate::{
-    GlobalCollectionManager, GlobalProcessChains, JsExternalsManager, ServerManager,
+    GlobalCollectionManager, GlobalProcessChains, ProcessChainExternals, ServerManager,
     StreamInfo, hyper_serve_http, hyper_serve_http1,
 };
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, GzipEncoder};
@@ -3270,7 +3270,7 @@ async fn test_factory() {
     let context = HttpServerContext::new(
         Arc::downgrade(&server_mgr),
         Arc::new(GlobalProcessChains::new()),
-        Arc::new(JsExternalsManager::new()),
+        Arc::new(ProcessChainExternals::new()),
         TunnelManager::new(),
         GlobalCollectionManager::create(vec![]).await.unwrap(),
     );

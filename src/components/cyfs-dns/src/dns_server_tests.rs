@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use cyfs_gateway_lib::server::DatagramServer;
 use cyfs_gateway_lib::{
     ConnectionManager, DatagramInfo, DefaultLimiterManager, DnsAuthority, DnsQueryResult,
-    GlobalCollectionManager, GlobalProcessChains, JsExternalsManager, NameServer, Server,
+    GlobalCollectionManager, GlobalProcessChains, ProcessChainExternals, NameServer, Server,
     ServerErrorCode, ServerFactory, ServerManager, ServerResult, StackContext, StackFactory,
     StatManager, TunnelManager, UdpStackConfig, UdpStackContext, UdpStackFactory,
 };
@@ -181,7 +181,7 @@ hook_point:
     let context = DnsServerContext::new(
         Arc::downgrade(&server_mgr),
         Arc::new(GlobalProcessChains::new()),
-        Arc::new(JsExternalsManager::new()),
+        Arc::new(ProcessChainExternals::new()),
         GlobalCollectionManager::create(vec![]).await.unwrap(),
         InnerDnsRecordManager::new(),
     );
@@ -222,7 +222,7 @@ hook_point:
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
         InnerDnsRecordManager::new(),
-        Some(Arc::new(JsExternalsManager::new())),
+        Some(Arc::new(ProcessChainExternals::new())),
     )
     .await
     .unwrap();
@@ -255,7 +255,7 @@ hook_point:
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
         InnerDnsRecordManager::new(),
-        Some(Arc::new(JsExternalsManager::new())),
+        Some(Arc::new(ProcessChainExternals::new())),
     )
     .await
     .unwrap();
@@ -698,7 +698,7 @@ hook_point:
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
         inner_record_manager,
-        Some(Arc::new(JsExternalsManager::new())),
+        Some(Arc::new(ProcessChainExternals::new())),
     )
     .await;
     assert!(server.is_ok());
@@ -758,7 +758,7 @@ hook_point:
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
         inner_record_manager,
-        Some(Arc::new(JsExternalsManager::new())),
+        Some(Arc::new(ProcessChainExternals::new())),
     )
     .await;
     assert!(server.is_ok());
@@ -980,7 +980,7 @@ hook_point:
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
         InnerDnsRecordManager::new(),
-        Some(Arc::new(JsExternalsManager::new())),
+        Some(Arc::new(ProcessChainExternals::new())),
     )
     .await
     .unwrap();
@@ -1061,7 +1061,7 @@ hook_point:
     let context = DnsServerContext::new(
         Arc::downgrade(&server_mgr),
         global_process_chains.clone(),
-        Arc::new(JsExternalsManager::new()),
+        Arc::new(ProcessChainExternals::new()),
         GlobalCollectionManager::create(vec![]).await.unwrap(),
         InnerDnsRecordManager::new(),
     );
@@ -1102,7 +1102,7 @@ hook_point:
         stat_manager,
         Some(global_process_chains.clone()),
         Some(collection_manager),
-        Some(Arc::new(JsExternalsManager::new())),
+        Some(Arc::new(ProcessChainExternals::new())),
     ));
     let ret = stack.create(Arc::new(stack_config), stack_context).await;
     assert!(ret.is_ok());
@@ -1129,7 +1129,7 @@ hook_point:
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
         inner_record_manager,
-        Some(Arc::new(JsExternalsManager::new())),
+        Some(Arc::new(ProcessChainExternals::new())),
     )
     .await;
     assert!(server.is_ok());

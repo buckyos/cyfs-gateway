@@ -7,7 +7,7 @@ use crate::stack::{has_root_privileges, recv_from, set_socket_opt};
 use crate::{
     ComposedSpeedStat, ConnectionController, ConnectionInfo, ConnectionManagerRef,
     DatagramClientBox, DatagramInfo, GlobalCollectionManagerRef, IoDumpStackConfig,
-    JsExternalsManagerRef, LimiterManagerRef, ProcessChainConfig, ProcessChainConfigs, Server,
+    ProcessChainExternalsRef, LimiterManagerRef, ProcessChainConfig, ProcessChainConfigs, Server,
     ServerManagerRef, SpeedStatRef, Stack, StackConfig, StackContext, StackError, StackErrorCode,
     StackFactory, StackProtocol, StackRef, StackResult, StatManagerRef, TunnelManager,
     create_io_dump_stack_config, dump_single_datagram, get_external_commands, get_stat_info,
@@ -60,10 +60,15 @@ pub struct UdpStackContext {
     pub stat_manager: StatManagerRef,
     pub global_process_chains: Option<GlobalProcessChainsRef>,
     pub global_collection_manager: Option<GlobalCollectionManagerRef>,
-    pub js_externals: Option<JsExternalsManagerRef>,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: Option<ProcessChainExternalsRef>,
 }
 
 impl UdpStackContext {
+    pub fn externals(&self) -> &Option<ProcessChainExternalsRef> {
+        &self.js_externals
+    }
+
     pub fn new(
         servers: ServerManagerRef,
         tunnel_manager: TunnelManager,
@@ -71,7 +76,7 @@ impl UdpStackContext {
         stat_manager: StatManagerRef,
         global_process_chains: Option<GlobalProcessChainsRef>,
         global_collection_manager: Option<GlobalCollectionManagerRef>,
-        js_externals: Option<JsExternalsManagerRef>,
+        externals: Option<ProcessChainExternalsRef>,
     ) -> Self {
         Self {
             servers,
@@ -80,7 +85,7 @@ impl UdpStackContext {
             stat_manager,
             global_process_chains,
             global_collection_manager,
-            js_externals,
+            js_externals: externals,
         }
     }
 }
@@ -108,7 +113,7 @@ impl UdpDatagramHandler {
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),
             Some(get_external_commands(Arc::downgrade(&env.servers))),
-            env.js_externals.clone(),
+            env.externals().clone(),
         )
         .await
         .map_err(|e| {

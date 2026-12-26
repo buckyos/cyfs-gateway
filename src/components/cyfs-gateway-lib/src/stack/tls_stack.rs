@@ -16,7 +16,7 @@ use crate::stack::{
 };
 use crate::{
     ConnectionInfo, ConnectionManagerRef, DumpStream, GlobalCollectionManagerRef,
-    HandleConnectionController, IoDumpStackConfig, JsExternalsManagerRef, LimiterManagerRef,
+    HandleConnectionController, IoDumpStackConfig, ProcessChainExternalsRef, LimiterManagerRef,
     MutComposedSpeedStat, MutComposedSpeedStatRef, ProcessChainConfigs, Server, ServerManagerRef,
     Stack, StackConfig, StackContext, StackErrorCode, StackProtocol, StackResult, StatManagerRef,
     TrustedUpstreamMatcher, TunnelManager, create_io_dump_stack_config, get_external_commands,
@@ -89,13 +89,18 @@ pub struct TlsStackContext {
     pub self_cert_mgr: SelfCertMgrRef,
     pub global_process_chains: Option<GlobalProcessChainsRef>,
     pub global_collection_manager: Option<GlobalCollectionManagerRef>,
-    pub js_externals: Option<JsExternalsManagerRef>,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: Option<ProcessChainExternalsRef>,
     pub stack_manager: StackManagerWeakRef,
     /// Supplies pending challenges to the unified TLS certificate resolver.
     pub acme_manager: Option<AcmeCertManagerRef>,
 }
 
 impl TlsStackContext {
+    pub fn externals(&self) -> &Option<ProcessChainExternalsRef> {
+        &self.js_externals
+    }
+
     pub fn new(
         servers: ServerManagerRef,
         tunnel_manager: TunnelManager,
@@ -104,7 +109,7 @@ impl TlsStackContext {
         self_cert_mgr: SelfCertMgrRef,
         global_process_chains: Option<GlobalProcessChainsRef>,
         global_collection_manager: Option<GlobalCollectionManagerRef>,
-        js_externals: Option<JsExternalsManagerRef>,
+        externals: Option<ProcessChainExternalsRef>,
     ) -> Self {
         Self {
             servers,
@@ -114,7 +119,7 @@ impl TlsStackContext {
             self_cert_mgr,
             global_process_chains,
             global_collection_manager,
-            js_externals,
+            js_externals: externals,
             stack_manager: StackManagerWeakRef::new(),
             acme_manager: None,
         }
@@ -176,7 +181,7 @@ impl TlsConnectionHandler {
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),
             Some(get_external_commands(Arc::downgrade(&env.servers))),
-            env.js_externals.clone(),
+            env.externals().clone(),
         )
         .await
         .map_err(into_stack_err!(StackErrorCode::ProcessChainError))?;
@@ -203,7 +208,7 @@ impl TlsConnectionHandler {
             self.env.global_process_chains.clone(),
             self.env.global_collection_manager.clone(),
             Some(get_external_commands(Arc::downgrade(&self.env.servers))),
-            self.env.js_externals.clone(),
+            self.env.externals().clone(),
         )
         .await
         .map_err(into_stack_err!(StackErrorCode::ProcessChainError))?;

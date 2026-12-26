@@ -16,7 +16,7 @@ use crate::global_process_chains::{
 use crate::stack::limiter::Limiter;
 use crate::{
     ConnectionInfo, ConnectionManagerRef, DumpStream, GlobalCollectionManagerRef,
-    HandleConnectionController, IoDumpStackConfig, JsExternalsManagerRef, LimiterManagerRef,
+    HandleConnectionController, IoDumpStackConfig, ProcessChainExternalsRef, LimiterManagerRef,
     MutComposedSpeedStat, MutComposedSpeedStatRef, ProcessChainConfig, ProcessChainConfigs,
     ServerManagerRef, StackConfig, StackContext, StackErrorCode, StackFactory, StackProtocol,
     StackRef, StatManagerRef, TrustedUpstreamMatcher, TunnelManager, create_io_dump_stack_config,
@@ -45,11 +45,16 @@ pub struct TcpStackContext {
     pub stat_manager: StatManagerRef,
     pub global_process_chains: Option<GlobalProcessChainsRef>,
     pub global_collection_manager: Option<GlobalCollectionManagerRef>,
-    pub js_externals: Option<JsExternalsManagerRef>,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: Option<ProcessChainExternalsRef>,
     pub stack_manager: StackManagerWeakRef,
 }
 
 impl TcpStackContext {
+    pub fn externals(&self) -> &Option<ProcessChainExternalsRef> {
+        &self.js_externals
+    }
+
     pub fn new(
         servers: ServerManagerRef,
         tunnel_manager: TunnelManager,
@@ -57,7 +62,7 @@ impl TcpStackContext {
         stat_manager: StatManagerRef,
         global_process_chains: Option<GlobalProcessChainsRef>,
         global_collection_manager: Option<GlobalCollectionManagerRef>,
-        js_externals: Option<JsExternalsManagerRef>,
+        externals: Option<ProcessChainExternalsRef>,
     ) -> Self {
         Self {
             servers,
@@ -66,7 +71,7 @@ impl TcpStackContext {
             stat_manager,
             global_process_chains,
             global_collection_manager,
-            js_externals,
+            js_externals: externals,
             stack_manager: StackManagerWeakRef::new(),
         }
     }
@@ -108,7 +113,7 @@ impl TcpConnectionHandler {
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),
             Some(get_external_commands(Arc::downgrade(&env.servers))),
-            env.js_externals.clone(),
+            env.externals().clone(),
         )
         .await
         .map_err(into_stack_err!(StackErrorCode::ProcessChainError))?;
@@ -133,7 +138,7 @@ impl TcpConnectionHandler {
             self.env.global_process_chains.clone(),
             self.env.global_collection_manager.clone(),
             Some(get_external_commands(Arc::downgrade(&self.env.servers))),
-            self.env.js_externals.clone(),
+            self.env.externals().clone(),
         )
         .await
         .map_err(into_stack_err!(StackErrorCode::ProcessChainError))?;

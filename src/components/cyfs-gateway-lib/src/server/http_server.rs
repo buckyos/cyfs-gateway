@@ -12,7 +12,7 @@ use crate::global_process_chains::{GlobalProcessChainsRef, create_process_chain_
 use crate::tunnel_url_status::TunnelFailureReason;
 use crate::{
     GlobalCollectionManagerRef, HttpRequestHeaderMap, HttpRequestProcessChainVars,
-    HttpResponseHeaderMap, HttpServer, JsExternalsManagerRef, ProcessChainConfigs,
+    HttpResponseHeaderMap, HttpServer, ProcessChainExternalsRef, ProcessChainConfigs,
     RequestSourceInfo, Server, ServerConfig, ServerContext, ServerContextRef, ServerError,
     ServerErrorCode, ServerFactory, ServerManagerWeakRef, ServerResult, StreamInfo, TunnelManager,
     get_external_commands,
@@ -515,7 +515,7 @@ pub struct ProcessChainHttpServerBuilder {
     hook_point: Option<ProcessChainConfigs>,
     post_hook_point: Option<ProcessChainConfigs>,
     global_process_chains: Option<GlobalProcessChainsRef>,
-    js_externals: Option<JsExternalsManagerRef>,
+    externals: Option<ProcessChainExternalsRef>,
     server_mgr: Option<ServerManagerWeakRef>,
     tunnel_manager: Option<TunnelManager>,
     global_collection_manager: Option<GlobalCollectionManagerRef>,
@@ -551,9 +551,13 @@ impl ProcessChainHttpServerBuilder {
         self
     }
 
-    pub fn js_externals(mut self, js_externals: JsExternalsManagerRef) -> Self {
-        self.js_externals = Some(js_externals);
+    pub fn externals(mut self, externals: ProcessChainExternalsRef) -> Self {
+        self.externals = Some(externals);
         self
+    }
+
+    pub fn js_externals(self, externals: ProcessChainExternalsRef) -> Self {
+        self.externals(externals)
     }
 
     pub fn server_mgr(mut self, server_mgr: ServerManagerWeakRef) -> Self {
@@ -1048,7 +1052,7 @@ impl ProcessChainHttpServer {
             hook_point: None,
             post_hook_point: None,
             global_process_chains: None,
-            js_externals: None,
+            externals: None,
             server_mgr: None,
             tunnel_manager: None,
             global_collection_manager: None,
@@ -1113,7 +1117,7 @@ impl ProcessChainHttpServer {
             global_process_chains.clone(),
             global_collection_manager.clone(),
             external_commands.clone(),
-            builder.js_externals.clone(),
+            builder.externals.clone(),
         )
         .await
         .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;
@@ -1123,7 +1127,7 @@ impl ProcessChainHttpServer {
                 global_process_chains,
                 global_collection_manager,
                 external_commands,
-                builder.js_externals,
+                builder.externals,
             )
             .await
             .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;
@@ -3263,23 +3267,28 @@ impl ServerConfig for ProcessChainHttpServerConfig {
 pub struct HttpServerContext {
     pub server_mgr: ServerManagerWeakRef,
     pub global_process_chains: GlobalProcessChainsRef,
-    pub js_externals: JsExternalsManagerRef,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: ProcessChainExternalsRef,
     pub tunnel_manager: TunnelManager,
     pub global_collection_manager: GlobalCollectionManagerRef,
 }
 
 impl HttpServerContext {
+    pub fn externals(&self) -> &ProcessChainExternalsRef {
+        &self.js_externals
+    }
+
     pub fn new(
         server_mgr: ServerManagerWeakRef,
         global_process_chains: GlobalProcessChainsRef,
-        js_externals: JsExternalsManagerRef,
+        externals: ProcessChainExternalsRef,
         tunnel_manager: TunnelManager,
         global_collection_manager: GlobalCollectionManagerRef,
     ) -> Self {
         Self {
             server_mgr,
             global_process_chains,
-            js_externals,
+            js_externals: externals,
             tunnel_manager,
             global_collection_manager,
         }
@@ -3333,7 +3342,7 @@ impl ServerFactory for ProcessChainHttpServerFactory {
             .server_mgr(context.server_mgr.clone())
             .tunnel_manager(context.tunnel_manager.clone())
             .global_process_chains(context.global_process_chains.clone())
-            .js_externals(context.js_externals.clone())
+            .externals(context.externals().clone())
             .global_collection_manager(context.global_collection_manager.clone())
             .trusted_upstreams(config.trusted_upstreams.clone())
             .timeouts(HttpServerTimeouts::from_config(config));

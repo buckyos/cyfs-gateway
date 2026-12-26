@@ -1,4 +1,7 @@
 # For the gateway's offline debug command. Place routing.wasm beside this file.
+execution_budget:
+  max_function_calls: 2
+
 function_modules:
   routing:
     type: wasm

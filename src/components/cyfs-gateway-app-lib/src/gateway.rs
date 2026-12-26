@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use crate::config_loader::GatewayConfigParserRef;
-use crate::{AcmeConfig, AcmeHostConfig, GatewayNameClientConfig, TlsCA, merge};
+use crate::{
+    AcmeConfig, AcmeHostConfig, GatewayNameClientConfig, TlsCA, build_externals_from_raw_config,
+    merge,
+};
 use crate::{
     CertStatusReport, GATEWAY_CONTROL_SERVER_CONFIG, GATEWAY_CONTROL_SERVER_KEY, GatewayAppProfile,
     GatewayComposition, GatewayRuntimeCapabilities, GatewayRuntimeServiceHandle,
@@ -524,44 +527,6 @@ async fn build_self_cert_mgr_from_config(
     Ok(self_cert_manager)
 }
 
-async fn build_js_externals_from_raw_config(
-    base_dir: &Path,
-    raw_config: &Value,
-) -> Result<JsExternalsManagerRef> {
-    let manager = Arc::new(JsExternalsManager::new());
-    crate::functions::register_functions(&manager, base_dir, raw_config).await?;
-    let js_externals = raw_config
-        .get("js_externals")
-        .and_then(|value| value.as_object());
-
-    let Some(js_externals) = js_externals else {
-        return Ok(manager);
-    };
-
-    for (name, source_path) in js_externals {
-        let source_path = source_path
-            .as_str()
-            .ok_or_else(|| anyhow!("js_externals.{} must be a string file path", name))?;
-
-        let source_path = normalize_config_file_path(PathBuf::from(source_path), base_dir);
-        let source = std::fs::read_to_string(source_path.as_path()).map_err(|e| {
-            anyhow!(
-                "read js external {} from {} failed: {}",
-                name,
-                source_path.to_string_lossy(),
-                e
-            )
-        })?;
-
-        manager
-            .add_js_external(name, source)
-            .await
-            .map_err(|e| anyhow!("register js external {} failed: {}", name, e))?;
-    }
-
-    Ok(manager)
-}
-
 async fn build_global_process_chains_from_config(
     global_process_configs: &ProcessChainConfigs,
 ) -> Result<GlobalProcessChainsRef> {
@@ -576,7 +541,7 @@ async fn build_global_process_chains_from_config(
 
 struct GatewayServerRuntimeInputs {
     global_process_chains: GlobalProcessChainsRef,
-    js_externals: JsExternalsManagerRef,
+    externals: ProcessChainExternalsRef,
     tunnel_manager: TunnelManager,
     global_collection_manager: GlobalCollectionManagerRef,
     acme_manager: AcmeCertManagerRef,
@@ -600,7 +565,7 @@ async fn build_servers(
     let runtime = GatewayServerRuntime {
         server_manager: Arc::downgrade(target),
         global_process_chains: inputs.global_process_chains,
-        js_externals: inputs.js_externals,
+        js_externals: inputs.externals,
         tunnel_manager: inputs.tunnel_manager,
         global_collection_manager: inputs.global_collection_manager,
         acme_manager: inputs.acme_manager,
@@ -755,8 +720,8 @@ impl GatewayFactory {
             get_gateway_main_config_dir()
         };
 
-        let js_externals =
-            build_js_externals_from_raw_config(base_dir.as_path(), &config.raw_config).await?;
+        let externals =
+            build_externals_from_raw_config(base_dir.as_path(), &config.raw_config).await?;
 
         let chain_cmds = get_buckyos_system_etc_dir()
             .join(profile.template_namespace)
@@ -785,7 +750,7 @@ impl GatewayFactory {
             &config.servers,
             GatewayServerRuntimeInputs {
                 global_process_chains: global_process_chains.clone(),
-                js_externals: js_externals.clone(),
+                externals: externals.clone(),
                 tunnel_manager: tunnel_manager.clone(),
                 global_collection_manager: global_collections.clone(),
                 acme_manager: cert_manager.clone(),
@@ -809,7 +774,7 @@ impl GatewayFactory {
             stat_manager: stat_manager.clone(),
             global_process_chains: Some(global_process_chains.clone()),
             global_collection_manager: Some(global_collections.clone()),
-            js_externals: Some(js_externals.clone()),
+            js_externals: Some(externals.clone()),
             self_cert_manager: self_cert_manager.clone(),
             stack_manager: Arc::downgrade(&stack_manager),
         };
@@ -887,7 +852,7 @@ impl GatewayFactory {
                 Arc::downgrade(&server_manager),
                 global_process_chains,
                 global_collections,
-                js_externals,
+                externals,
             )
             .await?;
         handler.set_gateway(gateway.clone());
@@ -2875,8 +2840,8 @@ impl Gateway {
             get_gateway_main_config_dir()
         };
 
-        let js_externals =
-            build_js_externals_from_raw_config(base_dir.as_path(), &config.raw_config).await?;
+        let externals =
+            build_externals_from_raw_config(base_dir.as_path(), &config.raw_config).await?;
 
         let global_process_chains =
             build_global_process_chains_from_config(&config.global_process_chains).await?;
@@ -2888,7 +2853,7 @@ impl Gateway {
             &config.servers,
             GatewayServerRuntimeInputs {
                 global_process_chains: global_process_chains.clone(),
-                js_externals: js_externals.clone(),
+                externals: externals.clone(),
                 tunnel_manager: self.tunnel_manager.clone(),
                 global_collection_manager: global_collections.clone(),
                 acme_manager: cert_manager.clone(),
@@ -2910,7 +2875,7 @@ impl Gateway {
             stat_manager: self.stat_manager.clone(),
             global_process_chains: Some(global_process_chains.clone()),
             global_collection_manager: Some(global_collections.clone()),
-            js_externals: Some(js_externals.clone()),
+            js_externals: Some(externals.clone()),
             self_cert_manager: self_cert_manager.clone(),
             stack_manager: Arc::downgrade(&self.stack_manager),
         };
@@ -3049,7 +3014,7 @@ impl Gateway {
                 Arc::downgrade(&server_manager),
                 global_process_chains,
                 global_collections.clone(),
-                js_externals,
+                externals,
             )
             .await
         {

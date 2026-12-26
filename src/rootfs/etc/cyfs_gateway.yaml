@@ -15,6 +15,8 @@
 #   custom_auth: ./scripts/custom_auth.js
 
 # Optional value-only extensions (build with --features wasm)
+# execution_budget:
+#   max_function_calls: 64  # per executor fork, defaults to 16 with Wasm bindings
 # function_modules:
 #   routing: { type: wasm, abi: pc-v1, file: ./plugins/routing.wasm }
 # functions:

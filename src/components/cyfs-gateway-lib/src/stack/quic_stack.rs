@@ -22,7 +22,7 @@ use crate::stack::{
 use crate::{
     ComposedSpeedStat, ConnectionController, ConnectionInfo, ConnectionManagerRef, DumpStream,
     GlobalCollectionManagerRef, HandleConnectionController, IoDumpStackConfig,
-    JsExternalsManagerRef, LimiterManagerRef, ProcessChainConfig, ProcessChainConfigs,
+    ProcessChainExternalsRef, LimiterManagerRef, ProcessChainConfig, ProcessChainConfigs,
     SelfCertMgrRef, Server, ServerError, ServerErrorCode, ServerManagerRef, Stack, StackCertConfig,
     StackConfig, StackContext, StackErrorCode, StackFactory, StackProtocol, StackRef, StackResult,
     StatManagerRef, StreamInfo, TlsIdentityManagerConfig, TunnelManager,
@@ -78,10 +78,15 @@ pub struct QuicStackContext {
     pub self_cert_mgr: SelfCertMgrRef,
     pub global_process_chains: Option<GlobalProcessChainsRef>,
     pub global_collection_manager: Option<GlobalCollectionManagerRef>,
-    pub js_externals: Option<JsExternalsManagerRef>,
+    /// Shared command registry. The field name is retained for existing struct literals.
+    pub js_externals: Option<ProcessChainExternalsRef>,
 }
 
 impl QuicStackContext {
+    pub fn externals(&self) -> &Option<ProcessChainExternalsRef> {
+        &self.js_externals
+    }
+
     pub fn new(
         servers: ServerManagerRef,
         tunnel_manager: TunnelManager,
@@ -90,7 +95,7 @@ impl QuicStackContext {
         self_cert_mgr: SelfCertMgrRef,
         global_process_chains: Option<GlobalProcessChainsRef>,
         global_collection_manager: Option<GlobalCollectionManagerRef>,
-        js_externals: Option<JsExternalsManagerRef>,
+        externals: Option<ProcessChainExternalsRef>,
     ) -> Self {
         Self {
             servers,
@@ -100,7 +105,7 @@ impl QuicStackContext {
             self_cert_mgr,
             global_process_chains,
             global_collection_manager,
-            js_externals,
+            js_externals: externals,
         }
     }
 }
@@ -158,7 +163,7 @@ impl QuicConnectionHandler {
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),
             Some(get_external_commands(Arc::downgrade(&env.servers))),
-            env.js_externals.clone(),
+            env.externals().clone(),
         )
         .await
         .map_err(into_stack_err!(StackErrorCode::InvalidConfig))?;

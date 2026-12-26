@@ -167,6 +167,12 @@ impl ProcessChainLibExecutor {
         }
     }
 
+    /// Set the budget for this execution and future independent forks.
+    pub fn with_execution_limits(mut self, limits: super::ExecutionLimits) -> Self {
+        self.context.set_execution_limits(limits);
+        self
+    }
+
     pub fn context(&self) -> &Context {
         &self.context
     }
@@ -206,6 +212,7 @@ impl ProcessChainLibExecutor {
             process_chain_lib: self.process_chain_lib.clone(),
             context,
         }
+        .with_execution_limits(self.context.budget().limits())
     }
 
     /// Consume the executor and execute the process chain lib
