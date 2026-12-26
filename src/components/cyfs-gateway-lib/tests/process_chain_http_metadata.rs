@@ -27,6 +27,7 @@ impl log::Log for Capture {
             let msg = record.args().to_string();
             if msg.contains(" - - ")
                 || msg.starts_with("process_chain_reject ")
+                || msg.starts_with("process_chain_error ")
                 || msg.contains("no http server ")
             {
                 self.0.lock().unwrap().push(msg);
@@ -219,6 +220,43 @@ async fn original_metadata_survives_header_changes_and_log_filtering() {
     }
 
     log::set_max_level(LevelFilter::Off);
+    // With an explicit error, the ordinary HTTP response contains the
+    // error value. A dispatch must use the original target and a public reason.
+    let failed = requests::server(
+        &manager,
+        &format!(r#"{rewrite} error --from lib "broken";"#),
+        false,
+    )
+    .await;
+    log::set_max_level(LevelFilter::Debug);
+    let resp = failed
+        .serve_request(incoming(false), StreamInfo::default())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert_eq!(
+        resp.into_body().collect().await.unwrap().to_bytes(),
+        "broken"
+    );
+    let logs = std::mem::take(&mut *LOGS.0.lock().unwrap());
+    assert!(
+        logs.iter()
+            .any(|msg| msg.starts_with("process_chain_error ")
+                && msg.contains("method=GET ")
+                && msg.contains("Original.example")
+                && msg.contains("message=broken")
+                && !msg.contains("private-query")),
+        "{logs:?}"
+    );
+    log::set_max_level(LevelFilter::Off);
+    let unmatched = requests::server(&manager, &format!(r#"{rewrite} eq 1 2;"#), false).await;
+    let bad_map = requests::server(
+        &manager,
+        &format!(r#"{rewrite} local broken=value; map-add broken k v;"#),
+        false,
+    )
+    .await;
+
     // The ingress method and query determine dispatch, even after rewriting.
     // An invalid target keeps the existing empty-target rejection semantics.
     for (uri, host, expected) in [
@@ -269,6 +307,9 @@ async fn original_metadata_survives_header_changes_and_log_filtering() {
         (&reject, 403, "policy-denied"),
         (&drop_request, 403, "dropped"),
         (&missing, 502, "routing-failed"),
+        (&failed, 502, "routing-failed"),
+        (&bad_map, 502, "routing-failed"),
+        (&unmatched, 404, "no-handler"),
     ] {
         let mut req = incoming(true);
         *req.method_mut() = http::Method::PUT;

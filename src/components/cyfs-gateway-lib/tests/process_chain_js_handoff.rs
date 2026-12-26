@@ -104,3 +104,40 @@ async fn js_header_maps_expire_after_handoff_even_if_saved() {
         assert_eq!(response.headers()["x-post"], host);
     }
 }
+
+#[tokio::test]
+async fn js_map_insert_new_does_not_overwrite_a_previous_value() -> Result<(), String> {
+    use cyfs_process_chain::{CollectionValue, HookPoint, HookPointEnv, MemoryMapCollection};
+    // The previous Map-as-Set prototype failed before reaching the second insert.
+    let env = HookPointEnv::new("test", std::env::temp_dir());
+    env.register_js_external_command("append_once", r#"
+        function append_once(ctx) {
+            const map = ctx.env().get("data");
+            return map.insert_new("ok", "yes") && !map.insert_new("ok", "no") && map.get("ok") === "yes";
+        }
+    "#.into()).await?;
+    let hook = HookPoint::new("append_once");
+    hook.load_process_chain_lib(
+        "routes",
+        0,
+        r#"<root><process_chain id="main"><block id="entry"><![CDATA[
+        call append_once && return --from lib "ok";
+        return --from lib "wrong";
+    ]]></block></process_chain></root>"#,
+    )
+    .await?;
+    let exec = env
+        .link_hook_point(&hook)
+        .await?
+        .prepare_exec_lib("routes")?;
+    for _ in 0..2 {
+        let next = exec.fork();
+        let data = MemoryMapCollection::new_ref();
+        next.global_env()
+            .create("data", CollectionValue::Map(data.clone()))
+            .await?;
+        assert_eq!(next.execute_lib().await?.value_ref().as_str(), Some("ok"));
+        assert_eq!(data.get("ok").await?.unwrap().as_str(), Some("yes"));
+    }
+    Ok(())
+}

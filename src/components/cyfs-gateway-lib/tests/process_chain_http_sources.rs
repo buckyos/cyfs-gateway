@@ -161,3 +161,38 @@ async fn post_hook_keeps_ingress_source_without_a_downstream_service() {
         );
     }
 }
+
+#[tokio::test]
+async fn hyper_request_map_is_scoped_and_reclaimable() {
+    use cyfs_process_chain::{HyperHttpRequestHeaderMap, MapCollection};
+    use hyper::{Response, body::Bytes, server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A real Incoming body without a listener or fixed port.
+    let (mut peer, stream) = tokio::io::duplex(4096);
+    let serve = http1::Builder::new().serve_connection(
+        TokioIo::new(stream),
+        service_fn(|req| async {
+            let map = HyperHttpRequestHeaderMap::new(req);
+            assert!(map.is_request_scoped());
+            assert_eq!(
+                map.get("host").await.unwrap().unwrap().as_str(),
+                Some("route.test")
+            );
+            let req = map.into_request().unwrap();
+            assert_eq!(req.uri(), "/check");
+            Ok::<_, std::convert::Infallible>(Response::new(http_body_util::Empty::<Bytes>::new()))
+        }),
+    );
+    let client = async {
+        peer.write_all(b"GET /check HTTP/1.1\r\nHost: route.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        peer.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "));
+    };
+    let (result, ()) = tokio::join!(serve, client);
+    result.unwrap();
+}
