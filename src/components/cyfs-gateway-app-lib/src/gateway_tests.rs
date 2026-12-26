@@ -32,7 +32,11 @@ async fn wasm_bindings_keep_their_linked_version_across_reloads() {
         ))
         .unwrap();
         std::fs::write(&file, module).unwrap();
-        let registry = build_externals_from_raw_config(dir.path(), &config)
+        let mut generation = config.clone();
+        if version == "old" {
+            generation["function_worker_threads"] = json!(1);
+        }
+        let registry = build_externals_from_raw_config(dir.path(), &generation)
             .await
             .unwrap();
         let (exec, _) = create_process_chain_executor(&chains, None, None, None, Some(registry))

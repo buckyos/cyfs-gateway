@@ -1,6 +1,6 @@
 # Process-chain 扩展性能对比
 
-[实测结果和选型建议](results.md) · [原始记录](samples.jsonl)
+[DSL、Wasm、JS 对比](results.md) · [原始记录](samples.jsonl) · [专用 Worker 对照](workers.md) · [Worker 记录](workers.jsonl)
 
 ## 复跑
 
@@ -20,19 +20,33 @@ python3 "$bench/summarize.py" "$out/samples.jsonl" > "$out/medians.tsv"
 
 仅复核随仓库保存的数据时，无需构建。运行 `python3 "$bench/summarize.py" "$bench/samples.jsonl"` 即可按顺序查看链调用、独立探针、逐轮压力测试和跨轮压力汇总。
 
+### 专用 Worker 对照
+
+在上面的命令中设好 `bench` 和 `out` 后执行以下命令。`--workers` 和 `--ref` 互斥。
+
+```sh
+python3 "$bench/run.py" --workers --out "$out/workers.jsonl"
+python3 "$bench/summarize.py" "$out/workers.jsonl" > "$out/workers.tsv"
+```
+
+同一个 Release 二进制使用 4 个 Tokio 运行时线程和 4 个在途名额，比较默认 Tokio 阻塞池、2 个专用线程、4 个专用线程。每种策略测两种栈大小，同样覆盖 3 种输入、1 和 4 并发。阶段探针仅跑短路由，`dispatch` 让两种调度路径执行相同的空任务，包含获取名额、等待超时设置和结果传递。它与旧版基准中直接调用 `spawn_blocking` 的 `offload` 探针口径不同。
+
+Worker 对照沿用下面的压力流程，在最后一张内存快照之后单独再跑一轮相同规模的持续调用。此时主线程约每毫秒提交一个独立的 Tokio 任务，`companion` 记录从提交到首次被轮询的延迟。计时不含定时器唤醒前的等待，也不含回收任务结果。此指标只能反映该环境下执行器调度的变化，不能推断 HTTP 请求延迟。
+
 ## 对比对象
 
 - DSL 直接调用 `ends-with`、`starts-with` 和短路返回。32 条规则只读一次路径。
 - JS 使用已有的 JS 外部命令接口，返回 `{state, result}`。一个脚本和一个 JS 工作线程在同一轮内复用。
 - Wasm 用 [Rust SDK 插件](../../sdk/examples/policy.rs)，走 `pc-v1`、MessagePack、默认的燃料和内存限制。每次调用重新实例化。Inline 在当前任务同步执行，Worker 经受限的 Tokio 阻塞线程池执行。默认允许 4 个在途任务，每个执行器分支最多 16 次纯函数调用。
-- 同一插件额外编译一个 `-C link-arg=-zstack-size=65536` 的实验版本。只给该示例设置链接参数，不修改 SDK、引擎或网关默认值。栈空间、模块文件大小、初始线性内存和运行时内存上限是四个不同的量。
+- 同一插件额外编译一个使用 [SDK 小栈配置](../../sdk/compact.toml)的版本。只给该构建设置链接参数，不修改 SDK、引擎或网关默认值。栈空间、模块文件大小、初始线性内存和运行时内存上限是四个不同的量。
 
 单独验证小栈插件时，可在仓库根目录运行以下命令。给其他插件选值前要覆盖最深调用路径和最大输入。不同插件的栈需求可能差异很大。
 
 ```sh
-cargo rustc --manifest-path src/components/cyfs-process-chain-wasm/sdk/Cargo.toml \
+sdk=src/components/cyfs-process-chain-wasm/sdk
+cargo build --manifest-path "$sdk/Cargo.toml" \
   --release --example policy --target wasm32-unknown-unknown --target-dir "$out/guest-small" \
-  -- -C link-arg=-zstack-size=65536
+  --config "$sdk/compact.toml"
 ```
 
 ## 负载与口径

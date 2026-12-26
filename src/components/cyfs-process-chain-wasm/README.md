@@ -2,7 +2,7 @@
 
 纯函数适合做路由选择、参数校验、字段转换和规则计算。脚本显式传入所需的值，函数返回计算结果或业务错误。读取请求、修改集合、选择是否转发等操作由 process-chain 执行。
 
-参见 [DSL、Wasm、JS 性能对比和插件压力测试](benches/extension_cost/results.md)及[本地复跑方法](benches/extension_cost/README.md)。
+参见 [DSL、Wasm、JS 性能对比](benches/extension_cost/results.md)、[专用 Worker 实测](benches/extension_cost/workers.md)和[本地复跑方法](benches/extension_cost/README.md)。
 
 ## 分层
 
@@ -45,12 +45,13 @@ cargo run -p cyfs_gateway --features wasm -- debug \
 
 ## 网关配置
 
-使用 `cargo build -p cyfs_gateway --features wasm` 或 `cargo build -p web3_gateway --features wasm`。默认构建的两个网关均不链接 Wasm 后端。未启用 feature 时仍可使用 `js_externals` 和 `execution_budget`。若配置了 `function_modules`、`functions` 或 `function_concurrency`，网关会提示启用 Wasm。
+使用 `cargo build -p cyfs_gateway --features wasm` 或 `cargo build -p web3_gateway --features wasm`。默认构建的两个网关均不链接 Wasm 后端。未启用 feature 时仍可使用 `js_externals` 和 `execution_budget`。若配置了 `function_modules`、`functions`、`function_concurrency` 或 `function_worker_threads`，网关会提示启用 Wasm。
 
 ```yaml
 execution_budget:
   max_function_calls: 64
 function_concurrency: 4
+function_worker_threads: 2  # 可选，省略时使用 Tokio 阻塞线程池
 function_modules:
   routing:
     type: wasm
@@ -76,6 +77,7 @@ functions:
 - `function_modules` 声明模块文件和资源上限。文件路径按网关配置的基目录解析。每次加载配置时按模块 ID 编译一次，同一模块的多个导出共享编译结果。
 - `functions` 只把显式列出的导出注册为命令，名称可以与导出名不同。名称以 ASCII 字母或下划线开头，后续允许字母、数字、下划线、连字符和点。不能与内置命令、网关命令或已注册的 JS 命令重名。
 - `execution` 按函数选择，默认 `worker`。示例仅为可信的短函数 `is_read` 显式开启 `inline`。第三方插件建议保留默认值。
+- `function_worker_threads` 只影响 `worker` 的执行位置。设置后会在加载时建立专用线程池，同一运行时的所有模块和别名共用。上例允许总共 4 个调用在途，其中最多 2 个 Worker 同时计算。只有 Worker 调用时，2 个计算、2 个排队后，第 5 个调用立即被拒绝。`inline` 占用同一并发额度，直接在调用线程执行。只用 Inline 时可省略线程数。
 - 模块、ABI、导出签名和限制在加载时校验。更新文件后需触发网关配置重载。已链接的调用持有原模块引用，不会在一次计算中途替换模块。
 - 同一份配置可同时包含 `js_externals` 和 `functions`。注册表会在加载前检查两者与网关命令之间的重名，加载全部成功才交给调用方。仍支持 Rust 类型别名 `JsExternalsManager` 和 `JsExternalsManagerRef`。
 
@@ -120,7 +122,7 @@ async fn bind(env: &HookPointEnv, bytes: &[u8]) -> Result<FunctionResult, String
 }
 ```
 
-绑定应在链接 process-chain 之前完成。也可以直接调用 `module.function(...)` 返回的函数，省去网关配置和 DSL。默认的 worker 模式需要启用计时器的 Tokio 运行时。
+绑定应在链接 process-chain 之前完成。也可以直接调用 `module.function(...)` 返回的函数，省去网关配置和 DSL。若需要专用线程，改用 `WasmRuntime::with_dedicated_workers(4, 2)?`，两个参数依次为在途上限和专用线程数。复制运行时或绑定多个导出不会新建线程池。两种 Worker 路径都需要启用计时器的 Tokio 运行时。
 
 独立使用 process-chain 时，默认没有累计次数上限。可在链接前设置策略，也可以通过 `ProcessChainLibExecutor::with_execution_limits` 为单个执行器及其后续 fork 指定策略。
 
@@ -170,6 +172,8 @@ export_functions!(is_read, version);
 
 SDK 以字段名编码返回的结构体，将 `Err(String)` 编码为业务错误。pc-v1 的 Wasm 签名不携带业务参数类型。SDK 在调用时检查参数数量和类型，失败时返回业务错误 `invalid arguments`。
 
+调用层次浅的插件可按[轻量构建指南](sdk/README.md)显式使用 `sdk/compact.toml`，减小加载到每个新实例的初始线性内存。请按插件验证 64 KiB 栈是否足够。
+
 ## 状态与资源边界
 
 同一模块只共享引擎、链接器和已编译的代码。每次调用创建独立的 Store 和 Instance，重新初始化内存、可变全局变量和表。连续调用、并发调用以及陷阱后的调用都走相同路径。V1 不做实例池化。任何后续复用方案都必须保持与全新实例相同的可观察状态。
@@ -177,6 +181,7 @@ SDK 以字段名编码返回的结构体，将 `Err(String)` 编码为业务错�
 | 限制 | 默认值 | 生效范围 |
 | --- | --- | --- |
 | `function_concurrency` | 4 | 同一运行时所有模块的排队和执行总数，范围 1 到 256。满载立即拒绝 |
+| `function_worker_threads` | 省略 | 省略时使用 Tokio 阻塞池。指定时取 1 到 `function_concurrency` 之间的整数 |
 | `memory_bytes` | 4 MiB | 每实例线性内存，允许 64 KiB 到 64 MiB。初始内存还须不超过 2 MiB |
 | `fuel` | 1,000,000 | 每次调用，包括分配和业务函数，范围 1 到 100,000,000。由 Wasmi 计量，与实际毫秒数无固定换算 |
 | `input_bytes`、`output_bytes` | 各 64 KiB | 各自包含 MessagePack 封装，允许 1 到 65,536 字节 |
@@ -185,7 +190,11 @@ SDK 以字段名编码返回的结构体，将 `Err(String)` 编码为业务错�
 | 固定模块上限 | 文件 2 MiB，表元素 4,096，递归深度 128 | 单实例最多一块线性内存、一张表 |
 | `execution_budget.max_function_calls` | 网关绑定 Wasm 时为 16，独立使用默认不限 | 每个执行器分支的所有纯函数共享 |
 
-`worker` 通过 Tokio 的阻塞线程池运行计算。等待超时会尝试取消尚未执行的任务。已在执行的任务仍受燃料和内存限制，直到实际退出才归还并发名额。`inline` 同步占用当前线程，没有等待超时，仍受燃料、并发和内存限制。线性内存限制不涵盖宿主编译缓存、线程栈和编解码开销。
+`worker` 默认通过 Tokio 的阻塞线程池运行计算。等待超时会尝试取消尚未执行的任务。专用池按先进先出顺序取任务，优先唤醒最近空闲的线程。每个任务仍然创建新实例。等待超时或调用方取消时会移除尚未出队的任务并释放名额，出队时再次检查截止时间和接收方。两种路径中已在执行的任务都受燃料和内存限制，直到实际退出才归还并发名额。超时无法强制停止已运行的计算。
+
+配置重载时，旧执行器可继续使用原来的线程池。最后一个运行时、模块或函数引用释放后，空闲线程会退出，忙碌线程在当前计算结束后退出。新旧配置短时间内可能各有一个池和一套并发额度。线程池共享宿主 CPU，未为每个模块预留线程。
+
+`inline` 同步占用当前线程，没有等待超时，仍受燃料、并发和内存限制。线性内存限制不涵盖宿主编译缓存、线程栈和编解码开销。
 
 ## 回归测试
 
