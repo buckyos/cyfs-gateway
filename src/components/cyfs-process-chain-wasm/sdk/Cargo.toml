@@ -19,6 +19,10 @@ crate-type = ["cdylib"]
 name = "policy"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "scoring"
+crate-type = ["cdylib"]
+
 [profile.release]
 opt-level = "s"
 lto = true

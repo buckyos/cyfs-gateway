@@ -2,7 +2,7 @@
 
 纯函数适合做路由选择、参数校验、字段转换和规则计算。脚本显式传入所需的值，函数返回计算结果或业务错误。读取请求、修改集合、选择是否转发等操作由 process-chain 执行。
 
-参见 [DSL、Wasm、JS 性能对比](benches/extension_cost/results.md)、[专用 Worker 实测](benches/extension_cost/workers.md)和[本地复跑方法](benches/extension_cost/README.md)。
+参见 [DSL、Wasm、JS 性能对比](benches/extension_cost/results.md)、[专用 Worker 实测](benches/extension_cost/workers.md)和[真实网关 HTTP 混合负载测试](benches/gateway_mix/results.md)。
 
 ## 分层
 
@@ -266,4 +266,4 @@ cargo test -p cyfs-gateway-app-lib --no-default-features --lib -- --test-threads
 - [专用 Worker](src/group_tests.rs)先阻塞唯一的线程，分别向三组各提交 24 个任务，再释放线程。前 35 次应分别执行 20、10、5 个任务，最终全部执行完毕且组内顺序不变。另用两个线程验证慢组达到运行上限后，其他组仍可继续执行。
 - [插件混合调用](tests/functions.rs)在两个线程上并发运行两组 Wasm。一个组反复耗尽燃料，两组的正常调用都必须成功，且每次读到全新实例的初始状态。
 
-这些用例验证执行顺序、隔离和额度回收。评估真实请求的延迟还需结合网关流量和具体插件成本。
+这些用例验证执行顺序、隔离和额度回收。可用[网关混合负载工具](benches/gateway_mix/README.md)在本机启动完整网关，对比不同资源组配置下的成功延迟、拒绝率、吞吐量、CPU 和 RSS。

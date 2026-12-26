@@ -9,6 +9,7 @@
   - [累计调用预算](../../cyfs-process-chain-wasm/README.md#一次执行的累计预算)由宿主设置，独立使用 process-chain 时默认不限。
   - [资源组与公平调度](../../cyfs-process-chain-wasm/README.md#资源组与公平调度)支持多个 Wasm 模块共享在途和运行上限，Worker 按组加权调度。
   - [DSL、Wasm、JS 性能对比和插件压力测试](../../cyfs-process-chain-wasm/benches/extension_cost/results.md)
+  - [真实网关 HTTP 混合负载测试](../../cyfs-process-chain-wasm/benches/gateway_mix/results.md)对比第三方插件过载时的分组策略。
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md)
   - 工程结构、执行模型、DSL 语法、变量与集合、扩展机制、已知限制。
