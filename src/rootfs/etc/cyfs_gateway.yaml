@@ -360,7 +360,7 @@ stacks:
   #   username: ""  # if username/password are absent, no password is set
   #   password: ""
   #   enable_tunnel: []               # optional allowed tunnel schemes list
-  #   rule_config: ./socks_rules.yaml # optional rule file path
+  #   # The SOCKS server ignores rule_config. Set the routing policy in hook_point.
   #   hook_point:
   #     main:
   #       priority: 1
