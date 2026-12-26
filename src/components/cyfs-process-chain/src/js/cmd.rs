@@ -420,3 +420,48 @@ impl ExternalCommand for AsyncJavaScriptExternalCommand {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Env, EnvLevel};
+
+    #[tokio::test]
+    async fn js_stats_count_executions_when_the_reply_is_abandoned() {
+        let stats = JsRuntimeStats::default();
+        let worker = AsyncJavaScriptCommandExecutor::new();
+        let cmd = worker
+            .load_command(
+                "probe".into(),
+                "function probe(ctx) { return true; }".into(),
+                Some(&stats),
+            )
+            .await
+            .unwrap();
+        let global = Arc::new(Env::new(EnvLevel::Global, None));
+        let env = EnvManager::new(global.clone(), global.create_child_env(EnvLevel::Chain));
+        let enqueue = |reply| {
+            let request = AsyncRequest::Exec(
+                cmd.name.clone(),
+                env.clone(),
+                vec![CollectionValue::String(cmd.name.clone())],
+                reply,
+                cmd.counter.as_ref().map(QueuedCall::new),
+            );
+            assert!(cmd.sender.lock().unwrap().send(request).is_ok());
+        };
+
+        // Drop the receiver first to make cancellation deterministic. A second
+        // request on the same FIFO proves the worker completed both calls.
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        enqueue(tx);
+        let (tx, rx) = oneshot::channel();
+        enqueue(tx);
+        rx.await.unwrap().unwrap();
+        let snapshot = stats.snapshot();
+        let counts = &snapshot.commands["probe"];
+        assert_eq!((counts.calls, counts.errors, counts.exceptions), (2, 0, 0));
+        worker.stop();
+    }
+}
