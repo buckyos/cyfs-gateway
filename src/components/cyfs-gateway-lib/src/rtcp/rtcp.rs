@@ -29,7 +29,7 @@ use rand::Rng;
 use sha2::Sha256;
 use std::fmt;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, IntoRawFd};
 #[cfg(windows)]
@@ -638,6 +638,7 @@ struct InitiatorHandshakeState {
 struct RtcpAddressResolutionContext {
     target_did: DID,
     options: ResolveIpOptions,
+    sn_nat_direct_ipv4: Option<HashSet<IpAddr>>,
 }
 
 impl RtcpAddressResolutionContext {
@@ -649,6 +650,7 @@ impl RtcpAddressResolutionContext {
         Self {
             target_did,
             options: ResolveIpOptions::without_device_info(target_kind, zone_relation),
+            sn_nat_direct_ipv4: None,
         }
     }
 
@@ -662,11 +664,64 @@ impl RtcpAddressResolutionContext {
         Self {
             target_did,
             options: ResolveIpOptions::verified_same_zone_device(evidence),
+            sn_nat_direct_ipv4: None,
         }
     }
 
-    async fn resolve_ips(&self) -> NSResult<Vec<std::net::IpAddr>> {
-        resolve_ips_with_options(self.target_did.to_string().as_str(), self.options.clone()).await
+    fn sn_nat_direct_ipv4(zone: &ZoneDocument) -> Option<HashSet<IpAddr>> {
+        zone.sn.as_deref().filter(|sn| !sn.trim().is_empty())?;
+        let gateway = zone.oods.iter().find(|ood| ood.node_type.is_gateway())?;
+        let device = zone.get_device_document(&gateway.name)?;
+        if device.net_id.as_deref() != Some("nat") {
+            return None;
+        }
+
+        let mut ips = device.ips.iter().copied().collect::<HashSet<_>>();
+        if matches!(gateway.net_id.as_deref(), None | Some("wan")) {
+            ips.extend(gateway.ip);
+        }
+        if let Some(addresses) = zone
+            .extra_info
+            .get("gateway_ips")
+            .and_then(|v| v.as_array())
+        {
+            ips.extend(
+                addresses
+                    .iter()
+                    .filter_map(|v| v.as_str()?.parse::<IpAddr>().ok()),
+            );
+        }
+        ips.retain(IpAddr::is_ipv4);
+        Some(ips)
+    }
+
+    async fn resolve_ips(&self) -> NSResult<Vec<IpAddr>> {
+        let name = self.target_did.to_string();
+        let Some(direct_ipv4) = &self.sn_nat_direct_ipv4 else {
+            return resolve_ips_with_options(&name, self.options.clone()).await;
+        };
+
+        // The signed gateway addresses can exempt an A record from filtering,
+        // but cannot introduce new destinations outside normal name resolution.
+        let is_direct = |ip: &IpAddr| match ip {
+            IpAddr::V4(_) => direct_ipv4.contains(ip),
+            // Global unicast (2000::/3) excludes mapped IPv4 and the DNS64 well-known prefix.
+            IpAddr::V6(v6) => v6.segments()[0] & 0xe000 == 0x2000,
+        };
+        if !direct_ipv4.is_empty() {
+            let mut ips = resolve_ips_with_options(&name, self.options.clone()).await?;
+            ips.retain(is_direct);
+            if !ips.is_empty() {
+                return Ok(ips);
+            }
+        }
+
+        // IPv4-first lookup would stop at the SN relay and hide a usable AAAA.
+        match resolve(&name, Some(RecordType::AAAA)).await {
+            Ok(info) => Ok(info.address.into_iter().filter(is_direct).collect()),
+            Err(NSError::NotFound(_)) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -1278,11 +1333,16 @@ impl RTcpInner {
                     Some(_) => ResolveIpZoneRelation::CrossZone,
                     None => ResolveIpZoneRelation::Unknown,
                 };
-                RtcpAddressResolutionContext::without_device_info(
+                let mut context = RtcpAddressResolutionContext::without_device_info(
                     target_did.clone(),
                     ResolveIpTargetKind::Zone,
                     zone_relation,
-                )
+                );
+                if zone_relation == ResolveIpZoneRelation::CrossZone {
+                    context.sn_nat_direct_ipv4 =
+                        RtcpAddressResolutionContext::sn_nat_direct_ipv4(zone_document);
+                }
+                context
             }
         }
     }
@@ -4078,8 +4138,14 @@ impl RTcpInner {
                 .zone_relation(),
         );
 
-        let candidate_ips = match responder_identity.address_resolution.resolve_ips().await {
+        let resolution = &responder_identity.address_resolution;
+        let candidate_ips = match resolution.resolve_ips().await {
             Ok(ips) if !ips.is_empty() => ips,
+            Ok(_) if resolution.sn_nat_direct_ipv4.is_some() => {
+                let msg = format!("no direct RTCP address for SN-backed NAT zone {resolve_name}");
+                info!("{msg}");
+                return Err(TunnelError::ConnectError(msg));
+            }
             Ok(_) => {
                 let msg = format!(
                     "cann't resolve remote device {} ip by {}: empty address list",
