@@ -1,0 +1,34 @@
+# For the gateway's offline debug command. Place routing.wasm beside this file.
+function_modules:
+  routing:
+    type: wasm
+    abi: pc-v1
+    file: ./routing.wasm
+    limits:
+      memory_bytes: 4194304
+      fuel: 1000000
+
+functions:
+  route:
+    module: routing
+    export: choose_pool
+  is_read:
+    module: routing
+    export: is_read
+    execution: inline
+
+global_process_chains:
+  demo:
+    priority: 1
+    blocks:
+      main:
+        priority: 1
+        block: |
+          local read_only=$(call is_read $REQ.method);
+          eq $read_only true || return --from lib "write";
+          match-result $(route $REQ.host $REQ.path)
+          ok(pool)
+              return --from lib $pool;
+          err(reason)
+              return --from lib $reason;
+          end

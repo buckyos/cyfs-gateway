@@ -775,7 +775,7 @@ pub async fn create_process_chain_executor(
                 .map_err(|e| {
                     config_err!(
                         ConfigErrorCode::ProcessChainError,
-                        "register js external command '{}' failed: {}",
+                        "register external command '{}' failed: {}",
                         name,
                         e
                     )

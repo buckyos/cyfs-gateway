@@ -26,6 +26,7 @@ async fn build_js_externals_from_raw_config(
     raw_config: &Value,
 ) -> Result<JsExternalsManagerRef> {
     let manager = Arc::new(JsExternalsManager::new());
+    crate::functions::register_functions(&manager, base_dir, raw_config).await?;
     let js_externals = raw_config
         .get("js_externals")
         .and_then(|value| value.as_object());
@@ -604,41 +605,39 @@ async fn collection_value_to_json(value: CollectionValue) -> Result<Value> {
     }
 }
 
-fn command_result_to_json(result: &CommandResult) -> Value {
-    match result {
-        CommandResult::Success(value) => json!({
-            "type": "success",
-            "value": value,
-        }),
-        CommandResult::Error(value) => json!({
-            "type": "error",
-            "value": value,
-        }),
+async fn command_result_to_json(result: &CommandResult) -> Result<Value> {
+    let mut output = match result {
+        CommandResult::Success(_) => json!({"type": "success"}),
+        CommandResult::Error(_) => json!({"type": "error"}),
         CommandResult::Control(control) => match control {
             CommandControl::Return(value) => json!({
                 "type": "control",
                 "action": "return",
                 "level": value.level.as_str(),
-                "value": value.value,
             }),
             CommandControl::Error(value) => json!({
                 "type": "control",
                 "action": "error",
                 "level": value.level.as_str(),
-                "value": value.value,
             }),
-            CommandControl::Exit(value) => json!({
+            CommandControl::Exit(_) => json!({
                 "type": "control",
                 "action": "exit",
-                "value": value,
             }),
-            CommandControl::Break(value) => json!({
+            CommandControl::Break(_) => json!({
                 "type": "control",
                 "action": "break",
-                "value": value,
             }),
         },
-    }
+    };
+    // The persistence serializer only handles scalars. Function results may be trees.
+    output["value"] = match result.value_ref() {
+        value @ (CollectionValue::List(_) | CollectionValue::Map(_)) => {
+            collection_value_to_json(value.clone()).await?
+        }
+        value => serde_json::to_value(value)?,
+    };
+    Ok(output)
 }
 
 async fn execute_debug_once(
@@ -686,7 +685,7 @@ async fn execute_debug_once(
     }
 
     Ok(json!({
-        "control_result": command_result_to_json(&run_result),
+        "control_result": command_result_to_json(&run_result).await?,
         "stdout": stdout,
         "stderr": stderr,
         "output": output,
@@ -920,6 +919,36 @@ mod tests {
             value["id"] = serde_json::Value::String(id.to_string());
         }
         value
+    }
+
+    #[cfg(feature = "wasm")]
+    #[tokio::test]
+    async fn wasm_library_in_debug_uses_relative_paths_and_structured_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 0) "\92\c3\81\a2ok\c3")
+            (func (export "pc_alloc") (param i32) (result i32) i32.const 64)
+            (func (export "check") (param i32 i32) (result i64) i64.const 7)
+        )"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("test.wasm"), wasm).unwrap();
+        let config = json!({
+            "function_modules":{"lib":{"type":"wasm","abi":"pc-v1","file":"test.wasm"}},
+            "functions":{"verify":{"module":"lib","export":"check"}},
+            "global_process_chains":{"demo":{"priority":1,"blocks":{"main":{
+                "priority":1, "block":"verify $REQ.path;"
+            }}}}
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        let request = write_json_temp(&build_req(Some("demo"), vec![]));
+        let result = build_debug_result(request.path().to_str().unwrap(), path.to_str(), None, 1)
+            .await
+            .unwrap();
+        assert_eq!(result["control_result"]["value"], json!({"ok": true}));
     }
 
     #[tokio::test]

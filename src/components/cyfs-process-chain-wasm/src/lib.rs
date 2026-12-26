@@ -1,0 +1,336 @@
+//! Core Wasm implementation of process-chain pure functions (pc-v1).
+//! Compiled code is shared. Each invocation has a fresh store and no imports.
+mod codec;
+
+use std::sync::Arc;
+
+use cyfs_process_chain::{
+    FunctionResult, FunctionValue, MAX_FUNCTION_BYTES, PureFunction, PureFunctionRef,
+};
+use serde::Deserialize;
+use tokio::sync::Semaphore;
+use wasmi::{
+    CompilationMode, Config, Engine, ExternType, Instance, Linker, Module, Store, StoreLimits,
+    StoreLimitsBuilder, ValType,
+};
+use wasmparser::{Parser, Payload};
+
+pub const ABI: &str = "pc-v1";
+pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_INITIAL_MEMORY_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WasmExecution {
+    /// Run off the async executor with bounded admission.
+    #[default]
+    Worker,
+    /// Explicit opt-in for trusted, short functions. Fuel and store limits still apply.
+    Inline,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WasmLimits {
+    pub memory_bytes: usize,
+    pub fuel: u64,
+    pub input_bytes: usize,
+    pub output_bytes: usize,
+    pub worker_timeout_ms: u64,
+}
+
+impl Default for WasmLimits {
+    fn default() -> Self {
+        Self {
+            memory_bytes: 4 * 1024 * 1024,
+            fuel: 1_000_000,
+            input_bytes: MAX_FUNCTION_BYTES,
+            output_bytes: MAX_FUNCTION_BYTES,
+            worker_timeout_ms: 1000,
+        }
+    }
+}
+
+impl WasmLimits {
+    fn validate(self) -> Result<(), String> {
+        if !(65536..=64 * 1024 * 1024).contains(&self.memory_bytes)
+            || !(1..=100_000_000).contains(&self.fuel)
+            || !(1..=MAX_FUNCTION_BYTES).contains(&self.input_bytes)
+            || !(1..=MAX_FUNCTION_BYTES).contains(&self.output_bytes)
+            || !(1..=60_000).contains(&self.worker_timeout_ms)
+        {
+            return Err("invalid Wasm memory, fuel, timeout or payload limits".into());
+        }
+        Ok(())
+    }
+}
+
+/// Share one runtime across libraries to bound all queued and running calls together.
+#[derive(Clone)]
+pub struct WasmRuntime {
+    engine: Engine,
+    permits: Arc<Semaphore>,
+}
+
+impl WasmRuntime {
+    pub fn new(max_concurrent: usize) -> Result<Self, String> {
+        if !(1..=256).contains(&max_concurrent) {
+            return Err("Wasm concurrency must be between 1 and 256".into());
+        }
+        let mut config = Config::default();
+        config
+            .consume_fuel(true)
+            .compilation_mode(CompilationMode::Eager)
+            .wasm_multi_memory(false)
+            .set_max_recursion_depth(128);
+        Ok(Self {
+            engine: Engine::new(&config),
+            permits: Arc::new(Semaphore::new(max_concurrent)),
+        })
+    }
+
+    pub fn load(&self, bytes: &[u8], limits: WasmLimits) -> Result<WasmModule, String> {
+        limits.validate()?;
+        if bytes.len() > MAX_MODULE_BYTES {
+            return Err("Wasm module too large".into());
+        }
+        // Reject automatic execution before instantiation, even during config validation.
+        for payload in Parser::new(0).parse_all(bytes) {
+            match payload.map_err(|e| e.to_string())? {
+                Payload::StartSection { .. } => return Err("Wasm start function forbidden".into()),
+                Payload::ImportSection(s) if s.count() != 0 => {
+                    return Err("Wasm imports forbidden".into());
+                }
+                _ => {}
+            }
+        }
+        let module = Module::new(&self.engine, bytes).map_err(|e| e.to_string())?;
+        match module.get_export("memory") {
+            Some(ExternType::Memory(m)) if !m.is_64() => {
+                if m.minimum() > MAX_INITIAL_MEMORY_BYTES / 65536 {
+                    return Err("Wasm initial memory exceeds 2 MiB".into());
+                }
+            }
+            _ => return Err("pc-v1 requires an exported wasm32 memory named 'memory'".into()),
+        }
+        signature(&module, "pc_alloc", &[ValType::I32], ValType::I32)?;
+        let loaded = WasmModule(Arc::new(Loaded {
+            runtime: self.clone(),
+            linker: Linker::new(&self.engine),
+            module,
+            limits,
+        }));
+        // Fail the load on oversized initial memory, invalid data segments, etc.
+        loaded.0.instantiate()?;
+        Ok(loaded)
+    }
+}
+
+fn signature(
+    module: &Module,
+    name: &str,
+    params: &[ValType],
+    result: ValType,
+) -> Result<(), String> {
+    match module.get_export(name) {
+        Some(ExternType::Func(ty)) if ty.params() == params && ty.results() == [result] => Ok(()),
+        _ => Err(format!("missing or incompatible {ABI} export '{name}'")),
+    }
+}
+
+struct Loaded {
+    runtime: WasmRuntime,
+    linker: Linker<StoreLimits>,
+    module: Module,
+    limits: WasmLimits,
+}
+
+impl Loaded {
+    fn instantiate(&self) -> Result<(Store<StoreLimits>, Instance), String> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(self.limits.memory_bytes)
+            .memories(1)
+            .tables(1)
+            .table_elements(4096)
+            .instances(1)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = Store::new(&self.runtime.engine, limits);
+        store.limiter(|limits| limits);
+        store
+            .set_fuel(self.limits.fuel)
+            .map_err(|e| e.to_string())?;
+        let instance = self
+            .linker
+            .instantiate_and_start(&mut store, &self.module)
+            .map_err(|e| format!("cannot instantiate Wasm module: {e}"))?;
+        Ok((store, instance))
+    }
+
+    fn call(&self, name: &str, args: &[FunctionValue]) -> Result<FunctionResult, String> {
+        let input = codec::encode(args, self.limits.input_bytes)?;
+        let (mut store, instance) = self.instantiate()?;
+        let memory = instance
+            .get_memory(&store, "memory")
+            .ok_or("missing memory")?;
+        let alloc = instance
+            .get_typed_func::<i32, i32>(&store, "pc_alloc")
+            .map_err(|e| e.to_string())?;
+        let func = instance
+            .get_typed_func::<(i32, i32), i64>(&store, name)
+            .map_err(|e| e.to_string())?;
+        let len = input.len() as i32;
+        let ptr = alloc
+            .call(&mut store, len)
+            .map_err(|e| format!("pc_alloc: {e}"))?;
+        memory
+            .write(&mut store, ptr as u32 as usize, &input)
+            .map_err(|_| "pc_alloc returned an invalid input range")?;
+        let out = func
+            .call(&mut store, (ptr, len))
+            .map_err(|e| format!("{name}: {e}"))? as u64;
+        let offset = (out >> 32) as usize;
+        let size = out as u32 as usize;
+        if size > self.limits.output_bytes {
+            return Err("Wasm output exceeds byte limit".into());
+        }
+        let data = memory
+            .data(&store)
+            .get(offset..)
+            .and_then(|tail| tail.get(..size))
+            .ok_or("invalid Wasm output range")?;
+        codec::decode(data)
+    }
+}
+
+#[derive(Clone)]
+pub struct WasmModule(Arc<Loaded>);
+
+impl WasmModule {
+    /// Only exports explicitly selected by the host become commands.
+    pub fn function(&self, export: &str) -> Result<PureFunctionRef, String> {
+        self.function_with_execution(export, WasmExecution::default())
+    }
+
+    pub fn function_with_execution(
+        &self,
+        export: &str,
+        execution: WasmExecution,
+    ) -> Result<PureFunctionRef, String> {
+        signature(
+            &self.0.module,
+            export,
+            &[ValType::I32, ValType::I32],
+            ValType::I64,
+        )?;
+        Ok(Arc::new(WasmFunction {
+            module: self.0.clone(),
+            name: export.to_owned(),
+            execution,
+        }))
+    }
+}
+
+struct WasmFunction {
+    module: Arc<Loaded>,
+    name: String,
+    execution: WasmExecution,
+}
+
+#[async_trait::async_trait]
+impl PureFunction for WasmFunction {
+    async fn invoke(&self, args: Vec<FunctionValue>) -> Result<FunctionResult, String> {
+        let permit = self
+            .module
+            .runtime
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "Wasm concurrency limit reached")?;
+        if matches!(self.execution, WasmExecution::Inline) {
+            return self.module.call(&self.name, &args);
+        }
+        let module = self.module.clone();
+        let name = self.name.clone();
+        let timeout = std::time::Duration::from_millis(module.limits.worker_timeout_ms);
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| "Wasm worker execution requires Tokio")?;
+        // Keep the permit until computation actually stops, including on caller cancellation.
+        let mut task = runtime.spawn_blocking(move || {
+            let _permit = permit;
+            module.call(&name, &args)
+        });
+        match tokio::time::timeout(timeout, &mut task).await {
+            Ok(result) => result.map_err(|e| format!("Wasm worker failed: {e}"))?,
+            Err(_) => {
+                // Cancels queued work. Running code is still subject to fuel.
+                task.abort();
+                Err("Wasm worker timed out".into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_function(runtime: &WasmRuntime, limits: WasmLimits) -> PureFunctionRef {
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 0) "\92\c3\c0")
+            (func (export "pc_alloc") (param i32) (result i32) i32.const 16)
+            (func (export "f") (param i32 i32) (result i64) i64.const 3)
+        )"#,
+        )
+        .unwrap();
+        runtime.load(&wasm, limits).unwrap().function("f").unwrap()
+    }
+
+    #[tokio::test]
+    async fn busy_runtime_rejects_without_queueing() {
+        let runtime = WasmRuntime::new(1).unwrap();
+        let f = test_function(&runtime, WasmLimits::default());
+        let _busy = runtime.permits.try_acquire().unwrap();
+        assert!(f.invoke(vec![]).await.unwrap_err().contains("concurrency"));
+    }
+
+    #[test]
+    fn queued_worker_times_out_and_releases_capacity() {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            let runtime = WasmRuntime::new(1).unwrap();
+            let f = test_function(
+                &runtime,
+                WasmLimits {
+                    worker_timeout_ms: 5,
+                    ..Default::default()
+                },
+            );
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let result = f.invoke(vec![]).await;
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert!(result.unwrap_err().contains("timed out"));
+            // Flush the blocking queue before checking the cancelled job's permit.
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+            assert_eq!(runtime.permits.available_permits(), 1);
+            let next = test_function(&runtime, WasmLimits::default());
+            assert_eq!(
+                next.invoke(vec![]).await.unwrap(),
+                FunctionResult::Success(FunctionValue::Null)
+            );
+        });
+    }
+}

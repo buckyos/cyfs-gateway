@@ -4,6 +4,53 @@ use serde_json::json;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
+#[cfg(feature = "wasm")]
+#[tokio::test]
+async fn wasm_bindings_keep_their_linked_version_across_reloads() {
+    use cyfs_gateway_lib::create_process_chain_executor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lib.wasm");
+    let config = json!({
+        "function_modules": {"lib": {"type": "wasm", "abi": "pc-v1", "file": "lib.wasm"}},
+        "functions": {"generation": {"module": "lib", "export": "get_generation"}}
+    });
+    let chains = serde_json::from_value(json!([{
+        "id": "main",
+        "blocks": [{"id": "entry", "block": "return --from lib $(generation);"}]
+    }]))
+    .unwrap();
+    let mut versions = Vec::new();
+    for version in ["old", "new"] {
+        let module = wat::parse_str(format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 0) "\92\c3\a3{version}")
+                (func (export "pc_alloc") (param i32) (result i32) i32.const 64)
+                (func (export "get_generation") (param i32 i32) (result i64) i64.const 6)
+            )"#
+        ))
+        .unwrap();
+        std::fs::write(&file, module).unwrap();
+        let registry = build_js_externals_from_raw_config(dir.path(), &config)
+            .await
+            .unwrap();
+        let (exec, _) = create_process_chain_executor(&chains, None, None, None, Some(registry))
+            .await
+            .unwrap();
+        versions.push((version, exec));
+    }
+    std::fs::write(&file, b"invalid").unwrap();
+    assert!(
+        build_js_externals_from_raw_config(dir.path(), &config)
+            .await
+            .is_err()
+    );
+    for (expected, exec) in versions {
+        assert_eq!(exec.execute_lib().await.unwrap().value(), expected);
+    }
+}
+
 fn test_composition() -> Arc<GatewayComposition> {
     let mut builder =
         crate::GatewayCompositionBuilder::new(crate::GatewayAppProfile::cyfs_gateway());

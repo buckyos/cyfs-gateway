@@ -1414,9 +1414,12 @@ impl BlockParser {
     /// Parse command literal, which can be a command name or a path
     /// This is used for command names like `ls`, `my-command`, `python3`, `./script`
     fn parse_command_literal(input: &str) -> IResult<&str, CommandArg> {
-        map(complete(take_while1(Self::is_command_char)), |s: &str| {
-            CommandArg::Literal(s.to_string())
-        })
+        // A substitution like $(serial) passes the complete inner slice "serial".
+        // Its final command name has no following delimiter.
+        map(
+            nom::bytes::complete::take_while1(Self::is_command_char),
+            |s: &str| CommandArg::Literal(s.to_string()),
+        )
         .parse(input)
     }
 

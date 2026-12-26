@@ -1,0 +1,17 @@
+[package]
+name = "cyfs-process-chain-wasm"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+cyfs-process-chain = { path = "../cyfs-process-chain" }
+rmp = "0.8"
+serde.workspace = true
+tokio.workspace = true
+wasmi = { version = "2", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+wasmparser = { version = "0.228", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+wat = "1"

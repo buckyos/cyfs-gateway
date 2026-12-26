@@ -482,6 +482,11 @@ pub type ListCollectionTraverseCallBackRef = Arc<Box<dyn ListCollectionTraverseC
 
 #[async_trait::async_trait]
 pub trait ListCollection: Send + Sync {
+    /// Only opt in for data collections whose dump does not evaluate host objects.
+    fn supports_value_snapshot(&self) -> bool {
+        false
+    }
+
     /// Returns the number of elements in the collection.
     async fn len(&self) -> Result<usize, String>;
 
@@ -583,6 +588,11 @@ impl MapCollectionCursor for DumpMapCollectionCursor {
 
 #[async_trait::async_trait]
 pub trait MapCollection: Send + Sync {
+    /// Live views (e.g. request headers) must never be implicitly exported as data.
+    fn supports_value_snapshot(&self) -> bool {
+        false
+    }
+
     /// Returns the number of elements in the collection.
     async fn len(&self) -> Result<usize, String>;
 

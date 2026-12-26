@@ -1,0 +1,11 @@
+{
+  "id": "demo",
+  "input": {
+    "REQ": {
+      "method": "GET",
+      "host": "shop.example.org",
+      "path": "/api/items"
+    }
+  },
+  "output": []
+}

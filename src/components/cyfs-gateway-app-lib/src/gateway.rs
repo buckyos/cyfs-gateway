@@ -529,6 +529,7 @@ async fn build_js_externals_from_raw_config(
     raw_config: &Value,
 ) -> Result<JsExternalsManagerRef> {
     let manager = Arc::new(JsExternalsManager::new());
+    crate::functions::register_functions(&manager, base_dir, raw_config).await?;
     let js_externals = raw_config
         .get("js_externals")
         .and_then(|value| value.as_object());

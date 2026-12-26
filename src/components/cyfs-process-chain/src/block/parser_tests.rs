@@ -2,6 +2,14 @@ use super::*;
 use crate::collection::{CollectionValue, NumberValue};
 
 #[test]
+fn parse_zero_argument_substitution() {
+    let (tail, arg) = BlockParser::parse_command_subst("$(serial) next").unwrap();
+    assert_eq!(tail, " next");
+    assert!(matches!(arg, CommandArg::CommandSubstitution(_)));
+    assert!(BlockParser::parse_command_subst("$()").is_err());
+}
+
+#[test]
 fn test_parse_literal() {
     let (input, arg) = BlockParser::parse_literal("abc").unwrap();
     assert_eq!(input, "");

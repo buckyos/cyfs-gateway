@@ -5,6 +5,7 @@ mod config_loader;
 mod config_merger;
 mod config_parser;
 mod debug;
+mod functions;
 mod gateway;
 mod gateway_control_server;
 mod process_chain_doc;

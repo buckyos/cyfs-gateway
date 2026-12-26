@@ -6,6 +6,9 @@ version.workspace = true
 edition = "2021"
 build = "build.rs"
 
+[features]
+wasm = ["cyfs-gateway-app-lib/wasm"]
+
 [dependencies]
 anyhow.workspace = true
 log.workspace = true

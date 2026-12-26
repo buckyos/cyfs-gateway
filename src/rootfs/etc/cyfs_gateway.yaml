@@ -14,6 +14,13 @@
 #   geo_block: ./scripts/geo_block.js
 #   custom_auth: ./scripts/custom_auth.js
 
+# Optional value-only extensions (build with --features wasm)
+# function_modules:
+#   routing: { type: wasm, abi: pc-v1, file: ./plugins/routing.wasm }
+# functions:
+#   route: { module: routing, export: choose_pool }
+#   is_read: { module: routing, export: is_read }
+
 # identity_manager:      # Gateway-wide identity store for ACME, TLS, QUIC, and RTCP identity loading
 #   public_root_path: ./identity
 #   security_root_path: ./security

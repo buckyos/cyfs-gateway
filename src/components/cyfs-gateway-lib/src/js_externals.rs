@@ -4,14 +4,35 @@ use cyfs_process_chain::{ExternalCommandFactory, ExternalCommandRef};
 
 use crate::{ConfigErrorCode, ConfigResult, config_err};
 
+/// Hook-local registry shared by pure functions and JS commands.
 #[derive(Clone)]
-pub struct JsExternalsManager {
+pub struct ProcessChainExternals {
     command_factory: ExternalCommandFactory,
 }
 
+// Preserve existing gateway and embedding APIs.
+pub type JsExternalsManager = ProcessChainExternals;
 pub type JsExternalsManagerRef = Arc<JsExternalsManager>;
 
-impl JsExternalsManager {
+impl ProcessChainExternals {
+    /// Reuse the hook-local command registry without initializing a JS worker.
+    pub fn add_pure_function(
+        &self,
+        name: &str,
+        function: cyfs_process_chain::PureFunctionRef,
+    ) -> ConfigResult<()> {
+        self.command_factory
+            .register_pure_function(name, function)
+            .map_err(|e| {
+                config_err!(
+                    ConfigErrorCode::InvalidConfig,
+                    "register function '{}' failed: {}",
+                    name,
+                    e
+                )
+            })
+    }
+
     pub fn new() -> Self {
         Self {
             command_factory: ExternalCommandFactory::new(),

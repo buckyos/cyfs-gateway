@@ -1,0 +1,22 @@
+[package]
+name = "cyfs-process-chain-wasm-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Guest builds must not pull in the native gateway workspace.
+[workspace]
+
+[dependencies]
+rmp-serde = "1"
+serde = "1"
+
+[[example]]
+name = "routing"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

@@ -55,6 +55,10 @@ impl MemoryListCollection {
 
 #[async_trait::async_trait]
 impl ListCollection for MemoryListCollection {
+    fn supports_value_snapshot(&self) -> bool {
+        true
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let data = self.data.read().await;
         Ok(data.len())
@@ -340,6 +344,10 @@ impl MapCollectionCursor for MemoryMapCollectionCursor {
 
 #[async_trait::async_trait]
 impl MapCollection for MemoryMapCollection {
+    fn supports_value_snapshot(&self) -> bool {
+        true
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let data = self.data.read().await;
         Ok(data.len())
