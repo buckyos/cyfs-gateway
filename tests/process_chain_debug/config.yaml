@@ -2,6 +2,8 @@
 # No stacks/servers - only global_process_chains and optional collections.
 # Used by run_debug_tests.py to test process chain rules in isolation.
 
+# Debug links all globals after the selected chain for cross-chain calls.
+# A block return would let the next chain replace the result.
 global_process_chains:
   global_chain:
     priority: 1
@@ -11,6 +13,7 @@ global_process_chains:
         block: |
           echo "hello from global_chain";
           map-add REQ debug_ran "true";
+          return --from lib "done";
 
   echo_and_return:
     priority: 1
@@ -19,4 +22,4 @@ global_process_chains:
         priority: 1
         block: |
           echo ${REQ.target_host};
-          return "accept";
+          return --from lib "accept";

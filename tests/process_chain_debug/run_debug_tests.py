@@ -144,23 +144,24 @@ def main():
         name = req_file.stem
         assertions = None
 
-        if name == "req_global_chain":
-            def check_debug_ran(result):
-                out = result.get("output", {}).get("REQ", {})
-                if isinstance(out, dict) and out.get("debug_ran") == "true":
-                    return True, ""
-                return False, f"expected REQ.debug_ran='true', got {out}"
+        if name in ("req_global_chain", "req_echo_and_return"):
+            def check_chain(result):
+                expected = json.loads(req_file.read_text(encoding="utf-8"))["input"]["REQ"]
+                if name == "req_global_chain":
+                    expected["debug_ran"] = "true"
+                    value, stdout = "done", "hello from global_chain\n"
+                else:
+                    value, stdout = "accept", expected["target_host"] + "\n"
+                control = {"type": "control", "action": "return", "level": "lib", "value": value}
+                if result.get("control_result") != control:
+                    return False, f"expected {control}, got {result.get('control_result')}"
+                if result.get("output", {}).get("REQ") != expected:
+                    return False, f"unexpected output: {result.get('output')}"
+                if result.get("stdout") != stdout or result.get("stderr"):
+                    return False, f"unexpected script output: {result}"
+                return True, ""
 
-            assertions = [check_debug_ran]
-
-        elif name == "req_echo_and_return":
-            def check_control_accept(result):
-                ctrl = result.get("control_result", {})
-                if ctrl.get("type") == "control" and ctrl.get("action") == "return":
-                    return True, ""
-                return False, f"expected control return, got {ctrl}"
-
-            assertions = [check_control_accept]
+            assertions = [check_chain]
 
         if test_case(args.binary, args.config, req_file, name, assertions):
             passed += 1
