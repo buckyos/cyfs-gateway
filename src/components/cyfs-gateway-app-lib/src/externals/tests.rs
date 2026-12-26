@@ -68,6 +68,7 @@ async fn js_only_uses_the_shared_builder_even_without_wasm() {
     .await
     .unwrap();
     let exec = link(&registry, "return --from lib $(call tag);").await;
+    drop(registry);
     assert_eq!(exec.execute_lib().await.unwrap().value(), "from-js");
 }
 
@@ -116,6 +117,7 @@ async fn mixed_registry_shares_budget_between_wasm_aliases_but_not_js() {
         .await
         .unwrap_err();
     assert!(err.contains("function call limit (2)"), "{err}");
+    drop(registry);
     raw["execution_budget"]["max_function_calls"] = json!("unlimited");
     let unlimited = build_externals_from_raw_config(dir.path(), &raw)
         .await

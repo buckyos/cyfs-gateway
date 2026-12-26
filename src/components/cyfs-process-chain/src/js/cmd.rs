@@ -140,14 +140,6 @@ pub struct AsyncJavaScriptCommandExecutor {
     sender: Arc<OnceCell<AsyncRequestSenderRef>>,
 }
 
-impl Drop for AsyncJavaScriptCommandExecutor {
-    fn drop(&mut self) {
-        info!("Dropping AsyncJavaScriptCommandExecutor...");
-        // Stop the executor when it is dropped
-        self.stop();
-    }
-}
-
 impl AsyncJavaScriptCommandExecutor {
     pub fn new() -> Self {
         Self {
@@ -178,7 +170,9 @@ impl AsyncJavaScriptCommandExecutor {
     }
 
     fn start(rx: mpsc::Receiver<AsyncRequest>) {
-        let thread = std::thread::spawn(move || {
+        // Linked commands can outlive the registry that loaded them. The last
+        // sender closes the channel. Do not occupy a blocking worker to join it.
+        let _worker = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -200,10 +194,7 @@ impl AsyncJavaScriptCommandExecutor {
                             error!("AsyncJavaScriptCommandExecutor panicked: {:?}", e);
                         }
                     }
-                    Err(e) => {
-                        error!("Failed to receive request: {}", e);
-                        break;
-                    }
+                    Err(_) => break,
                 }
             }
 
@@ -216,23 +207,6 @@ impl AsyncJavaScriptCommandExecutor {
             });
             info!("AsyncJavaScriptCommandExecutor stopped");
         });
-
-        // Only wait on release, not on debug version
-        #[cfg(not(debug_assertions))]
-        {
-            tokio::task::spawn_blocking(move || match thread.join() {
-                Ok(_) => info!("AsyncJavaScriptCommandExecutor thread exited successfully"),
-                Err(e) => error!("AsyncJavaScriptCommandExecutor thread panicked: {:?}", e),
-            });
-        }
-        #[cfg(debug_assertions)]
-        {
-            // Ingore the thread handle in debug mode
-            info!(
-                "AsyncJavaScriptCommandExecutor thread started, but not waiting for it in debug mode {}",
-                thread.thread().name().unwrap_or("unknown")
-            );
-        }
     }
 
     pub fn stop(&self) {
