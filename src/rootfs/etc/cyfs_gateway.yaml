@@ -13,6 +13,7 @@
 # js_externals:         # external JS commands (optional)
 #   geo_block: ./scripts/geo_block.js
 #   custom_auth: ./scripts/custom_auth.js
+# js_runtime_stats: false  # per-command counters and timings via get_js_runtime_stats
 
 # identity_manager:      # Gateway-wide identity store for ACME, TLS, QUIC, and RTCP identity loading
 #   public_root_path: ./identity

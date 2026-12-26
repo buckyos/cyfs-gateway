@@ -8,6 +8,17 @@ use cyfs_gateway_lib::{
 };
 use log::*;
 
+pub(crate) fn js_runtime_stats_enabled(raw: &serde_json::Value) -> ConfigResult<bool> {
+    match raw.get("js_runtime_stats") {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(enabled)) => Ok(*enabled),
+        Some(_) => Err(config_err!(
+            ConfigErrorCode::InvalidConfig,
+            "js_runtime_stats must be a boolean"
+        )),
+    }
+}
+
 pub struct GatewayConfigParser {
     composition: Arc<GatewayComposition>,
 }
@@ -32,6 +43,7 @@ impl GatewayConfigParser {
     }
 
     pub fn parse(&self, json_value: serde_json::Value) -> ConfigResult<GatewayConfig> {
+        js_runtime_stats_enabled(&json_value)?;
         let raw_config = json_value.clone();
         let identity_manager = json_value
             .get("identity_manager")

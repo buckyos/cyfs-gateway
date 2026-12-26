@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cyfs_process_chain::{ExternalCommandFactory, ExternalCommandRef};
+use cyfs_process_chain::{ExternalCommandFactory, ExternalCommandRef, JsRuntimeStats};
 
 use crate::{ConfigErrorCode, ConfigResult, config_err};
 
@@ -19,8 +19,17 @@ impl JsExternalsManager {
     }
 
     pub async fn add_js_external(&self, name: &str, source: String) -> ConfigResult<()> {
+        self.add_js_external_with_stats(name, source, None).await
+    }
+
+    pub async fn add_js_external_with_stats(
+        &self,
+        name: &str,
+        source: String,
+        stats: Option<&JsRuntimeStats>,
+    ) -> ConfigResult<()> {
         self.command_factory
-            .register_js_external_command(name, source)
+            .register_js_external_command_with_stats(name, source, stats)
             .await
             .map_err(|e| {
                 config_err!(
