@@ -61,10 +61,11 @@ def binaries(tmp):
     noop = (build.HERE / "no_record.rs").read_text()
     variants = {}
     for variant in ("on", "off"):
-        if variant == "off":
-            source.write_text(text[:start] + "}\n" + noop + "\n" + text[end:])
+        # copytree preserves mtimes. A subsequent run can otherwise reuse the
+        # previous control binary for "on". Never share artifacts with production.
+        source.write_text(text if variant == "on" else text[:start] + "}\n" + noop + "\n" + text[end:])
         binary = build.cargo(tmp, "-p", crate.name, "--bench", "extension_cost",
-                             "--features", "bench-internals")
+                             "--features", "bench-internals", target=build.TARGET / "metrics-runner")
         variants[variant] = Path(shutil.copy2(binary, tmp / variant))
     return variants
 
