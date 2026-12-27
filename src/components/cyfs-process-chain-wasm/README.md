@@ -4,6 +4,8 @@
 
 参见 [DSL、Wasm、JS 性能对比](benches/extension_cost/results.md)、[专用 Worker 实测](benches/extension_cost/workers.md)和[真实网关 HTTP 混合负载测试](benches/gateway_mix/results.md)。
 
+[指标采集开销](benches/extension_cost/metrics.md) · [第三方插件开发和校验](sdk/README.md) · [Gateway 降级设计提案，尚未实施](../../../doc/gateway_function_fallback.md)
+
 ## 分层
 
 | 层 | 职责 |
@@ -249,23 +251,23 @@ let env = HookPointEnv::new("routing", Default::default())
 
 ### Rust SDK
 
-在目标为 `wasm32-unknown-unknown` 的 `cdylib` 中依赖 [sdk](sdk/Cargo.toml)。每个函数接收一个参数元组，单参数使用 `(T,)`，零参数使用 `[(); 0]`。在模块根部统一列出导出。
+在目标为 `wasm32-unknown-unknown` 的 `cdylib` 中依赖 [sdk](sdk/Cargo.toml)。[独立模板与校验工具](sdk/README.md)可直接运行。普通 Rust 函数在导出时写出参数名，零参数使用空括号。原有元组函数仍直接填写函数名。
 
 ```rust
 use cyfs_process_chain_wasm_sdk::export_functions;
 
-fn is_read((method,): (String,)) -> Result<bool, String> {
-    Ok(matches!(method.as_str(), "GET" | "HEAD"))
+fn is_read(method: &str) -> Result<bool, String> {
+    Ok(matches!(method, "GET" | "HEAD"))
 }
 
-fn version(_: [(); 0]) -> Result<i64, String> {
+fn version() -> Result<i64, String> {
     Ok(1)
 }
 
-export_functions!(is_read, version);
+export_functions!(is_read(method), version());
 ```
 
-SDK 以字段名编码返回的结构体，将 `Err(String)` 编码为业务错误。pc-v1 的 Wasm 签名不携带业务参数类型。SDK 在调用时检查参数数量和类型，失败时返回业务错误 `invalid arguments`。
+SDK 以字段名编码返回的结构体，将 `Err(E)` 编码为业务错误，支持字符串及符合 pc-v1 值约定的结构化数据。pc-v1 的 Wasm 签名不携带业务参数类型。SDK 在调用时检查参数数量和类型，失败时返回业务错误 `invalid arguments`。
 
 调用层次浅的插件可按[轻量构建指南](sdk/README.md)显式使用 `sdk/compact.toml`，减小加载到每个新实例的初始线性内存。请按插件验证 64 KiB 栈是否足够。
 

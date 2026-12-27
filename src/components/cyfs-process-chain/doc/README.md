@@ -9,6 +9,9 @@
   - [累计调用预算](../../cyfs-process-chain-wasm/README.md#一次执行的累计预算)由宿主设置，独立使用 process-chain 时默认不限。
   - [资源组与公平调度](../../cyfs-process-chain-wasm/README.md#资源组与公平调度)支持多个 Wasm 模块共享在途和运行上限，Worker 按组加权调度。
   - [执行错误与运行指标](../../cyfs-process-chain-wasm/README.md#执行错误与运行指标)说明 HTTP 状态码、资源组拒绝原因和排队、执行时间的采样方式。
+  - [指标采集开销](../../cyfs-process-chain-wasm/benches/extension_cost/metrics.md)对照每次记录、完整链调用和控制端读取。
+  - [第三方插件 SDK](../../cyfs-process-chain-wasm/sdk/README.md)包含独立模板、pc-v1 调用样例和产物校验工具。
+  - [Gateway 纯函数降级提案](../../../../doc/gateway_function_fallback.md)记录产品层建议，尚未实施。
   - [DSL、Wasm、JS 性能对比和插件压力测试](../../cyfs-process-chain-wasm/benches/extension_cost/results.md)
   - [真实网关 HTTP 混合负载测试](../../cyfs-process-chain-wasm/benches/gateway_mix/results.md)对比第三方插件过载时的分组策略。
 
