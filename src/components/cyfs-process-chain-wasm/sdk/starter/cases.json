@@ -1,0 +1,14 @@
+[
+  {"export":"version","args":[],"expect":{"ok":1}},
+  {"export":"version","args":[1],"expect":{"err":"invalid arguments"}},
+  {"export":"strip_prefix","args":["/api/北京","/api/"],"expect":{"ok":"北京"}},
+  {"export":"strip_prefix","args":["/other","/api/"],"expect":{"ok":null}},
+  {"export":"strip_prefix","args":["/api/"],"expect":{"err":"invalid arguments"}},
+  {"export":"is_read","args":["POST"],"expect":{"ok":false}},
+  {"export":"is_read","args":[true],"expect":{"err":"invalid arguments"}},
+  {"export":"route","args":[{"path":"/","tags":[]}],"expect":{"ok":{"pool":"stable","priority":0}}},
+  {"export":"route","args":[{"path":"/a","tags":["preview"],"priority":9223372036854775807}],"expect":{"ok":{"pool":"canary","priority":9223372036854775807}}},
+  {"export":"route","args":[{"path":"/","tags":[],"priority":-9223372036854775808}],"expect":{"ok":{"pool":"stable","priority":-9223372036854775808}}},
+  {"export":"route","args":[{"path":"relative","tags":[]}],"expect":{"err":{"code":"invalid_path"}}},
+  {"export":"route","args":[{"path":"/"}],"expect":{"err":"invalid arguments"}}
+]
