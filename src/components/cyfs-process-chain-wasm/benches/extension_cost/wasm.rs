@@ -16,6 +16,19 @@ pub fn runtime(backend: &str) -> WasmRuntime {
         "wasm-inline" | "wasm-worker" => WasmRuntime::new(4),
         "wasm-dedicated-2" => WasmRuntime::with_dedicated_workers(4, 2),
         "wasm-dedicated-4" => WasmRuntime::with_dedicated_workers(4, 4),
+        "wasm-grouped" => WasmRuntime::with_resource_groups(
+            4,
+            2,
+            [(
+                "default".into(),
+                cyfs_process_chain_wasm::WasmResourceGroup {
+                    max_running: 2,
+                    max_inflight: 4,
+                    weight: 1,
+                },
+            )]
+            .into(),
+        ),
         _ => panic!("unknown Wasm backend {backend}"),
     }
     .unwrap()

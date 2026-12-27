@@ -1,6 +1,8 @@
 //! Independent processes, real executor forks and verified outputs.
 //! See run.py for the reproducible Linux measurement protocol.
 #[cfg(feature = "bench-internals")]
+mod observe;
+#[cfg(feature = "bench-internals")]
 mod wasm;
 mod workload;
 
@@ -91,6 +93,8 @@ fn main() {
                 )
                 .await
             }
+            #[cfg(feature = "bench-internals")]
+            "observe" => observe::run(&args[1..]).await,
             #[cfg(feature = "bench-internals")]
             "phases" => {
                 wasm::phases(

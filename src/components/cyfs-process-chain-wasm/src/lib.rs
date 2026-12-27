@@ -16,6 +16,28 @@ pub use resource::WasmResourceGroup;
 pub mod benchmark {
     pub use super::codec::{decode, encode};
 
+    /// Hold one admission without timing any guest work, for reproducible rejections.
+    pub fn reserve(runtime: &super::WasmRuntime) -> impl Send + use<> {
+        runtime.acquire().unwrap()
+    }
+
+    pub fn counters_bytes() -> usize {
+        size_of::<super::metrics::Counters>()
+    }
+
+    /// Exercise the actual recording guards on one thread, without guest or scheduler noise.
+    pub fn record(runtime: &super::WasmRuntime, worker: bool, result: &super::Outcome) {
+        let caller = runtime.counters.begin();
+        if result.is_ok() {
+            let mut activity = super::metrics::Activity::admitted(&runtime.counters);
+            if worker {
+                activity.enqueue();
+            }
+            let _execution = activity.start();
+        }
+        caller.finish(result);
+    }
+
     pub fn instantiate(module: &super::WasmModule) -> Result<(), String> {
         drop(std::hint::black_box(module.loaded.instantiate()?));
         Ok(())

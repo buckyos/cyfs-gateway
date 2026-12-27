@@ -162,6 +162,8 @@ pub async fn run(backend: &str, case: &str, lanes: usize, n: usize, guest: &str)
     } else {
         env
     };
+    #[cfg(feature = "bench-internals")]
+    let mut collector = None;
     match backend {
         "dsl" => (),
         "js" => env.register_js_external_command(name, js).await.unwrap(),
@@ -169,6 +171,9 @@ pub async fn run(backend: &str, case: &str, lanes: usize, n: usize, guest: &str)
         backend if backend.starts_with("wasm-") => {
             use cyfs_process_chain_wasm::WasmExecution;
             let runtime = super::wasm::runtime(backend);
+            if std::env::var_os("CYFS_BENCH_RECORD").is_some() {
+                collector = Some(runtime.metrics());
+            }
             let module = runtime.load(&bytes, Default::default()).unwrap();
             let mode = if backend == "wasm-inline" {
                 WasmExecution::Inline
@@ -194,6 +199,15 @@ pub async fn run(backend: &str, case: &str, lanes: usize, n: usize, guest: &str)
     batch(&exec, &data, 256 * lanes).await;
     let warm = memory();
     let hot = batch(&exec, &data, n).await;
+    #[cfg(feature = "bench-internals")]
+    if let Some(metrics) = collector {
+        super::observe::verify(
+            &metrics,
+            n + 256 * lanes + 1,
+            backend != "wasm-inline",
+            None,
+        );
+    }
     json!({"backend":backend,"case":case,"lanes":lanes,"load_us":load_us,"first_us":first_us,
            "before":before,"warm":warm,"after":memory(),"hot":hot})
 }
