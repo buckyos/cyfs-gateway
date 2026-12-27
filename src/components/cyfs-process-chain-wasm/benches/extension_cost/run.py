@@ -20,10 +20,10 @@ WORKERS = ["wasm-worker", "wasm-dedicated-2", "wasm-dedicated-4"]
 SEED = 20261226
 
 
-def versions():
+def versions(workspace=build.SRC):
     selected = {"tokio", "boa_engine", "wasmi", "rmp", "rmp-serde"}
     packages = {}
-    for root in (build.SRC, build.CRATE / "sdk"):
+    for root in (workspace, build.CRATE / "sdk"):
         for pkg in tomllib.loads((root / "Cargo.lock").read_text())["package"]:
             if pkg["name"] in selected:
                 packages[pkg["name"]] = pkg["version"]

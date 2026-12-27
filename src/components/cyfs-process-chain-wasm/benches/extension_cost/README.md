@@ -2,6 +2,8 @@
 
 [DSL、Wasm、JS 对比](results.md) · [原始记录](samples.jsonl) · [专用 Worker 对照](workers.md) · [Worker 记录](workers.jsonl)
 
+[运行指标采集开销](metrics.md) · [10 轮成对记录](metrics.jsonl) · [采集开销复跑脚本](metrics.py)
+
 ## 复跑
 
 需要 Linux 的 `/proc/self/smaps_rollup`、Python 3.12+、Rust 和 `wasm32-unknown-unknown` 目标。以下命令从仓库根目录运行。每次使用新的输出路径，脚本会拒绝覆盖旧数据。

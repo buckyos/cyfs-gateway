@@ -46,7 +46,10 @@ def binaries(tmp):
     if edits != 1:
         raise RuntimeError("cannot isolate Cargo workspace")
     (tmp / "Cargo.toml").write_text(manifest)
-    shutil.copyfile(build.SRC / "Cargo.lock", tmp / "Cargo.lock")
+    # Fresh checkouts do not track Cargo.lock. Cargo will resolve one in tmp.
+    lock = build.SRC / "Cargo.lock"
+    if lock.exists():
+        shutil.copyfile(lock, tmp / "Cargo.lock")
     shutil.copytree(build.SRC / members[0], tmp / members[0],
                     ignore=shutil.ignore_patterns("target", ".git"))
     crate = tmp / members[1]
@@ -57,7 +60,7 @@ def binaries(tmp):
     source = crate / "src/metrics.rs"
     text = source.read_text()
     start = text.index("    pub(super) fn begin(&self)")
-    end = text.index("/// A read-only handle.", start)
+    end = text.index("pub struct WasmMetrics {", start)
     noop = (build.HERE / "no_record.rs").read_text()
     variants = {}
     for variant in ("on", "off"):
@@ -90,7 +93,7 @@ def run(opts, stream, tmp):
                 cpu=next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo")
                           .read_text().splitlines() if line.startswith("model name")), platform.machine()),
                 rustc=subprocess.check_output(["rustc", "-V"], text=True).strip(),
-                packages=versions(), count=opts.count, rounds=opts.rounds, reads=opts.reads,
+                packages=versions(tmp), count=opts.count, rounds=opts.rounds, reads=opts.reads,
                 sha256={k: digest(p) for k, p in dict(runners, guest=guest).items()})
     if meta["sha256"]["on"] == meta["sha256"]["off"]:
         raise RuntimeError("on/off runners are identical")
@@ -124,6 +127,8 @@ def summarize(path):
         rows = [json.loads(line) for line in stream]
     if meta["type"] != "environment" or meta["schema"] != 1 or meta["rounds"] < 1:
         raise ValueError("invalid metadata")
+    if meta["sha256"]["on"] == meta["sha256"]["off"]:
+        raise ValueError("on/off runners are identical")
     index = {}
     for row in rows:
         key = (("read", row["groups"]) if row["type"] == "read"
