@@ -5541,3 +5541,396 @@ async fn hostname_ood_cache_is_off_unless_enabled() {
         build_sn_with_bns_proxy(db.path().to_str().unwrap(), auth_dir.path(), true, false).await;
     assert!(sn.hostname_ood_cache.is_none());
 }
+
+/// 注册一个用户，把 ood1 的公钥发布到 BNS，返回该设备的 SN 设备 token。
+async fn register_zone_device_token(base_url: &str, username: &str, active_code: &str) -> String {
+    let (signing_key, pkcs8_bytes) = generate_ed25519_key();
+    let jwk = encode_ed25519_sk_to_pk_jwk(&signing_key);
+    let device = DeviceDocument::new_by_jwk("ood1", serde_json::from_value(jwk).unwrap());
+    let device_did = device.id.to_string();
+
+    let result = kRPC::new(format!("{base_url}/kapi/sn/auth").as_str(), None)
+        .call(
+            "auth.register",
+            json!({
+                "name": username,
+                "email": format!("{username}@example.com"),
+                "pwd_hash": "12345678",
+                "active_code": active_code
+            }),
+        )
+        .await
+        .unwrap();
+    let access_token = result["access_token"].as_str().unwrap().to_string();
+    kRPC::new(
+        format!("{base_url}/kapi/sn/bns-proxy").as_str(),
+        Some(access_token),
+    )
+    .call(
+        "bns.publish_document",
+        json!({
+            "name": username,
+            "doc_type": crate::sn_resolver::BNS_DOC_DEVICE_MINI,
+            "document": {
+                "devices": {
+                    "ood1": { "did": device_did, "mini_config_jwt": "test-device-mini-jwt" }
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    cyfs_gateway_api::generate_sn_device_token(
+        device_did.as_str(),
+        format!("did:bns:ood1.{username}").as_str(),
+        None,
+        &jsonwebtoken::EncodingKey::from_ed_der(pkcs8_bytes.as_slice()),
+    )
+    .unwrap()
+}
+
+async fn provider_profile(
+    base_url: &str,
+    token: Option<&str>,
+    did: &str,
+) -> std::result::Result<Value, String> {
+    kRPC::new(
+        format!("{base_url}/kapi/aicc").as_str(),
+        token.map(ToString::to_string),
+    )
+    .call("provider.profile", json!({ "did": did }))
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tokio::test]
+async fn provider_profile_serves_the_configured_assignment_to_the_zone_device() {
+    init_logging("sn", false);
+    const ALICE: &str = "aiccalice";
+    const ALICE_DID: &str = "did:bns:aiccalice";
+    const MALLORY: &str = "aiccmallory";
+
+    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+    let auth_dir = tempfile::tempdir().unwrap();
+    let (unconfigured, _) =
+        build_sn_with_bns_proxy(db.path().to_str().unwrap(), auth_dir.path(), false, false).await;
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("sn_aicc.json");
+    let configured = Arc::new(SNServer {
+        aicc_config: Arc::new(AiccConfigFile::new(Some(config_path.clone()))),
+        ..(*unconfigured).clone()
+    });
+    let unconfigured_url = format!("http://{}", spawn_test_http_server(unconfigured).await);
+    let base_url = format!("http://{}", spawn_test_http_server(configured).await);
+
+    let alice = register_zone_device_token(&base_url, ALICE, CLEAR_STATE_ACTIVE_CODE).await;
+    let mallory = register_zone_device_token(&base_url, MALLORY, "bnsProxyCode2").await;
+
+    // 没有配置 AICC：明确回答 ineligible，但仍然先验签。
+    let profile = provider_profile(&unconfigured_url, Some(&alice), ALICE_DID)
+        .await
+        .unwrap();
+    assert_eq!(profile["state"], "ineligible");
+    assert!(profile["message"].is_string());
+    assert!(profile.get("base_url").is_none());
+    let error = provider_profile(&unconfigured_url, None, ALICE_DID)
+        .await
+        .unwrap_err();
+    assert!(error.contains("auth_required"), "{error}");
+
+    // 配置了路径但还没有有效内容：可重试的错误。
+    let error = provider_profile(&base_url, Some(&alice), ALICE_DID)
+        .await
+        .unwrap_err();
+    assert!(error.contains("aicc_profile_unavailable"), "{error}");
+
+    let write = |users: Value| {
+        std::fs::write(
+            &config_path,
+            json!({
+                "recharge_url": "https://sn.example.org/billing/ai-token",
+                "servers": {
+                    "bob": "https://bob.example/kapi/aicc",
+                    "charlie": "https://charlie.example/kapi/aicc"
+                },
+                "default": "bob",
+                "users": users
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    write(json!({}));
+    assert_eq!(
+        provider_profile(&base_url, Some(&alice), ALICE_DID)
+            .await
+            .unwrap(),
+        json!({
+            "state": "ready",
+            "base_url": "https://bob.example/kapi/aicc",
+            "recharge_url": "https://sn.example.org/billing/ai-token"
+        })
+    );
+
+    // 改文件就是换服务器，SN 不重启。
+    write(json!({ ALICE: { "server": "charlie" } }));
+    let profile = provider_profile(&base_url, Some(&alice), ALICE_DID)
+        .await
+        .unwrap();
+    assert_eq!(profile["base_url"], "https://charlie.example/kapi/aicc");
+    for state in ["pending", "switching", "blocked", "ineligible"] {
+        write(json!({ ALICE: { "state": state } }));
+        let profile = provider_profile(&base_url, Some(&alice), ALICE_DID)
+            .await
+            .unwrap();
+        assert_eq!(profile["state"], state);
+        assert!(profile["message"].is_string(), "{state}");
+        assert!(profile.get("base_url").is_none(), "{state}");
+    }
+    write(json!({}));
+
+    // 没有 token、账号 token、别人的设备、伪造的设备都不行。
+    let error = provider_profile(&base_url, None, ALICE_DID)
+        .await
+        .unwrap_err();
+    assert!(error.contains("auth_required"), "{error}");
+    let account = kRPC::new(format!("{base_url}/kapi/sn/auth").as_str(), None)
+        .call("auth.login", json!({ "name": ALICE, "pwd_hash": "12345678" }))
+        .await
+        .unwrap();
+    let error = provider_profile(&base_url, account["access_token"].as_str(), ALICE_DID)
+        .await
+        .unwrap_err();
+    assert!(error.contains("invalid_token"), "{error}");
+    let error = provider_profile(&base_url, Some(&mallory), ALICE_DID)
+        .await
+        .unwrap_err();
+    assert!(error.contains("cross_user_access_denied"), "{error}");
+    let (rogue_key, rogue_pkcs8) = generate_ed25519_key();
+    let rogue_x = encode_ed25519_sk_to_pk_jwk(&rogue_key)["x"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rogue = cyfs_gateway_api::generate_sn_device_token(
+        format!("did:dev:{rogue_x}").as_str(),
+        format!("did:bns:ood1.{ALICE}").as_str(),
+        None,
+        &jsonwebtoken::EncodingKey::from_ed_der(rogue_pkcs8.as_slice()),
+    )
+    .unwrap();
+    let error = provider_profile(&base_url, Some(&rogue), ALICE_DID)
+        .await
+        .unwrap_err();
+    assert!(error.contains("device_permission_denied"), "{error}");
+
+    // `/kapi/aicc` 只有这一个方法，这个方法也只在 `/kapi/aicc`。
+    let error = kRPC::new(format!("{base_url}/kapi/aicc").as_str(), Some(alice.clone()))
+        .call("models.list", json!({}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Unknown method"), "{error}");
+    let error = kRPC::new(format!("{base_url}/kapi/sn/auth").as_str(), Some(alice))
+        .call("provider.profile", json!({ "did": ALICE_DID }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Unknown method"), "{error}");
+}
+
+/// 远端 AuthDB：除 `get_user_aicc` 外都转给本地 SQLite 实现。
+struct AiccAuthDbTestServer {
+    inner: crate::SnAuthDbRpcHandler<SqliteSnAuthDB>,
+    /// None 模拟还没有这个方法的旧 provider。
+    aicc: std::sync::Mutex<Option<Value>>,
+    queries: AtomicU64,
+}
+
+#[async_trait]
+impl RPCHandler for AiccAuthDbTestServer {
+    async fn handle_rpc_call(
+        &self,
+        req: RPCRequest,
+        ip_from: IpAddr,
+    ) -> std::result::Result<RPCResponse, RPCErrors> {
+        if req.method != crate::METHOD_GET_USER_AICC {
+            return self.inner.handle_rpc_call(req, ip_from).await;
+        }
+        assert_eq!(req.params["username"], "aiccremote");
+        self.queries.fetch_add(1, Ordering::SeqCst);
+        match self.aicc.lock().unwrap().clone() {
+            Some(result) => Ok(RPCResponse::create_by_req(RPCResult::Success(result), &req)),
+            None => Err(RPCErrors::UnknownMethod(req.method)),
+        }
+    }
+}
+
+#[async_trait]
+impl HttpServer for AiccAuthDbTestServer {
+    async fn serve_request(
+        &self,
+        req: http::Request<BoxBody<Bytes, ServerError>>,
+        info: StreamInfo,
+    ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
+        cyfs_gateway_lib::serve_http_by_rpc_handler(req, info, self).await
+    }
+
+    fn id(&self) -> String {
+        "aicc-auth-db-test".to_string()
+    }
+
+    fn http_version(&self) -> http::Version {
+        http::Version::HTTP_11
+    }
+
+    fn http3_port(&self) -> Option<u16> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn provider_profile_reads_the_assignment_from_a_remote_auth_db() {
+    init_logging("sn", false);
+    const DID: &str = "did:bns:aiccremote";
+
+    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+    let auth_dir = tempfile::tempdir().unwrap();
+    let (local, _) =
+        build_sn_with_bns_proxy(db.path().to_str().unwrap(), auth_dir.path(), false, false).await;
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("sn_aicc.json");
+    std::fs::write(
+        &config_path,
+        json!({ "manage_url": "https://sn.example.org/userinfo" }).to_string(),
+    )
+    .unwrap();
+    let aicc_config = Arc::new(AiccConfigFile::new(Some(config_path.clone())));
+
+    let auth_db = Arc::new(AiccAuthDbTestServer {
+        inner: crate::SnAuthDbRpcHandler::new(
+            SqliteSnAuthDB::new_by_path(db.path().to_str().unwrap())
+                .await
+                .unwrap(),
+        ),
+        aicc: std::sync::Mutex::new(None),
+        queries: AtomicU64::new(0),
+    });
+    let auth_db_addr = spawn_test_http_server(auth_db.clone()).await;
+    let remote = Arc::new(SNServer {
+        auth_db: Arc::new(crate::RemoteSnAuthDB::new_krpc_url(
+            format!("http://{auth_db_addr}").as_str(),
+            None,
+        )),
+        aicc_config: aicc_config.clone(),
+        ..(*local).clone()
+    });
+    let local = Arc::new(SNServer {
+        aicc_config,
+        ..(*local).clone()
+    });
+    let local_url = format!("http://{}", spawn_test_http_server(local).await);
+    let base_url = format!("http://{}", spawn_test_http_server(remote).await);
+    let token = register_zone_device_token(&local_url, "aiccremote", CLEAR_STATE_ACTIVE_CODE).await;
+
+    // 本地 AuthDB 没有分配数据。
+    let profile = provider_profile(&local_url, Some(&token), DID)
+        .await
+        .unwrap();
+    assert_eq!(profile["state"], "ineligible");
+    assert_eq!(profile["manage_url"], "https://sn.example.org/userinfo");
+
+    // provider 还没有这个方法：可重试的错误，不能说成 ineligible。
+    let error = provider_profile(&base_url, Some(&token), DID)
+        .await
+        .unwrap_err();
+    assert!(error.contains("aicc_profile_unavailable"), "{error}");
+
+    // 鉴权失败或 did 不符时不查询分配，也就不会触发激活。
+    let queries = auth_db.queries.load(Ordering::SeqCst);
+    provider_profile(&base_url, None, DID).await.unwrap_err();
+    provider_profile(&base_url, Some(&token), "did:bns:someoneelse")
+        .await
+        .unwrap_err();
+    assert_eq!(auth_db.queries.load(Ordering::SeqCst), queries);
+
+    let answer = |result: Value| {
+        *auth_db.aicc.lock().unwrap() =
+            Some(json!({ "ok": true, "result": result, "error": null }));
+    };
+    // provider 可以多带字段；状态变化不经过读缓存。
+    answer(json!({ "zone": "aiccremote", "state": "pending" }));
+    let profile = provider_profile(&base_url, Some(&token), DID)
+        .await
+        .unwrap();
+    assert_eq!(profile["state"], "pending");
+    answer(json!({
+        "zone": "aiccremote",
+        "state": "ready",
+        "server_id": "jp-aicc-01",
+        "zone_did": "did:web:aicc-jp01.example",
+        "base_url": "https://aicc-jp01.example/kapi/aicc"
+    }));
+    assert_eq!(
+        provider_profile(&base_url, Some(&token), DID)
+            .await
+            .unwrap(),
+        json!({
+            "state": "ready",
+            "base_url": "https://aicc-jp01.example/kapi/aicc",
+            "manage_url": "https://sn.example.org/userinfo"
+        })
+    );
+    answer(Value::Null);
+    let profile = provider_profile(&base_url, Some(&token), DID)
+        .await
+        .unwrap();
+    assert_eq!(profile["state"], "ineligible");
+
+    // 账号停用、激活凭据冲突重试没有用，回答 blocked；其他错误可以重试。
+    let fail = |code: &str| {
+        *auth_db.aicc.lock().unwrap() = Some(json!({
+            "ok": false, "result": null, "error": { "code": code, "message": "internal detail" }
+        }));
+    };
+    for code in ["blocked", "conflict"] {
+        fail(code);
+        let profile = provider_profile(&base_url, Some(&token), DID)
+            .await
+            .unwrap();
+        assert_eq!(profile["state"], "blocked", "{code}");
+        assert_eq!(profile["manage_url"], "https://sn.example.org/userinfo");
+        assert!(profile.get("base_url").is_none(), "{code}");
+        assert!(!profile.to_string().contains("internal detail"), "{code}");
+    }
+    for code in ["not_found", "d_b_error"] {
+        fail(code);
+        let error = provider_profile(&base_url, Some(&token), DID)
+            .await
+            .unwrap_err();
+        assert!(error.contains("aicc_profile_unavailable"), "{error}");
+        assert!(!error.contains("internal detail"), "{error}");
+    }
+
+    // 不合规的地址不外发。
+    for base_url_value in [json!("http://aicc.example/kapi/aicc"), Value::Null] {
+        answer(json!({ "state": "ready", "base_url": base_url_value }));
+        let error = provider_profile(&base_url, Some(&token), DID)
+            .await
+            .unwrap_err();
+        assert!(error.contains("aicc_profile_unavailable"), "{error}");
+    }
+
+    // 文件写了 servers 后不再查询 AuthDB。
+    let queries = auth_db.queries.load(Ordering::SeqCst);
+    std::fs::write(
+        &config_path,
+        json!({ "servers": { "bob": "https://bob.example/kapi/aicc" }, "default": "bob" })
+            .to_string(),
+    )
+    .unwrap();
+    let profile = provider_profile(&base_url, Some(&token), DID)
+        .await
+        .unwrap();
+    assert_eq!(profile["base_url"], "https://bob.example/kapi/aicc");
+    assert_eq!(auth_db.queries.load(Ordering::SeqCst), queries);
+}

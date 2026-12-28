@@ -553,6 +553,7 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 - `aliases?`
 - `auth_data_dir?`
 - `region_probe_config_path?`
+- `aicc_config_path?`
 - `seed_path?`
 - `bns_server_url?`（默认空字符串）
 - `bns_session_token?`
@@ -568,7 +569,9 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 - `db_path?`
 
 `region_probe_config_path` 指向 schema v1 JSON；未配置时 region probe 地址返回 404，
-文件无效返回 503，不影响注册。`local_relay_node` 用于幂等注册同进程 relay。
+文件无效返回 503，不影响注册。`aicc_config_path` 指向 `/kapi/aicc` 的 AICC 分配 JSON，
+改文件立即生效；未配置时 `provider.profile` 对所有用户返回 `ineligible`，格式见 `doc/SN/SN-API.md` 第 11 节。
+`local_relay_node` 用于幂等注册同进程 relay。
 HTTP S2S provider 场景使用 `app_did` 加载应用身份；不要从字段名推导这些可选对象的嵌套 schema。
 
 ### `control_server`

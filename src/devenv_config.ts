@@ -104,6 +104,8 @@ export interface OODGroupParams {
   trust_did: string[];
   force_https: boolean;
   ca_name: string;
+  /** true: AICC starts with the SN as its AI Provider, as a Zone activated through an SN does. */
+  llm_router?: boolean;
   /** false = 纯 Web3 用户（只在 BNS 上链，不建 sn_user 账号）。缺省 true。 */
   sn_account?: boolean;
 }
@@ -153,6 +155,7 @@ export const OOD_GROUPS: Record<string, OODGroupParams> = {
     netid: "lan",
     rtcp_port: 2980,
     sn_base_host: "devtests.org",
+    llm_router: true,
     web3_bridge: "web3.devtests.org",
     trust_did: DEFAULT_TRUST_DID,
     force_https: false,

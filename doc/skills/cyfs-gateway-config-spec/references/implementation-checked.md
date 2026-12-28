@@ -366,7 +366,7 @@ DNS / SOCKS / TUN 的 adapter parser 位于 `src/components/cyfs-gateway-modules
   target_zone、accepted_paths、cache_path、HTTP(S) origin、正时长/配额/容量，拒绝未知字段；
   接收路径要求 `VerifiedDispatchContext`。字段默认值见 config-reference 对应表。
 - `src/components/cyfs-sn/src/sn_server.rs`：`SNServerConfig` 的 ip / bns_server_url 可省略，
-  另有 region_probe_config_path、local_relay_node、app_did 等可选字段；该 server 仅 web3 应用安装。
+  另有 region_probe_config_path、aicc_config_path、local_relay_node、app_did 等可选字段；该 server 仅 web3 应用安装。
 
 ### 18. 顶层 name client / identity manager / ACME
 

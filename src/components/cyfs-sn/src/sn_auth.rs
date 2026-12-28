@@ -3,7 +3,7 @@ use crate::{
     RelayAdmissionReq, RelayAllocationConfig, RelayAssignment, RelayAssignmentState,
     RelayHeartbeat, RelayMigrationReq, RelayNode, RelayNodeAddressUpdate, RelayNodeHealth,
     RelayNodeIpMapReq, RelayNodeIpMapSnapshot, RelayNodeRegistration, SnError, SnErrorCode,
-    SnRelayManager, SnResult, SqliteSnRelayManager,
+    SnRelayManager, SnResult, SqliteSnRelayManager, UserAiccInfo,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -774,6 +774,13 @@ pub trait SnAuthDB: Send + Sync + 'static {
     ) -> SnResult<UserDnsChangePage>;
 
     async fn get_zone_info(&self, username: &str) -> SnResult<Option<ZoneInfo>>;
+    /// 用户的 AICC 分配，`None` 表示没有分配。可能触发老账号激活，调用方必须先
+    /// 确认请求来自该用户的设备。方法在 contract 4 之后加入，provider 没有实现时
+    /// 只影响 `provider.profile`，所以不升 `SN_AUTH_DB_CONTRACT_VERSION`。
+    async fn get_user_aicc(&self, username: &str) -> SnResult<Option<UserAiccInfo>> {
+        let _ = username;
+        Ok(None)
+    }
     async fn update_zone_info(&self, username: &str, patch: ZoneInfoPatch) -> SnResult<()>;
     async fn update_zone_relay_sn(
         &self,
@@ -1074,6 +1081,10 @@ impl SnAuthDB for RemoteSnAuthDB {
 
     async fn get_zone_info(&self, username: &str) -> SnResult<Option<ZoneInfo>> {
         self.client.get_zone_info(username).await
+    }
+
+    async fn get_user_aicc(&self, username: &str) -> SnResult<Option<UserAiccInfo>> {
+        self.client.get_user_aicc(username).await
     }
 
     async fn update_zone_info(&self, username: &str, patch: ZoneInfoPatch) -> SnResult<()> {
