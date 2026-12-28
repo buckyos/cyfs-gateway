@@ -98,6 +98,7 @@ impl IPTunnel {
                     )
                 })??;
         }
+        crate::enable_tcp_nodelay(&stream);
 
         Ok(Box::new(stream))
     }
@@ -166,6 +167,7 @@ impl IPTunnel {
                 .await
                 .map_err(|_| timed_out())??;
         }
+        crate::enable_tcp_nodelay(&stream);
 
         // Configure TLS
         let mut config =

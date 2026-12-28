@@ -70,6 +70,7 @@ impl Tunnel for TlsTunnel {
         .await
         .map_err(|_| timed_out())?
         .map_err(|e| Error::new(e.kind(), e))?;
+        crate::enable_tcp_nodelay(&tcp_stream);
 
         // Configure TLS
         let mut config =

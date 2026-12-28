@@ -1,3 +1,4 @@
+use super::probe::{ProbeStatus, read_probe};
 use super::stream::PrefixedStream;
 use crate::block::CommandArgs;
 use crate::chain::Context;
@@ -6,7 +7,6 @@ use crate::collection::CollectionValue;
 use buckyos_kit::AsyncStream;
 use clap::Command;
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncReadExt;
 
 struct ProbeResult {
     stream: Box<dyn AsyncStream>,
@@ -16,28 +16,42 @@ struct HttpsSniProbe;
 
 impl HttpsSniProbe {
     pub async fn process_stream(mut stream: Box<dyn AsyncStream>) -> Result<ProbeResult, String> {
-        let mut buffer = vec![0; 4096];
-        let bytes_read = stream.read(&mut buffer).await.map_err(|e| {
-            let msg = format!("Failed to read from stream: {}", e);
-            error!("{}", msg);
-            msg
-        })?;
+        let (data, sni) = read_probe(&mut stream, Self::probe).await?;
 
-        if bytes_read == 0 {
-            let msg = "No data read from stream".to_string();
-            error!("{}", msg);
-            return Err(msg);
-        }
-
-        // Extract SNI from the buffer
-        let sni = Self::extract_sni(&buffer[..bytes_read]);
-
-        let prefix_stream = PrefixedStream::new(buffer[..bytes_read].to_vec(), stream);
+        let prefix_stream = PrefixedStream::new(data, stream);
 
         let stream = Box::new(prefix_stream) as Box<dyn AsyncStream>;
         let result = ProbeResult { stream, sni };
 
         Ok(result)
+    }
+
+    fn probe(data: &[u8]) -> ProbeStatus<String> {
+        match Self::extract_sni(data) {
+            Some(sni) => ProbeStatus::Found(sni),
+            None if Self::is_partial_client_hello(data) => ProbeStatus::Partial,
+            None => ProbeStatus::NoMatch,
+        }
+    }
+
+    /// Whether `data` begins a TLS record with a ClientHello whose end has not
+    /// arrived. SNI may be the last extension, after a post-quantum key share
+    /// that alone nearly fills a TCP segment.
+    fn is_partial_client_hello(data: &[u8]) -> bool {
+        // Handshake record (0x16), TLS major version 3; then the record length
+        // and the handshake type, 1 for ClientHello.
+        if !data.iter().zip(&[0x16, 0x03]).all(|(a, b)| a == b)
+            || data.get(5).is_some_and(|kind| *kind != 1)
+        {
+            return false;
+        }
+        match data.get(3..5) {
+            Some(len) => {
+                let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+                len <= 16 * 1024 && data.len() < 5 + len
+            }
+            None => true,
+        }
     }
 
     // Parse the SNI from TLS Client Hello
@@ -76,7 +90,7 @@ impl HttpsSniProbe {
         if pos + 2 <= buffer.len() {
             let extensions_len = ((buffer[pos] as usize) << 8) | (buffer[pos + 1] as usize);
             pos += 2;
-            // A single stream read may contain only part of the ClientHello.
+            // The buffer may contain only part of the ClientHello.
             // Never trust the declared length beyond the bytes actually read.
             let extensions_end = (pos + extensions_len).min(buffer.len());
 
@@ -138,6 +152,8 @@ Usage:
 Behavior:
   - This command inspects the beginning of an incoming stream to determine whether
     it is a valid HTTPS connection.
+  - A ClientHello split across TCP segments is read until the SNI is found or the
+    TLS record ends. If the rest does not arrive within 10 seconds, no SNI is found.
   - If the connection is HTTPS and contains a valid SNI field, the SNI hostname will
     be extracted and used to update the environment as follows:
       $REQ.dest_host     ← extracted hostname
@@ -282,6 +298,7 @@ impl ExternalCommand for HttpsSniProbeCommand {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn client_hello(extensions: &[u8]) -> Vec<u8> {
         let mut hello = vec![0x03, 0x03];
@@ -447,5 +464,48 @@ mod tests {
             result.stream.read_to_end(&mut replayed).await.unwrap();
             assert_eq!(replayed, hello);
         }
+    }
+
+    #[tokio::test]
+    async fn test_process_stream_client_hello_split_across_reads() {
+        // The layout OpenSSL 4 sends: SNI last, after a post-quantum key share.
+        let mut extensions = vec![0, 51];
+        extensions.extend_from_slice(&1258u16.to_be_bytes());
+        extensions.extend_from_slice(&[0; 1258]);
+        extensions.extend_from_slice(&sni_extension(b"buckyos.com"));
+        let hello = client_hello(&extensions);
+
+        for split in [1, 2, 3, 5, 6, 43, 1200, hello.len() - 1] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let probe = HttpsSniProbe::process_stream(Box::new(server));
+            let send = async {
+                client.write_all(&hello[..split]).await.unwrap();
+                // Let the probe consume the first part on its own.
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                client.write_all(&hello[split..]).await.unwrap();
+                client.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(probe, send);
+            let mut result = result.unwrap();
+            assert_eq!(result.sni.as_deref(), Some("buckyos.com"), "split {split}");
+            let mut replayed = Vec::new();
+            result.stream.read_to_end(&mut replayed).await.unwrap();
+            assert_eq!(replayed, hello);
+        }
+    }
+
+    #[test]
+    fn test_only_a_partial_client_hello_waits_for_more() {
+        let waits = |data: &[u8]| matches!(HttpsSniProbe::probe(data), ProbeStatus::Partial);
+        let hello = client_hello(&[0, 10, 0, 0]);
+        for end in 1..hello.len() {
+            assert!(waits(&hello[..end]), "prefix length {end}");
+        }
+        // Complete without SNI, not TLS, not a ClientHello, oversized record.
+        assert!(!waits(&hello));
+        assert!(!waits(b"G"));
+        assert!(!waits(&[0x16, 0x02]));
+        assert!(!waits(&[0x16, 0x03, 0x01, 0, 100, 2]));
+        assert!(!waits(&[0x16, 0x03, 0x01, 0xff, 0xff]));
     }
 }

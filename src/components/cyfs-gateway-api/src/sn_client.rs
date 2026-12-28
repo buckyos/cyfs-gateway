@@ -1005,6 +1005,37 @@ pub struct SnZoneInfoResp {
     pub updated_at: u64,
 }
 
+/// `provider.profile` 返回的 AICC 分配状态。
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnProviderState {
+    Ready,
+    /// 正在开户，还不能使用。
+    Pending,
+    /// 正在换服务器。
+    Switching,
+    /// 账号或分配异常，需要人工处理。
+    Blocked,
+    /// 这个 SN 不为该用户提供 AICC。
+    Ineligible,
+}
+
+/// `/kapi/aicc` 上 `provider.profile` 的返回值（SN-API.md 第 11 节）。
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SnProviderProfileResp {
+    pub state: SnProviderState,
+    /// 真正提供服务的 AICC 地址，只在 `ready` 时返回。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recharge_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage_url: Option<String>,
+    /// 未就绪时给用户看的说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnBindDomainResp {
     pub code: u16,

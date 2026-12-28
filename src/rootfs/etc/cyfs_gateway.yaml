@@ -42,6 +42,7 @@
 #       # "fields": {"api_token": "***"}}; read before every write, a replaced token
 #       # needs no restart
 #       credential_path: /opt/buckyos/security/dns_credentials/home-example-com.json
+#       propagation_delay_secs: 0  # extra wait after authoritative TXT visibility, before CA validation
 #     sn-dns:          # writes the challenge at the BuckyOS SN, waits 65 seconds
 #       sn: https://sn.buckyos.ai
 #       key_path: ***
@@ -316,6 +317,8 @@ stacks:
     #    fallback_file: 404.html
     #    autoindex: false             # default false, list dir when no index_file
     #    etag: true                   # default true
+    #    etag_namespace: package-a    # optional ID for an immutable root, changed with every new package
+    #    immutable_assets: false      # opt in to public caching of verified SHA-256 filenames under assets/
     #    if_modified_since: "exact"   # optional; exact | before | off
     #    cache_policy: html-revalidate  # optional; html-revalidate (HTML gets no-cache) | none
     #    html_cache_control: "no-cache" # optional; overrides the preset for HTML
@@ -346,6 +349,7 @@ stacks:
   #     - "<jwt>"                 # omit all three when self bootstrap is not required
   #   aliases: []                 # optional
   #   region_probe_config_path: ./region-probe-config.json # optional anonymous Region probe config
+  #   aicc_config_path: ./sn_aicc.json             # optional; AICC assignment for /kapi/aicc provider.profile
   #   bns_server_url: http://127.0.0.1:13450  # required base URL; no /kapi/bns
   #   bns_proxy:                  # optional; presence enables write capability
   #     require_user_asset_owner: true

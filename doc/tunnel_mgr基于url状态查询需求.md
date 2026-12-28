@@ -1,6 +1,6 @@
 # TunnelManager 基于 Tunnel URL 的状态查询技术需求
 
-本文基于 `/Users/liuzhicong/project/buckyos/doc/arch/gateway/服务的多链路选择.md` 的分层设计，并结合当前 `cyfs-gateway` tunnel 框架实现，整理 `tunnel_mgr` 基于 Tunnel URL 的状态查询基础设施需求和当前落地状态。
+本文基于 `/Users/liuzhicong/project/buckyos/design/arch/gateway/服务的多链路选择.md` 的分层设计，并结合当前 `cyfs-gateway` tunnel 框架实现，整理 `tunnel_mgr` 基于 Tunnel URL 的状态查询基础设施需求和当前落地状态。
 
 目标不是在 `TunnelManager` 内部实现应用级调度器，而是让 Gateway 能对上层给定的一组 Tunnel URL 提供可解释的状态查询、测速与排序能力，为应用层多链路调度和 Gateway Selector 提供稳定输入。
 

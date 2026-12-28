@@ -899,6 +899,23 @@ impl SnBnsProxy {
         Ok(outcome)
     }
 
+    /// Verify an owner-signed `auth.owner_login` claim against the current
+    /// OwnerDocument on BNS. Read-only: no controller binding is created.
+    pub async fn verify_owner_login(
+        &self,
+        username: &str,
+        owner_authorization: &str,
+    ) -> SnBnsProxyResult<OwnerLoginAuthorizationClaims> {
+        let candidate = self.controller_candidate_for_user(username).await?;
+        let candidate_entry = self.controller_entry(&candidate)?;
+        let snapshot = candidate_entry
+            .controller
+            .resolve_owner_document_snapshot(username)
+            .await
+            .map_err(SnBnsProxyError::Write)?;
+        verify_owner_login_authorization(&snapshot.document, owner_authorization, username)
+    }
+
     /// Owner-authorized atomic removal of a single Zone DID from the current
     /// OwnerDocument. The source hash is checked again by the controller; a
     /// replayed request_id carrying the original (now stale) source hash is
@@ -1137,14 +1154,18 @@ fn owner_authentication_keys(
     Ok(keys)
 }
 
-fn verify_remove_bound_zone_authorization(
+#[derive(Deserialize)]
+struct OwnerAuthorizationWindow {
+    iat: u64,
+    exp: u64,
+}
+
+fn verify_owner_authorization<C: serde::de::DeserializeOwned>(
     owner_document: &Value,
     token: &str,
     expected_name: &str,
-    expected_zone_did: &str,
-    expected_owner_hash: &str,
-    expected_request_id: &str,
-) -> SnBnsProxyResult<()> {
+    audience: &str,
+) -> SnBnsProxyResult<C> {
     let expected_sub = format!("did:bns:{expected_name}");
     if owner_document.get("id").and_then(Value::as_str) != Some(expected_sub.as_str()) {
         return Err(SnBnsProxyError::OwnerAuthorization(format!(
@@ -1162,13 +1183,14 @@ fn verify_remove_bound_zone_authorization(
     let keys = owner_authentication_keys(owner_document, header.kid.as_deref())?;
     let mut validation = Validation::new(Algorithm::EdDSA);
     validation.leeway = OWNER_AUTHORIZATION_LEEWAY_SECS;
-    validation.set_audience(&[OWNER_REMOVE_BOUND_ZONE_AUD]);
+    validation.set_audience(&[audience]);
+    validation.sub = Some(expected_sub);
     validation.set_required_spec_claims(&["sub", "aud", "iat", "exp"]);
 
     let claims = keys
         .iter()
         .find_map(|key| {
-            decode::<RemoveBoundZoneAuthorizationClaims>(token, key, &validation)
+            decode::<Value>(token, key, &validation)
                 .ok()
                 .map(|data| data.claims)
         })
@@ -1177,18 +1199,43 @@ fn verify_remove_bound_zone_authorization(
                 "signature does not match a current owner authentication key".to_string(),
             )
         })?;
+    let window: OwnerAuthorizationWindow =
+        serde_json::from_value(claims.clone()).map_err(|_| {
+            SnBnsProxyError::OwnerAuthorization(
+                "owner authorization time window is invalid".to_string(),
+            )
+        })?;
     let now = now_secs();
-    if claims.exp < claims.iat
-        || claims.exp.saturating_sub(claims.iat) > OWNER_AUTHORIZATION_MAX_TTL_SECS
-        || claims.iat > now.saturating_add(OWNER_AUTHORIZATION_LEEWAY_SECS)
+    if window.exp < window.iat
+        || window.exp.saturating_sub(window.iat) > OWNER_AUTHORIZATION_MAX_TTL_SECS
+        || window.iat > now.saturating_add(OWNER_AUTHORIZATION_LEEWAY_SECS)
     {
         return Err(SnBnsProxyError::OwnerAuthorization(
             "owner authorization time window is invalid".to_string(),
         ));
     }
-    if claims.sub != expected_sub
-        || claims.aud != OWNER_REMOVE_BOUND_ZONE_AUD
-        || claims.operation != "owner.remove_bound_zone"
+    serde_json::from_value(claims).map_err(|error| {
+        SnBnsProxyError::OwnerAuthorization(format!(
+            "owner authorization claims are invalid: {error}"
+        ))
+    })
+}
+
+fn verify_remove_bound_zone_authorization(
+    owner_document: &Value,
+    token: &str,
+    expected_name: &str,
+    expected_zone_did: &str,
+    expected_owner_hash: &str,
+    expected_request_id: &str,
+) -> SnBnsProxyResult<()> {
+    let claims: RemoveBoundZoneAuthorizationClaims = verify_owner_authorization(
+        owner_document,
+        token,
+        expected_name,
+        OWNER_REMOVE_BOUND_ZONE_AUD,
+    )?;
+    if claims.operation != "owner.remove_bound_zone"
         || claims.name != expected_name
         || claims.zone_did != expected_zone_did
         || claims.expected_owner_hash != expected_owner_hash
@@ -1199,6 +1246,40 @@ fn verify_remove_bound_zone_authorization(
         ));
     }
     Ok(())
+}
+
+pub const OWNER_LOGIN_AUD: &str = "sn";
+pub const OWNER_LOGIN_OPERATION: &str = "auth.owner_login";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnerLoginAuthorizationClaims {
+    pub sub: String,
+    pub aud: String,
+    pub operation: String,
+    pub name: String,
+    pub jti: String,
+    pub iat: u64,
+    pub exp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwd_hash_sha256: Option<String>,
+}
+
+pub fn verify_owner_login_authorization(
+    owner_document: &Value,
+    token: &str,
+    expected_name: &str,
+) -> SnBnsProxyResult<OwnerLoginAuthorizationClaims> {
+    let claims: OwnerLoginAuthorizationClaims =
+        verify_owner_authorization(owner_document, token, expected_name, OWNER_LOGIN_AUD)?;
+    if claims.operation != OWNER_LOGIN_OPERATION
+        || claims.name != expected_name
+        || claims.jti.trim().is_empty()
+    {
+        return Err(SnBnsProxyError::OwnerAuthorization(
+            "owner authorization claims do not match the request".to_string(),
+        ));
+    }
+    Ok(claims)
 }
 
 fn remove_bound_zone_outcome(
@@ -1429,6 +1510,110 @@ mod tests {
             "remove-zone-1",
         )
         .is_err());
+    }
+
+    fn owner_login_token(
+        key: &jsonwebtoken::EncodingKey,
+        kid: &str,
+        mutate: impl FnOnce(&mut Value),
+    ) -> String {
+        let now = now_secs();
+        let mut claims = json!({
+            "sub": "did:bns:alice",
+            "aud": OWNER_LOGIN_AUD,
+            "operation": OWNER_LOGIN_OPERATION,
+            "name": "alice",
+            "jti": "login-1",
+            "iat": now,
+            "exp": now + 60,
+            "pwd_hash_sha256": "00"
+        });
+        mutate(&mut claims);
+        let mut header = jsonwebtoken::Header::new(Algorithm::EdDSA);
+        header.kid = Some(kid.to_string());
+        jsonwebtoken::encode(&header, &claims, key).unwrap()
+    }
+
+    #[test]
+    fn owner_login_authorization_accepts_owner_signed_claim() {
+        let (document, key) = owner_authorization_fixture();
+        let token = owner_login_token(&key, "#owner-key", |_| {});
+        let claims = verify_owner_login_authorization(&document, &token, "alice").unwrap();
+        assert_eq!(claims.jti, "login-1");
+        assert_eq!(claims.pwd_hash_sha256.as_deref(), Some("00"));
+
+        let token = owner_login_token(&key, "did:bns:alice#owner-key", |claims| {
+            claims.as_object_mut().unwrap().remove("pwd_hash_sha256");
+        });
+        let claims = verify_owner_login_authorization(&document, &token, "alice").unwrap();
+        assert!(claims.pwd_hash_sha256.is_none());
+    }
+
+    #[test]
+    fn owner_login_authorization_rejects_bad_claims() {
+        let (document, key) = owner_authorization_fixture();
+        let now = now_secs();
+        let cases: Vec<(&str, Box<dyn FnOnce(&mut Value)>)> = vec![
+            (
+                "expired",
+                Box::new(move |c| {
+                    c["iat"] = json!(now - 600);
+                    c["exp"] = json!(now - 400);
+                }),
+            ),
+            (
+                "ttl over 300",
+                Box::new(move |c| c["exp"] = json!(now + OWNER_AUTHORIZATION_MAX_TTL_SECS + 1)),
+            ),
+            (
+                "future iat",
+                Box::new(move |c| {
+                    c["iat"] = json!(now + 120);
+                    c["exp"] = json!(now + 180);
+                }),
+            ),
+            ("wrong aud", Box::new(|c| c["aud"] = json!("sn-bns-proxy"))),
+            (
+                "wrong operation",
+                Box::new(|c| c["operation"] = json!("owner.remove_bound_zone")),
+            ),
+            ("wrong name", Box::new(|c| c["name"] = json!("bob"))),
+            ("wrong sub", Box::new(|c| c["sub"] = json!("did:bns:bob"))),
+            ("empty jti", Box::new(|c| c["jti"] = json!(" "))),
+            (
+                "missing jti",
+                Box::new(|c| {
+                    c.as_object_mut().unwrap().remove("jti");
+                }),
+            ),
+        ];
+        for (name, mutate) in cases {
+            let token = owner_login_token(&key, "#owner-key", mutate);
+            assert!(
+                verify_owner_login_authorization(&document, &token, "alice").is_err(),
+                "{name}"
+            );
+        }
+
+        let token = owner_login_token(&key, "#another-key", |_| {});
+        assert!(verify_owner_login_authorization(&document, &token, "alice").is_err());
+
+        let other_key = jsonwebtoken::EncodingKey::from_ed_der(&{
+            let mut pkcs8 = vec![
+                0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+                0x04, 0x20,
+            ];
+            pkcs8.extend_from_slice(&[9_u8; 32]);
+            pkcs8
+        });
+        let token = owner_login_token(&other_key, "#owner-key", |_| {});
+        assert!(verify_owner_login_authorization(&document, &token, "alice").is_err());
+
+        let mut not_authentication = document.clone();
+        not_authentication["authentication"] = json!(["#another-key"]);
+        let token = owner_login_token(&key, "#owner-key", |_| {});
+        assert!(verify_owner_login_authorization(&not_authentication, &token, "alice").is_err());
+        assert!(verify_owner_login_authorization(&document, &token, "bob").is_err());
     }
 
     #[derive(Default)]

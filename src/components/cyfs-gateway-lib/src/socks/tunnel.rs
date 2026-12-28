@@ -186,6 +186,7 @@ impl Tunnel for SocksTunnel {
                     error!("{}", msg);
                     std::io::Error::new(std::io::ErrorKind::Other, msg)
                 })?;
+                crate::enable_tcp_nodelay(&stream);
 
                 Ok(Box::new(stream))
             }

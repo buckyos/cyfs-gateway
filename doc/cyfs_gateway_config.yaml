@@ -25,6 +25,7 @@
 #       # 服务商凭据文件 {"schema": "buckyos.dns_credential.v1", "provider": "cloudflare",
 #       # "fields": {"api_token": "***"}}，0600；每次写之前重新读，换 token 不用重启。支持的服务商见 cyfs-dns-provider 的服务商表
 #       credential_path: /opt/buckyos/security/dns_credentials/home-example-com.json
+#       propagation_delay_secs: 0  # extra wait after authoritative TXT visibility, before CA validation
 #   hosts:             # ACME 负责签发和维护的证书
 #     - host: example.com
 #       challenge_type: dns-01     # dns-01 | http-01 | tls-alpn-01，默认 tls-alpn-01

@@ -23,8 +23,10 @@ mod global_process_chains;
 mod io_dump;
 mod js_externals;
 mod quic_tunnel;
+mod revalidating_cache;
 mod self_cert_mgr;
 mod stack;
+mod tcp_opts;
 mod timer_manager;
 mod tls_tunnel;
 
@@ -49,8 +51,10 @@ pub use global_collection_manager::*;
 pub use global_process_chains::*;
 pub use io_dump::*;
 pub use js_externals::*;
+pub use revalidating_cache::*;
 pub use self_cert_mgr::*;
 pub use stack::*;
+pub use tcp_opts::*;
 pub use timer_manager::*;
 
 use name_lib::DeviceDocument;

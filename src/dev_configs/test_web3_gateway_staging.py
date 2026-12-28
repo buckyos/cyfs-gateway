@@ -1,6 +1,7 @@
 import json
 import importlib.util
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -67,16 +68,25 @@ class Web3GatewayStagingTests(unittest.TestCase):
                 directory.mkdir()
                 (directory / "marker").write_text(dirname, encoding="utf-8")
 
+            def git(*args):
+                subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+            git("init", "-b", "main")
+            git("add", "src")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
+            (source / "hardhat.config.ts").write_text("local signer override")
+            (source / "hardhat-scripts" / "local.ts").write_text("private script")
             staging_dir = root / "staging"
             with (
-                mock.patch.object(staging, "SRC_ROOT", source_root),
+                mock.patch.object(staging, "BNS_ROOT", root),
                 mock.patch.object(staging, "STAGING_DIR", staging_dir),
             ):
                 staging.copy_bns_source()
 
             target = staging_dir / "bns"
             self.assertTrue((target / "package-lock.json").is_file())
-            self.assertTrue((target / "hardhat.config.ts").is_file())
+            self.assertEqual((target / "hardhat.config.ts").read_text(), "hardhat.config.ts")
+            self.assertFalse((target / "hardhat-scripts" / "local.ts").exists())
             self.assertTrue((target / "hardhat-scripts" / "marker").is_file())
             self.assertTrue((target / "src" / "marker").is_file())
 

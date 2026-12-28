@@ -1,3 +1,4 @@
+use super::probe::{ProbeStatus, read_probe};
 use super::stream::PrefixedStream;
 use crate::block::CommandArgs;
 use crate::chain::Context;
@@ -7,7 +8,6 @@ use buckyos_kit::AsyncStream;
 use clap::Command;
 use httparse::{EMPTY_HEADER, Request, Status};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncReadExt;
 
 /*
 GET /some/path HTTP/1.1\r\n
@@ -36,23 +36,9 @@ struct HttpProbe;
 
 impl HttpProbe {
     pub async fn process_stream(mut stream: Box<dyn AsyncStream>) -> Result<ProbeResult, String> {
-        let mut buffer = vec![0; 4096];
-        let bytes_read = stream.read(&mut buffer).await.map_err(|e| {
-            let msg = format!("Failed to read from stream: {}", e);
-            error!("{}", msg);
-            msg
-        })?;
+        let (data, headers) = read_probe(&mut stream, Self::extract_headers).await?;
 
-        if bytes_read == 0 {
-            let msg = "No data read from stream".to_string();
-            error!("{}", msg);
-            return Err(msg);
-        }
-
-        // Extract SNI from the buffer
-        let headers = Self::extract_headers(&buffer[..bytes_read]);
-
-        let prefix_stream = PrefixedStream::new(buffer[..bytes_read].to_vec(), stream);
+        let prefix_stream = PrefixedStream::new(data, stream);
 
         let stream = Box::new(prefix_stream) as Box<dyn AsyncStream>;
         let result = ProbeResult { stream, headers };
@@ -61,14 +47,15 @@ impl HttpProbe {
     }
 
     // Parse some necessary headers from the buffer
-    fn extract_headers(buffer: &[u8]) -> Option<ProbeHeaders> {
+    fn extract_headers(buffer: &[u8]) -> ProbeStatus<ProbeHeaders> {
         let mut headers = [EMPTY_HEADER; 64];
         let mut req = Request::new(&mut headers);
 
         match req.parse(buffer) {
             Ok(Status::Complete(_)) => {
-                let method = req.method?.to_string();
-                let path = req.path?.to_string();
+                let (Some(method), Some(path)) = (req.method, req.path) else {
+                    return ProbeStatus::NoMatch;
+                };
                 let version = format!("1.{}", req.version.unwrap_or(1)); // e.g. 1.1
 
                 let host = req
@@ -77,14 +64,15 @@ impl HttpProbe {
                     .find(|h| h.name.eq_ignore_ascii_case("host"))
                     .map(|h| String::from_utf8_lossy(h.value).into_owned());
 
-                Some(ProbeHeaders {
-                    method,
+                ProbeStatus::Found(ProbeHeaders {
+                    method: method.to_string(),
                     version,
-                    path,
+                    path: path.to_string(),
                     host,
                 })
             }
-            _ => None,
+            Ok(Status::Partial) => ProbeStatus::Partial,
+            Err(_) => ProbeStatus::NoMatch,
         }
     }
 }
@@ -108,6 +96,8 @@ Usage:
 
 Behavior:
   - This command reads the beginning of an incoming stream to determine whether it contains a valid HTTP request.
+  - A request head split across TCP segments is read to its end, up to 16 KB. If the rest does not
+    arrive within 10 seconds, the request is treated as invalid.
   - If valid, it extracts the following information and updates the environment:
       $REQ.dest_host        ← Host from the `Host:` header
       $REQ.app_protocol     ← "http"
@@ -306,6 +296,55 @@ impl ExternalCommand for HttpProbeCommand {
         match host {
             Some(value) => Ok(CommandResult::success_with_string(value)),
             None => Ok(CommandResult::error()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn test_process_stream_request_head_split_across_reads() {
+        let request = format!(
+            "POST /a HTTP/1.1\r\nCookie: {}\r\nHost: buckyos.com\r\n\r\nbody",
+            "c".repeat(6000)
+        )
+        .into_bytes();
+        for split in [1, 10, 1448, 5000] {
+            let (mut client, server) = tokio::io::duplex(16 * 1024);
+            let probe = HttpProbe::process_stream(Box::new(server));
+            let send = async {
+                client.write_all(&request[..split]).await.unwrap();
+                // Let the probe consume the first part on its own.
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                client.write_all(&request[split..]).await.unwrap();
+                client.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(probe, send);
+            let mut result = result.unwrap();
+            let headers = result.headers.unwrap();
+            assert_eq!(headers.method, "POST", "split {split}");
+            assert_eq!(headers.path, "/a");
+            assert_eq!(headers.host.as_deref(), Some("buckyos.com"));
+            let mut replayed = Vec::new();
+            result.stream.read_to_end(&mut replayed).await.unwrap();
+            assert_eq!(replayed, request);
+        }
+    }
+
+    #[test]
+    fn test_other_protocols_do_not_wait_for_more() {
+        for data in [
+            [0x16, 0x03, 0x01].as_slice(),
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            b"SSH-2.0-OpenSSH_9.6\r\n",
+        ] {
+            assert!(matches!(
+                HttpProbe::extract_headers(data),
+                ProbeStatus::NoMatch
+            ));
         }
     }
 }

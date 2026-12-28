@@ -52,6 +52,16 @@ rtcp://<percent-encoded-bootstrap-url>@<did>[:port]/<target>
 bootstrap transport，不会错误地退回裸 TCP。bootstrap URL 为不带目标的 `rtcp://<relay>/`
 时，中继目标补为外层 `<did 主机名>:<生效端口>`。
 
+### 跨 Zone 直连地址
+
+发起方先按目标 Zone 的默认网关设备身份查找可复用的隧道。需要新建直连时，如果已确认目标属于外区、ZoneDocument 的 `sn` 非空，且默认网关的完整 DeviceDocument 声明 `net_id = "nat"`，则按以下规则选择地址。
+
+- 普通 A 记录可能指向目标 SN 的 HTTPS 中继。只保留解析结果中同时出现在默认网关设备的 `ips`、该网关的固定公网地址或 Zone 的 `gateway_ips` 里的 IPv4。文档中的地址不会单独触发拨号。
+- 没有可用的直连地址时单独查询 AAAA，保留 `2000::/3` 内的 IPv6 候选。IPv4 映射地址不能绕过筛选。DNS 不标注原生 IPv6 是否属于中继，连接仍须通过目标网关设备的身份校验。
+- 候选为空时，网关在 TCP 建连前返回 `ConnectError`。直连隧道重建业务流时，对重新解析的备选地址也做同样的筛选。
+
+同区、拓扑不明、按设备 DID 连接和显式 bootstrap 沿用原路径。`wan`、`wan_dyn`、`portmap` 都允许直连。以上规则只影响出站地址选择，RTCP v4 报文和对端认证要求保持不变。
+
 ## 2. 线协议
 
 ### 2.1 控制包
@@ -208,6 +218,16 @@ peer_identity:
 - `trusted_snapshot`：固定使用 `LocalAndZone`，只接受非 stale、非 observed 且通过可信
   proof 的 Host/Zone 快照；
 - 普通 DNS TXT 永远不先于 DID method authority。
+
+具名目标的解析结果会留作复用既有 tunnel 的依据（`did:dev` 不需要）：`create_tunnel` 先按上一次
+解析出的 canonical `did:dev` 查 tunnel 表，对应 tunnel 还活着就直接返回，不再等这一轮解析。
+解析结果 5 秒内直接使用；超过 5 秒时这一次仍然立即返回 tunnel，同时在后台按同一 requirement
+重新解析（懒触发，没有定时器，同一目标同时只有一个）；超过 10 分钟不再使用，回到先解析再查表。
+后台解析失败（含 revoked / missing 等否定）就清掉这条记录，下一次调用先解析、按原有方式报错；
+解析出另一把 key 时，下一次调用不会再命中旧 tunnel。这条路径只选择已经完成握手的 tunnel，
+one-to-one 名字绑定仲裁和 authority Negative 照常在 `acquire_outbound` 里检查；新建 tunnel
+的握手始终使用为这次握手解析出的身份。代价是名字换绑或被否定后，仍在使用中的目标最多再有
+5 秒加一次调用沿用旧 tunnel。
 
 只有显式开启 `dns_txt_bootstrap`，并且 authority 真正不可达时，`did:web` 才会解析旧
 `DEV=` / `PKX=` hint。该路径不会把 DEV JWT 的 parse-only 解码称作文档验证，trust 固定为

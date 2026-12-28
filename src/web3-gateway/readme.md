@@ -22,6 +22,38 @@
 - zone_zone 自动生成的，包含有buckyos定制的DNS TXT记录的DNS Zone文件
 - device.doc.jwt, device_private_key.pem rtcp协议栈用到的 DeviceConfig和对应的密钥文件
 - node_idenity.json （包含device.doc.jwt)，兼容buckyos的设备identity文件，目前暂没用到
+- sn_aicc.json 可选，给用户分配 AICC 服务器，见下一节
+
+## 自搭环境给用户分配 AICC 服务器
+
+BuckyOS 的 Zone 激活后会向 SN 查询自己该用哪台 AICC（`/kapi/aicc` 的 `provider.profile`）。自搭 SN 时，用一个 JSON 文件指定：
+
+1. 准备至少一个能从外面用 https 访问的 BuckyOS Zone 当 AICC 服务器，给用户建好账号、策略和余额。SN 只告诉用户去哪台，不负责这些。
+2. 在 web3_gateway.yaml 同目录下写 `sn_aicc.json`：
+
+   ```json
+   {
+     "servers": {
+       "bob": "https://bob.web3.devtests.org/kapi/aicc",
+       "charlie": "https://charlie.me/kapi/aicc"
+     },
+     "default": "bob",
+     "users": {
+       "alice": { "server": "charlie" },
+       "eve": { "state": "switching" },
+       "bob": { "state": "ineligible" }
+     }
+   }
+   ```
+
+   没有单独写的用户用 `default`；当服务器的 Zone 自己要写成 `ineligible`，否则会被分配到它自己。
+3. 在 web3_gateway.yaml 的 `web3_sn` 里加 `aicc_config_path: "sn_aicc.json"`，重启一次。旧版本的 web3_gateway 不认识这个字段、会启动失败，所以要先换程序再加配置。
+
+之后改 `sn_aicc.json` 立即生效，不用重启。文件写错时 SN 继续用上一次有效的内容，并在日志里告警；重启时文件就是错的，则查询返回可重试的错误。
+
+不配置 `aicc_config_path` 时，SN 对所有用户返回 `ineligible`，其他功能不受影响。字段和各种状态的含义见 [SN-API.md](../../doc/SN/SN-API.md) 第 11 节。
+
+make_sn_config.ts 生成的测试环境已经带好这些配置：默认分配到 bob，另一台是 charlie。两台 Zone 上的账号和余额由 buckyos 仓库的脚本准备，见它的 `src/dev_configs/readme.md`。
 
 ## web3-gatway的核心数据文件
 - sn.db sqlite数据库文件，需要定期备份

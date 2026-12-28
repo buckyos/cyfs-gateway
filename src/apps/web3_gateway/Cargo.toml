@@ -15,9 +15,9 @@ cyfs-gateway-modules = { path = "../../components/cyfs-gateway-modules" }
 
 [dev-dependencies]
 async-trait.workspace = true
-bns-client = { path = "../../components/bns-client" }
-bns-indexer = { path = "../../components/bns-indexer" }
-bns-server = { path = "../../components/bns-server" }
+bns-client.workspace = true
+bns-indexer.workspace = true
+bns-server.workspace = true
 buckyos-kit.workspace = true
 cyfs-sn = { path = "../../components/cyfs-sn" }
 hickory-resolver = { version = "0.24", features = ["tokio"] }

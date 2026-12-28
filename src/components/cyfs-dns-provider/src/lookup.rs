@@ -3,7 +3,7 @@ use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode}
 use hickory_proto::rr::{Name, RData, Record, RecordType as WireType};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -68,7 +68,7 @@ pub type DnsLookupResult<T> = Result<T, DnsLookupError>;
 
 #[async_trait::async_trait]
 pub trait DnsLookup: Send + Sync {
-    /// Asks a public validating recursive resolver over DoH.
+    /// Asks a public recursive resolver over DoH. Not every one validates DNSSEC.
     async fn public(&self, name: &str, ty: RecordType) -> DnsLookupResult<DnsAnswer>;
     /// Asks one server directly without recursion (UDP, TCP when truncated).
     /// `server` is a host name or an IP, optionally `:port`.
@@ -79,6 +79,11 @@ pub type DnsLookupRef = Arc<dyn DnsLookup>;
 
 const GOOGLE: &str = "https://dns.google/resolve";
 const CLOUDFLARE: &str = "https://cloudflare-dns.com/dns-query";
+/// For networks that reach neither of the above, such as those in mainland
+/// China. It does not validate DNSSEC.
+const ALIDNS: &str = "https://dns.alidns.com/resolve";
+/// How long a resolver that stood in for the ones before it is asked first.
+const STAND_IN_TIME: Duration = Duration::from_secs(10 * 60);
 const DNS_PORT: u16 = 53;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTEMPTS: usize = 2;
@@ -87,10 +92,13 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Delegations followed below the zone the public resolver knows.
 const MAX_CUTS: usize = 16;
 
-/// dns.google, then cloudflare-dns.com; direct queries on port 53.
+/// dns.google, then cloudflare-dns.com, then dns.alidns.com; direct queries on
+/// port 53.
 pub struct SystemDnsLookup {
     http: reqwest::Client,
     resolvers: Vec<String>,
+    /// The resolver that answered when the ones before it did not, and since when.
+    stand_in: Mutex<Option<(usize, Instant)>>,
 }
 
 impl SystemDnsLookup {
@@ -100,8 +108,17 @@ impl SystemDnsLookup {
                 .timeout(Duration::from_secs(6))
                 .build()
                 .unwrap_or_default(),
-            resolvers: vec![GOOGLE.to_string(), CLOUDFLARE.to_string()],
+            resolvers: [GOOGLE, CLOUDFLARE, ALIDNS].map(str::to_string).to_vec(),
+            stand_in: Mutex::new(None),
         })
+    }
+
+    /// The resolver to ask first.
+    fn first_resolver(&self) -> usize {
+        match *self.stand_in.lock().unwrap() {
+            Some((at, since)) if since.elapsed() < STAND_IN_TIME => at,
+            _ => 0,
+        }
     }
 
     async fn doh(&self, resolver: &str, name: &str, ty: RecordType) -> DnsLookupResult<DnsAnswer> {
@@ -209,9 +226,15 @@ impl DnsLookup for SystemDnsLookup {
     async fn public(&self, name: &str, ty: RecordType) -> DnsLookupResult<DnsAnswer> {
         let name = host(name);
         let mut last = DnsLookupError::Failed("no resolver".to_string());
-        for resolver in &self.resolvers {
-            match self.doh(resolver, &name, ty).await {
-                Ok(answer) => return Ok(answer),
+        let first = self.first_resolver();
+        for at in (first..self.resolvers.len()).chain(0..first) {
+            match self.doh(&self.resolvers[at], &name, ty).await {
+                Ok(answer) => {
+                    if at != first {
+                        *self.stand_in.lock().unwrap() = Some((at, Instant::now()));
+                    }
+                    return Ok(answer);
+                }
                 Err(error) => last = error,
             }
         }

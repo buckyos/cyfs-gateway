@@ -613,6 +613,7 @@ async fn public_falls_back_to_the_next_resolver() {
             format!("http://{address}/broken"),
             format!("http://{address}/works"),
         ],
+        stand_in: Mutex::new(None),
     };
     let answer = lookup
         .public("X.example.com.", RecordType::SOA)
@@ -631,6 +632,21 @@ async fn public_falls_back_to_the_next_resolver() {
             "/works?name=x.example.com&type=SOA"
         ]
     );
+
+    // The one that answered is asked first from then on, for a while.
+    let asked = async |name: &str| {
+        requests.lock().unwrap().clear();
+        lookup.public(name, RecordType::A).await.unwrap();
+        requests.lock().unwrap().clone()
+    };
+    assert_eq!(asked("y").await, ["/works?name=y&type=A"]);
+    let since = Instant::now().checked_sub(STAND_IN_TIME).unwrap();
+    *lookup.stand_in.lock().unwrap() = Some((1, since));
+    assert_eq!(
+        asked("z").await,
+        ["/broken?name=z&type=A", "/works?name=z&type=A"]
+    );
+    assert_eq!(asked("y").await, ["/works?name=y&type=A"]);
 }
 
 #[tokio::test]
@@ -638,6 +654,7 @@ async fn servfail_is_an_answer() {
     let lookup = SystemDnsLookup {
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         resolvers: vec![],
+        stand_in: Mutex::new(None),
     };
     assert!(lookup.public("example.com", RecordType::A).await.is_err());
     assert_eq!(rcode(ResponseCode::from(0, 2)), DnsRcode::ServFail);
@@ -670,5 +687,45 @@ async fn live() {
         .unwrap()
     {
         println!("{server}: {answer:?}");
+    }
+}
+
+/// Every resolver alone finds the zones and reads the types that are asked for.
+#[tokio::test]
+#[ignore]
+async fn live_each_resolver() {
+    for resolver in SystemDnsLookup::new().resolvers.clone() {
+        let lookup = SystemDnsLookup {
+            http: reqwest::Client::new(),
+            resolvers: vec![resolver.clone()],
+            stand_in: Mutex::new(None),
+        };
+        let parent = find_parent_zone(&lookup, "streetycatood.dpdns.org")
+            .await
+            .unwrap();
+        assert_eq!(parent.apex, "dpdns.org", "{resolver}");
+        assert!(!parent.ns.is_empty(), "{resolver}");
+        for (name, ty) in [
+            ("cloudflare.com", RecordType::A),
+            ("cloudflare.com", RecordType::AAAA),
+            ("cloudflare.com", RecordType::NS),
+            ("cloudflare.com", RecordType::SOA),
+            ("www.github.com", RecordType::CNAME),
+            ("google.com", RecordType::CAA),
+        ] {
+            let values = lookup.public(name, ty).await.unwrap().values(ty);
+            println!("{resolver} {name} {ty:?}: {values:?}");
+            assert!(!values.is_empty(), "{resolver} {name} {ty:?}");
+        }
+        // One record of several strings.
+        let key = lookup
+            .public("google._domainkey.github.com", RecordType::TXT)
+            .await
+            .unwrap()
+            .values(RecordType::TXT);
+        assert!(
+            key.iter().any(|key| key.len() > 255 && !key.contains('"')),
+            "{resolver}: {key:?}"
+        );
     }
 }

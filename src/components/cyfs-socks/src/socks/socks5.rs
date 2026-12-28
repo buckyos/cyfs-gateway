@@ -309,6 +309,7 @@ impl Socks5Proxy {
                 }
             }
         };
+        cyfs_gateway_lib::enable_tcp_nodelay(&stream);
 
         // Reply success after connected
         Socks5Util::reply_error(&mut socket, fast_socks5::ReplyError::Succeeded).await?;

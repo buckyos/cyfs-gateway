@@ -45,6 +45,10 @@ pub struct DirServerConfig {
     #[serde(default = "dir_server_default_etag")]
     pub etag: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immutable_assets: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub if_modified_since: Option<String>,
     /// Cache-Control preset: `html-revalidate` (default; HTML responses carry
     /// `no-cache` so entry pages pick up new deployments, other files carry
@@ -122,6 +126,10 @@ impl ServerFactory for DirServerFactory {
 
         builder = builder.autoindex(config.autoindex);
         builder = builder.etag(config.etag);
+        if let Some(namespace) = &config.etag_namespace {
+            builder = builder.etag_namespace(namespace.clone());
+        }
+        builder = builder.immutable_assets(config.immutable_assets);
 
         if let Some(if_modified_since) = &config.if_modified_since {
             builder = builder.if_modified_since(if_modified_since.clone());
@@ -211,6 +219,8 @@ etag: true
             fallback_file: None,
             autoindex: false,
             etag: true,
+            etag_namespace: None,
+            immutable_assets: false,
             if_modified_since: None,
             cache_policy: None,
             html_cache_control: None,
@@ -249,8 +259,12 @@ etag: true
             .await
             .unwrap();
 
-        let (status, body) = get(temp_dir.path(), Some("/.well-known"), "/.well-known/did.json")
-            .await;
+        let (status, body) = get(
+            temp_dir.path(),
+            Some("/.well-known"),
+            "/.well-known/did.json",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"flat-did-doc");
 
@@ -303,12 +317,16 @@ etag: true
 id: site
 type: dir
 root_path: /var/www
+etag_namespace: package-a
+immutable_assets: true
 cache_policy: none
 html_cache_control: max-age=60
 cache_control: "public, max-age=31536000, immutable"
 "#,
         );
 
+        assert_eq!(config.etag_namespace.as_deref(), Some("package-a"));
+        assert!(config.immutable_assets);
         assert_eq!(config.cache_policy.as_deref(), Some("none"));
         assert_eq!(config.html_cache_control.as_deref(), Some("max-age=60"));
         assert_eq!(
@@ -317,6 +335,8 @@ cache_control: "public, max-age=31536000, immutable"
         );
         let round_tripped: DirServerConfig =
             serde_json::from_str(&config.get_config_json()).unwrap();
+        assert_eq!(round_tripped.etag_namespace, config.etag_namespace);
+        assert_eq!(round_tripped.immutable_assets, config.immutable_assets);
         assert_eq!(round_tripped.cache_policy, config.cache_policy);
         assert_eq!(round_tripped.html_cache_control, config.html_cache_control);
         assert_eq!(round_tripped.cache_control, config.cache_control);
@@ -324,6 +344,8 @@ cache_control: "public, max-age=31536000, immutable"
         // Unset options stay out of the saved config.
         let json = config_from_yaml("id: site\ntype: dir\nroot_path: /var/www\n").get_config_json();
         assert!(!json.contains("cache"), "{json}");
+        assert!(!json.contains("etag_namespace"), "{json}");
+        assert!(!json.contains("immutable_assets"), "{json}");
     }
 
     async fn dir_servers_from_yaml(root_path: &Path, options: &str) -> ServerResult<Vec<Server>> {
@@ -362,6 +384,9 @@ cache_control: "public, max-age=31536000, immutable"
         compression.gzip_vary = true;
         compression.gzip_min_length = 1;
         compression.gzip_types = vec!["text/plain".to_string(), "text/html".to_string()];
+        compression.brotli = true;
+        compression.brotli_min_length = 1;
+        compression.brotli_types = compression.gzip_types.clone();
 
         let http = ProcessChainHttpServer::builder()
             .id("gateway")
@@ -569,6 +594,91 @@ cache_control: "public, max-age=31536000, immutable"
         ] {
             let response = through_gateway(&http, "GET", "/digits.txt", &headers).await;
             assert_eq!(response.status(), status, "{headers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_call_server_revalidates_packaged_files_across_encodings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.html");
+        std::fs::write(&path, b"<p>app</p>").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+
+        let (http, _manager) = gateway_over_dir(root.path(), "etag_namespace: package-a\n").await;
+        let head = through_gateway(&http, "HEAD", "/", &[]).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(header(&head, "last-modified"), None);
+        let tag = header(&head, "etag").unwrap();
+        assert!(tag.starts_with("W/\""));
+        for encoding in ["gzip", "br"] {
+            let accept = ("accept-encoding", encoding);
+            let response = through_gateway(&http, "GET", "/", &[accept]).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(header(&response, "content-encoding"), Some(encoding));
+            assert_eq!(header(&response, "etag"), Some(tag));
+            for method in ["GET", "HEAD"] {
+                let headers = [accept, ("if-none-match", tag)];
+                let hit = through_gateway(&http, method, "/", &headers).await;
+                assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(header(&hit, "vary"), Some("Accept-Encoding"));
+                assert_eq!(header(&hit, "etag"), Some(tag));
+                assert_eq!(header(&hit, "cache-control"), Some("no-cache"));
+                assert!(body_of(hit).await.is_empty());
+            }
+        }
+
+        let (next, _manager) = gateway_over_dir(root.path(), "etag_namespace: package-b\n").await;
+        let miss = through_gateway(&next, "GET", "/", &[("if-none-match", tag)]).await;
+        assert_eq!(miss.status(), StatusCode::OK);
+        assert_ne!(header(&miss, "etag").unwrap(), tag);
+    }
+
+    #[tokio::test]
+    async fn test_call_server_immutable_assets_requires_opt_in() {
+        use sha2::{Digest, Sha256};
+
+        let root = tempfile::tempdir().unwrap();
+        let name = format!("assets/home.{:x}.png", Sha256::digest(b"abc"));
+        let script = format!("assets/main.{:x}.js", Sha256::digest(b"abc"));
+        std::fs::create_dir(root.path().join("assets")).unwrap();
+        std::fs::write(root.path().join(&name), b"abc").unwrap();
+        std::fs::write(root.path().join(&script), b"abc").unwrap();
+        std::fs::write(root.path().join("assets/home.png"), b"abc").unwrap();
+        for (options, policy) in [
+            ("", "no-cache"),
+            (
+                "immutable_assets: true\n",
+                "public, max-age=31536000, immutable",
+            ),
+        ] {
+            let config = format!("etag_namespace: package-a\ncache_control: no-cache\n{options}");
+            let (http, _manager) = gateway_over_dir(root.path(), &config).await;
+            let hashed = through_gateway(&http, "GET", &format!("/{name}"), &[]).await;
+            assert_eq!(header(&hashed, "cache-control"), Some(policy));
+            let fixed = through_gateway(&http, "GET", "/assets/home.png", &[]).await;
+            assert_eq!(header(&fixed, "cache-control"), Some("no-cache"));
+            let js = through_gateway(&http, "GET", &format!("/{script}"), &[]).await;
+            assert_eq!(header(&js, "cache-control"), Some(policy));
+            let vary = if options.is_empty() {
+                "Accept-Encoding"
+            } else {
+                "Service-Worker, Sec-Fetch-Dest, Accept-Encoding"
+            };
+            assert_eq!(header(&js, "vary"), Some(vary));
+            let worker = through_gateway(
+                &http,
+                "GET",
+                &format!("/{script}"),
+                &[("service-worker", "script")],
+            )
+            .await;
+            assert_eq!(header(&worker, "cache-control"), Some("no-cache"));
+            assert_eq!(header(&worker, "vary"), Some(vary));
         }
     }
 

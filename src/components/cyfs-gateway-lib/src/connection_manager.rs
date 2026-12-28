@@ -967,9 +967,7 @@ mod tests {
         let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9090);
         let protocol = StackProtocol::Tcp;
         let speed = Arc::new(MockSpeedStat::new());
-        let handle = tokio::spawn(async {
-            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-        });
+        let handle = tokio::spawn(std::future::pending::<()>());
         let controller = HandleConnectionController::new(handle);
         manager.add_connection(ConnectionInfo::new(
             source.to_string(),
@@ -979,7 +977,6 @@ mod tests {
             controller,
         ));
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
         assert_eq!(manager.get_all_connection_device_info().len(), 1);
 
         let second_device_manager = DeviceManager::new(

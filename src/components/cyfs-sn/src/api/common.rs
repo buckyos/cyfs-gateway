@@ -60,6 +60,14 @@ pub(crate) struct LoginReq {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct OwnerLoginReq {
+    pub(crate) name: String,
+    pub(crate) owner_authorization: String,
+    #[serde(default)]
+    pub(crate) pwd_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct RefreshReq {
     pub(crate) refresh_token: String,
 }

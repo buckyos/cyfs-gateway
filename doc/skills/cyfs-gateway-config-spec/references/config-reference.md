@@ -455,6 +455,8 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 - `fallback_file?`
 - `autoindex`
 - `etag`
+- `etag_namespace?`
+- `immutable_assets`
 - `if_modified_since?`
 - `cache_policy?`
 - `html_cache_control?`
@@ -463,6 +465,8 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 默认：
 
 - `base_url = /`、`index_file = index.html`、`autoindex = false`、`etag = true`、`if_modified_since = exact`
+- `etag_namespace` 默认省略，仅用于不可变目录。配置后用包标识和文件相对路径生成弱 ETag，停用日期验证。切换目录时同步更新包标识
+- `immutable_assets = false`。仅对公开目录开启，允许 `assets/` 下经完整 SHA-256 文件名校验的资源缓存一年
 - `cache_policy = html-revalidate`：HTML 响应带 `Cache-Control: no-cache`，其它文件不带；`none` 表示都不带
 - `html_cache_control` / `cache_control` 分别覆盖预设里 HTML / 非 HTML 文件的 `Cache-Control`
 
@@ -549,6 +553,7 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 - `aliases?`
 - `auth_data_dir?`
 - `region_probe_config_path?`
+- `aicc_config_path?`
 - `seed_path?`
 - `bns_server_url?`（默认空字符串）
 - `bns_session_token?`
@@ -564,7 +569,9 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 - `db_path?`
 
 `region_probe_config_path` 指向 schema v1 JSON；未配置时 region probe 地址返回 404，
-文件无效返回 503，不影响注册。`local_relay_node` 用于幂等注册同进程 relay。
+文件无效返回 503，不影响注册。`aicc_config_path` 指向 `/kapi/aicc` 的 AICC 分配 JSON，
+改文件立即生效；未配置时 `provider.profile` 对所有用户返回 `ineligible`，格式见 `doc/SN/SN-API.md` 第 11 节。
+`local_relay_node` 用于幂等注册同进程 relay。
 HTTP S2S provider 场景使用 `app_did` 加载应用身份；不要从字段名推导这些可选对象的嵌套 schema。
 
 ### `control_server`
@@ -701,7 +708,7 @@ TLS 握手拿到同一张证书。组内 `challenge_type`、`dns_provider`、扁
 | 名字 | 参数 | 行为 |
 | --- | --- | --- |
 | `sn-dns` | `sn`、`key_path`、`device_config_path`、`access_token?` | 用设备身份把挑战写到 SN，固定等待 65 秒 |
-| `dns-api` | 只有 `credential_path`，拒绝未知字段 | 用凭据文件里的 token 把挑战写到 DNS 服务商；按值增删，`<域名>` 和 `*.<域名>` 共用挑战名不互相覆盖；轮询权威 NS，最多 5 分钟 |
+| `dns-api` | 必填 `credential_path`，可选 `propagation_delay_secs`（非负整数，默认 0） | 用凭据文件里的 token 按值增删挑战，最多轮询权威 NS 5 分钟。TXT 可见后再等配置的秒数才通知 CA，可用于递归解析器缓存 NXDOMAIN 的域名。 |
 
 `dns-api` 的凭据文件是
 `{"schema": "buckyos.dns_credential.v1", "provider": "<服务商 id>", "fields": {…}, "endpoint"?: "…"}`，`schema` 必填，权限 0600，

@@ -35,6 +35,7 @@ RPC method 必须使用 `namespace.method` 形式。当前实现不再做 legacy
 | `/kapi/sn/auth` | 公网 | 账号、会话、user/zone profile、user_domain、user DNS record | `auth.*`、`user.*`、`zone.*`、`domain.*` |
 | `/kapi/sn/deviceinfo` | 公网 | 设备在线态上报、在线态查询、OOD 连接信息解析 | `device.*`、`deviceinfo.*` |
 | `/kapi/sn/bns-proxy` | 公网 | SN 代付 gas 的受限 BNS 写代理 | `bns.publish_dns_txt`、`bns.publish_document` |
+| `/kapi/aicc` | 公网 | 查询用户的 AICC 分配（第 11 节）；这里没有 AICC 推理接口 | `provider.profile` |
 | `/kapi/sn/region-probe-config.json` | 公网匿名 | 发布 Region 探测 schema v1 JSON | `GET`，非 kRPC |
 | `/` | 本机管理面（仅 loopback） | 运维管理、bns-proxy 内部/恢复方法 | `admin.clear_state_by_active_code`、`bns.publish_relay_assignment`、`bns.register_name_bootstrap` |
 
@@ -51,6 +52,7 @@ Region 探测配置由 `SNServerConfig.region_probe_config_path` 指向的外部
 - `auth.logout` 可同时吊销请求里的 access token 和参数里的 refresh token。
 - `auth.me`、`user.*`、`domain.*`、`device.register`、`device.update`、`device.get`、`device.list`、`bns.publish_dns_txt`、`bns.publish_document` 需要 SN access token。
 - `zone.get_info` 接受账号 access token 或 `aud=sn-device` 的短期设备 token；服务端必须从已验证 token 推导 zone，不能接受客户端指定任意 zone。
+- `provider.profile` 只接受 `aud=sn-device` 的短期设备 token；用户只从 token 得出，参数 `did` 必须等于该用户的 Owner DID。
 - `deviceinfo.resolve_ood_by_did`、`deviceinfo.resolve_ood_by_hostname` 是匿名只读接口。
 - 带用户作用域的接口只允许访问 token 所属用户；即使参数里带 `name`，也必须等于当前登录用户。`bns.publish_dns_txt`、`bns.publish_document` 同样受此约束。
 - `bns.publish_relay_assignment`、`bns.register_name_bootstrap`、`admin.clear_state_by_active_code` 只在本机管理路径 `/` 可用，不做 SN access token 校验；服务端仅允许 loopback 来源，拒绝公网和私网远程来源。
@@ -70,6 +72,16 @@ Region 探测配置由 `SNServerConfig.region_probe_config_path` 指向的外部
 | `auth.refresh` | `refresh_token` | `code`, `access_token` | 用 refresh token 换新 access token。 |
 | `auth.logout` | `refresh_token?` | `code` | 吊销当前 access token 和/或给定 refresh token。 |
 | `auth.me` | `{}` | 同 `user.get_profile` | 返回当前登录用户 profile。 |
+
+#### 用户名规则
+
+`auth.check_username`、`auth.register` 和 `bns.register_name_bootstrap` 用同一套规则：
+
+- 格式：小写字母开头，只含小写字母、数字和 `-`，不以 `-` 结尾，不含 `.`。
+- 长度至少 7 个字符，且不在内置黑名单里（`buckyos-kit::is_valid_name(name, NameType::User)`）。
+- 白名单：名字在白名单文件里时，不受长度下限和内置黑名单限制，格式规则照旧。默认路径 `$BUCKYOS_ROOT/data/var/sn/whitelist_user_names.txt`，设置了环境变量 `BUCKYOS_SN_WHITELIST_NAMES_FILE` 时读该文件。
+- 保留名：名字在保留名单文件里时拒绝注册（`reason` 为 `invalid_username`，message 为 `username is reserved by server`），优先于白名单。默认路径 `$BUCKYOS_ROOT/data/var/sn/reserved_user_names.txt`，环境变量 `BUCKYOS_SN_RESERVED_NAMES_FILE`。
+- 两个文件都是一行一个名字，`#` 开头为注释，按小写比较；每次校验时现读，改文件不用重启 SN。
 
 #### 注册邮箱（已实现）与密码找回 TODO
 
@@ -437,9 +449,10 @@ SN 仍然提供两个标准解析面，但它们不是 SN RPC：
 | 1027 | `bns_controller_unavailable` |
 | 1028 | `invalid_email` |
 | 1029 | `email_already_bound` |
+| 1033 | `aicc_profile_unavailable` |
 | 1099 | `internal_error` |
 
-`domain_proof_failed` 只从 `domain.bind` 冒出，message 是 JSON，见 4.4。
+`domain_proof_failed` 只从 `domain.bind` 冒出，message 是 JSON，见 4.4。`aicc_profile_unavailable` 只从 `provider.profile` 冒出，稍后重试，见第 11 节。
 
 BNS 写入错误会从任意 bns-proxy 写路径冒出：`auth.register` 的 BNS 代注册、`bns.publish_dns_txt`、`bns.publish_document`、`bns.publish_relay_assignment`、`bns.register_name_bootstrap`。`CONTROLLER_SCOPE_DENIED` / `NOT_EFFECTIVE_OWNER` 映射为 `bns_permission_denied`，`NAME_ALREADY_EXISTS` 映射为 `bns_name_already_exists`，其他 BNS 写入错误映射为 `bns_write_failed`；请求结构、保留 doc_type 和 owner 身份字段保护失败映射为 `invalid_params`。`bns_proxy_unavailable` 对应「bns-proxy 未启用」或「operation 不在白名单内」；`bns_controller_unavailable` 对应「用户绑定的 controller 已不在当前配置」，需要人工迁移，不会静默重分配。
 
@@ -459,3 +472,63 @@ BNS 写入错误会从任意 bns-proxy 写路径冒出：`auth.register` 的 BNS
 | `user.bind_owner_key` / `user.get_owner_key` | 已移除。owner/controller 权限管理走 BNS 侧流程（生产路径见 bns-proxy 的 `auth.register`）。 |
 
 `cyfs-gateway-api::SnClient` 已按新路径封装 auth、deviceinfo 与 bns-proxy 三个 target；传入旧 `/kapi/sn` 或 `/kapi/sn/bns` 后缀的 base URL 时，会自动归一化到目标方法对应的新路径。`SnAuthRegisterReq` 已支持必填 `email`、可选 relay 地区偏好 `region`，以及 `asset_owner`、`owner_config` 与 `initial_documents`；客户端也提供 `get_zone_info`、`publish_dns_txt`、`publish_document` 便捷方法。
+
+## 11. `/kapi/aicc`
+
+BuckyOS 的 AICC 可以把 SN 配成自己的一个 AICC Provider（base URL 为 `https://<sn>/kapi/aicc`）。SN 不提供推理，只回答“这个用户现在应该用哪台 AICC”，AICC 再直接连接返回的地址。
+
+| Method | Params | Result | 说明 |
+|--------|--------|--------|------|
+| `provider.profile` | `did` | `state`, `base_url?`, `recharge_url?`, `manage_url?`, `message?` | 查询设备所属用户的 AICC 分配。 |
+
+请求的 `token` 是 `cyfs_gateway_api::generate_sn_device_token` 签发的设备 token，与 node_daemon 上报设备用的相同。`did` 是用户的 Owner DID（`did:bns:<username>`），不是 Zone DID。
+
+```json
+{
+  "state": "ready",
+  "base_url": "https://aicc-jp01.example.org/kapi/aicc",
+  "recharge_url": "https://sn.example.org/billing/ai-token",
+  "manage_url": "https://sn.example.org/userinfo"
+}
+```
+
+| `state` | 含义 |
+|---------|------|
+| `ready` | 可以使用。只有这时返回 `base_url`，一定是 https。 |
+| `pending` | 正在开户 |
+| `switching` | 正在换服务器 |
+| `blocked` | 账号或分配异常，需要处理 |
+| `ineligible` | 这个 SN 不为该用户提供 AICC；SN 没有配置 AICC 时也是这个状态 |
+
+- 未就绪时带 `message`，是给用户看的英文说明。
+- `recharge_url`、`manage_url` 只在 SN 配置了时返回，与 `state` 无关。
+- `did` 与 token 的用户不一致时返回 `cross_user_access_denied`。没有 token 或验签失败时返回鉴权错误。这两种情况都不会查询分配，也不会触发激活。
+- 暂时读不到分配时返回 `aicc_profile_unavailable`（1033），客户端应继续使用上次的地址，稍后重试。
+- `/kapi/aicc` 上的其他方法返回 unknown method。
+
+### 分配从哪里来
+
+`SNServerConfig.aicc_config_path` 指向一个 JSON 文件，相对路径按网关主配置目录解析。未配置时所有用户都是 `ineligible`。
+
+```json
+{
+  "recharge_url": "https://sn.example.org/billing/ai-token",
+  "manage_url": "https://sn.example.org/userinfo",
+  "servers": {
+    "bob": "https://bob.web3.devtests.org/kapi/aicc",
+    "charlie": "https://charlie.me/kapi/aicc"
+  },
+  "default": "bob",
+  "users": {
+    "alice": { "server": "charlie" },
+    "eve": { "state": "switching" }
+  }
+}
+```
+
+- **写了 `servers`**：分配由文件决定。先看 `users` 里的单独指定，再看 `default`，都没有就是 `ineligible`。`users.<name>.state` 省略时为 `ready`。
+- **没写 `servers`**：文件只提供两个链接，分配由 `auth_db` 的 `sn_auth_db.get_user_aicc` 返回（参数 `username`，结果为 `null` 或 `{ state, base_url? }`，`base_url` 是含 `/kapi/aicc` 的完整地址）。内置的 SQLite 实现没有分配数据，返回 `null`。错误码是 `blocked`（账号停用）或 `conflict`（激活凭据冲突）时，SN 回答 `state: "blocked"`；其他错误都是 `aicc_profile_unavailable`。
+- 地址必须是 https，未知字段会被拒绝。
+- 每次查询都读文件，改完立即生效，不用重启 SN。文件无效或被删除时，沿用上次有效的内容并记一条告警；从来没有有效内容时返回 `aicc_profile_unavailable`。
+- `SNServerConfig` 拒绝未知字段，所以升级时要先换 SN 程序，再在配置里加 `aicc_config_path`。
+- `sn_auth_db.get_user_aicc` 没有计入 `SN_AUTH_DB_CONTRACT_VERSION`。provider 没有这个方法时 SN 照常启动，只有 `provider.profile` 返回 `aicc_profile_unavailable`。
