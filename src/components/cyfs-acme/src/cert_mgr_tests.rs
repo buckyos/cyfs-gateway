@@ -791,6 +791,8 @@ async fn issuing_in_the_background_is_awaited() {
 struct FakeDns {
     records: Mutex<HashMap<String, Vec<String>>>,
     propagates: std::sync::atomic::AtomicBool,
+    propagation_checks: Mutex<Vec<String>>,
+    propagation_gate: Option<tokio::sync::Semaphore>,
 }
 
 impl FakeDns {
@@ -833,6 +835,14 @@ impl DnsProviderFactory for FakeDnsFactory {
 
     async fn wait_propagation(&self, domain: &str, key_hash: &str) -> Result<()> {
         assert!(self.0.values(domain).iter().any(|value| value == key_hash));
+        self.0
+            .propagation_checks
+            .lock()
+            .unwrap()
+            .push(key_hash.to_owned());
+        if let Some(gate) = &self.0.propagation_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.0.propagates.load(Ordering::SeqCst) {
             Ok(())
         } else {
@@ -906,6 +916,74 @@ async fn dns_group_manager(
         )
         .unwrap();
     manager
+}
+
+#[tokio::test]
+async fn grouped_dns_publishes_both_values_before_waiting_and_validating() {
+    const NAME: &str = "_acme-challenge.example.com";
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns {
+        propagation_gate: Some(tokio::sync::Semaphore::new(0)),
+        ..Default::default()
+    });
+    dns.propagates.store(true, Ordering::SeqCst);
+    let manager = dns_group_manager(temp.path(), &server, "test-group-propagation", &dns).await;
+
+    // A resolver can cache this first answer for both authorizations.
+    wait_until(|| !dns.propagation_checks.lock().unwrap().is_empty()).await;
+    let values = dns.values(NAME);
+    assert_eq!(values.len(), 2);
+    assert_ne!(values[0], values[1]);
+    // Both waits must start without either completing (one shared TTL window).
+    wait_until(|| dns.propagation_checks.lock().unwrap().len() == 2).await;
+    let checked = dns.propagation_checks.lock().unwrap().clone();
+    assert!(values.iter().all(|value| checked.contains(value)));
+    assert_eq!(server.validations(), 0);
+    dns.propagation_gate.as_ref().unwrap().add_permits(2);
+    wait_until(|| {
+        dns.values(NAME).is_empty()
+            && manager
+                .cert_statuses()
+                .iter()
+                .all(|s| s.state == AcmeCertState::Ready)
+    })
+    .await;
+    assert_eq!(server.validations(), 2);
+    assert_eq!(server.orders(), 1);
+}
+
+#[tokio::test]
+async fn grouped_dns_propagation_failure_cleans_all_values_without_validation() {
+    const NAME: &str = "_acme-challenge.example.com";
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    // The first value is visible. Hold the second until we can fail its check.
+    let dns = Arc::new(FakeDns {
+        propagation_gate: Some(tokio::sync::Semaphore::new(1)),
+        ..Default::default()
+    });
+    dns.propagates.store(true, Ordering::SeqCst);
+    dns.records
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), vec!["unrelated".into()]);
+    let manager = dns_group_manager(temp.path(), &server, "test-group-timeout", &dns).await;
+    wait_until(|| dns.propagation_checks.lock().unwrap().len() == 2).await;
+    assert_eq!(dns.values(NAME).len(), 3);
+    assert_eq!(server.validations(), 0);
+    dns.propagates.store(false, Ordering::SeqCst);
+    dns.propagation_gate.as_ref().unwrap().add_permits(1);
+    wait_until(|| {
+        manager
+            .cert_statuses()
+            .iter()
+            .all(|s| s.last_error.is_some())
+    })
+    .await;
+    wait_until(|| dns.values(NAME) == ["unrelated"]).await;
+    assert_eq!(server.validations(), 0);
+    assert_eq!(server.orders(), 1);
 }
 
 #[tokio::test]

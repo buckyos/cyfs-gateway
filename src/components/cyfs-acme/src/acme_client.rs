@@ -378,6 +378,9 @@ impl AcmeOrderSession {
 
         // 2. 处理每个授权
         if let Some(order_info) = &self.order_info {
+            // Publish the complete TXT set before the CA can cache a partial answer
+            // for an apex and its wildcard. Record each success immediately for Drop.
+            let first = self.respond_logs.len();
             for auth_url in &order_info.authorizations {
                 // The responder uses the authorization name to find the group member.
                 let challenges = self
@@ -390,13 +393,19 @@ impl AcmeOrderSession {
                 );
                 // 准备挑战响应
                 let resp_challenge = self.responder.respond_challenge(&challenges).await?;
-                // Track the prepared response before asking the ACME server to
-                // validate it. This guarantees Drop cleans it up when
-                // verification or authorization polling fails.
                 self.respond_logs.push(resp_challenge.clone());
+            }
 
-                self.responder.wait_propagation(resp_challenge).await?;
+            // Check every value, overlapping provider delays without spawning detached tasks.
+            let prepared = &self.respond_logs[first..];
+            futures_util::future::try_join_all(
+                prepared
+                    .iter()
+                    .map(|challenge| self.responder.wait_propagation(challenge)),
+            )
+            .await?;
 
+            for (auth_url, resp_challenge) in order_info.authorizations.iter().zip(prepared) {
                 // 通知服务器验证挑战
                 self.client
                     .verify_challenge(&resp_challenge.url, directory.clone())

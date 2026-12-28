@@ -75,9 +75,13 @@ impl MockAcme {
         self.state.orders.load(Ordering::SeqCst)
     }
 
+    pub fn validations(&self) -> usize {
+        self.state.validations.load(Ordering::SeqCst)
+    }
+
     /// Validations the client has asked for and that were not let through yet.
     pub fn validations_waiting(&self) -> usize {
-        self.state.validations.load(Ordering::SeqCst) - self.state.validated.lock().unwrap().len()
+        self.validations() - self.state.validated.lock().unwrap().len()
     }
 }
 
