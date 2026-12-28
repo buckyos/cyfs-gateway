@@ -3,7 +3,7 @@
 #
 #   sn-dev-up.sh [--fresh | --resume] [--keep-running]
 #
-# 编排（仿 src/apps/bns/scripts/dv-up.sh 三件套）：
+# 编排（仿 BNS/src/apps/bns/scripts/dv-up.sh 三件套）：
 #   anvil（私链，--state 持久化）→ Hardhat 部署 BNS UUPS + facets → 写 dv-env.json →
 #   make_sn_config.ts --seed-v2 --dev-local（产 rootfs + 种子配置）→
 #   bns_dv serve --seed-config（种子上链 + indexer 投影，健康门控含种子完成）→
@@ -20,7 +20,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 APP_DIR="$(pwd)"
 SRC_DIR="$(cd .. && pwd)"
-BNS_APP_DIR="$SRC_DIR/apps/bns"
+BNS_ROOT="${BNS_ROOT:-$SRC_DIR/../../BNS}"
+BNS_ROOT="$(cd "$BNS_ROOT" && pwd)"
+BNS_APP_DIR="$BNS_ROOT/src/apps/bns"
+[[ -f "$BNS_APP_DIR/package.json" && -f "$BNS_ROOT/src/Cargo.lock" ]] || {
+  echo "Set BNS_ROOT to the BNS checkout" >&2
+  exit 1
+}
 
 # 全部可用环境变量覆盖（e2e 测试隔离用）。
 VAR="${SN_DEV_VAR_DIR:-$APP_DIR/var/sn-dev}"
@@ -221,7 +227,7 @@ fi
 
 # --- 6) 构建二进制 ---
 echo "[sn-dev-up] building bns_dv + web3_gateway (cargo)"
-BNS_DV_BIN="$(cd "$SRC_DIR" && cargo build -p bns-server --bin bns_dv --message-format=json 2>/dev/null \
+BNS_DV_BIN="$(cd "$BNS_ROOT/src" && cargo build --locked -p bns-server --bin bns_dv --message-format=json 2>/dev/null \
   | grep -o '"executable":"[^"]*bns_dv"' | tail -1 | sed 's/.*:"//;s/"$//')"
 [ -n "$BNS_DV_BIN" ] && [ -x "$BNS_DV_BIN" ] || { echo "failed to build bns_dv binary" >&2; exit 1; }
 GW_BIN="$(cd "$SRC_DIR" && cargo build -p web3_gateway --bin web3_gateway --message-format=json 2>/dev/null \

@@ -667,7 +667,7 @@ async function makeSnConfigs(
 // 1. bns_dv【已实现】`serve --config/--seed-config <yaml>`：seed（签名 key、
 //    幂等策略）+ on_init_txs（type=register_name + initial_documents，
 //    if_exists=apply_mutations 幂等重放；inline_json*/inline_text* 两类文档
-//    载体）。真值见 src/components/bns-server/src/bin/bns_dv.rs 的
+//    载体）。真值见 BNS 仓库 src/components/bns-server/src/bin/bns_dv.rs 的
 //    BnsDvInitConfig。【待扩展】controller policy / owner 变更类 tx type
 //    （P1，托管代发需要）。
 // 2. web3-gateway/start.py【已实现】部署目录存在 bns_dv_seed.yaml 时给

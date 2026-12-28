@@ -2,7 +2,7 @@
 
 > 本计划按当前仓库的实际实现整理，描述重点是测试目的和风险边界；具体用例名称、内部函数和行号以测试代码为准。
 >
-> 相关设计文档：[SN-Auth.md](SN-Auth.md)、[SN-DeviceInfo-DB.md](SN-DeviceInfo-DB.md)、[SN-BNS-Contoller.md](../BNS/SN-BNS-Contoller.md)、[SN-Resolver.md](SN-Resolver.md)、[SN-Relay.md](SN-Relay.md)、[新SN核心流程整理.md](新SN核心流程整理.md)。
+> 相关设计文档：[SN-Auth.md](SN-Auth.md)、[SN-DeviceInfo-DB.md](SN-DeviceInfo-DB.md)、[SN-BNS-Contoller.md](https://github.com/buckyos/BNS/blob/main/doc/BNS/SN-BNS-Contoller.md)、[SN-Resolver.md](SN-Resolver.md)、[SN-Relay.md](SN-Relay.md)、[新SN核心流程整理.md](新SN核心流程整理.md)。
 
 ## 0. 总体目标
 
@@ -17,12 +17,12 @@ SN 当前由两条主线组成：
 
 | 层级 | 测试目的 | 当前入口 |
 | --- | --- | --- |
-| BNS 合约 | 验证链上授权边界、权限策略、guard、防重放、文档生命周期、事件契约和关键不变量 | `cd src/apps/bns && npm test` |
-| BNS Rust 组件 | 验证 ABI/TX 边界、索引投影、同步游标、BNS Server 读写职责、Client/Controller 写入策略 | `cd src && cargo test -p bns-evm -p bns-indexer -p bns-server -p bns-client -- --test-threads=1` |
+| BNS 合约 | 验证链上授权边界、权限策略、guard、防重放、文档生命周期、事件契约和关键不变量 | `cd ../BNS/src/apps/bns && npm test` |
+| BNS Rust 组件 | 验证 ABI/TX 边界、索引投影、同步游标、BNS Server 读写职责、Client/Controller 写入策略 | `cd ../BNS/src && cargo test --locked -p bns-evm -p bns-indexer -p bns-server -p bns-client -- --test-threads=1` |
 | SN 组件 | 验证账号认证、DeviceInfo、Resolver、S2S DB 适配、SN HTTP/kRPC API 的业务语义 | `cd src && cargo test -p cyfs-sn -- --test-threads=1` |
-| Gateway + SN/BNS 读取集成 | 验证 gateway 中 SN 服务能通过 BNS indexer 读取 BNS 文档并对外解析 | `cd src && cargo test -p cyfs_gateway --test test_sn_bns_integration -- --test-threads=1` |
-| 真 EVM 集成 | 验证 anvil + 合约部署 + Controller 写入 + indexer 同步 + server/client 读取闭环 | `cd src && cargo test -p bns-client --test e2e_anvil -- --ignored --test-threads=1` |
-| DV 冒烟 | 验证本地开发环境 fresh/resume、BNS Server、indexer 轮询和最小写读链路 | `cd src/apps/bns && scripts/dv-up.sh --fresh && scripts/dv-smoke.sh` |
+| Gateway + SN/BNS 读取集成 | 验证 gateway 中 SN 服务能通过 BNS indexer 读取 BNS 文档并对外解析 | `cd src && cargo test -p web3_gateway --test test_sn_bns_integration -- --test-threads=1` |
+| 真 EVM 集成 | 验证 anvil + 合约部署 + Controller 写入 + indexer 同步 + server/client 读取闭环 | `cd ../BNS/src && cargo test --locked -p bns-client --test e2e_anvil -- --ignored --test-threads=1` |
+| DV 冒烟 | 验证本地开发环境 fresh/resume、BNS Server、indexer 轮询和最小写读链路 | `cd ../BNS/src/apps/bns && scripts/dv-up.sh --fresh && scripts/dv-smoke.sh` |
 | SN seed 集成 | 验证 make_sn_config seed-v2 产物经 bns_dv `--seed-config` 上链、cyfs-sn `sn_seed.yaml` 幂等导入后，账号/DNS/链上/域名种子全部生效（T1-T6，含幂等重放与产物确定性） | `cd src && cargo test -p cyfs_gateway --test e2e_sn_seed -- --ignored --test-threads=1`；手工环境：`cd src/web3-gateway && scripts/sn-dev-up.sh --fresh && scripts/sn-dev-smoke.sh` |
 
 说明：
@@ -157,7 +157,7 @@ cd src && cargo test -- --test-threads=1
 涉及 BNS 合约或 ABI 时额外运行：
 
 ```bash
-cd src/apps/bns && npm test
+cd ../BNS/src/apps/bns && npm test
 ```
 
 ### 定向回归
@@ -165,10 +165,10 @@ cd src/apps/bns && npm test
 只改某一层时可先跑更窄命令：
 
 ```bash
-cd src && cargo test -p bns-evm -p bns-indexer -p bns-server -p bns-client -- --test-threads=1
+cd ../BNS/src && cargo test --locked -p bns-evm -p bns-indexer -p bns-server -p bns-client -- --test-threads=1
 cd src && cargo test -p cyfs-sn sn_auth -- --test-threads=1
 cd src && cargo test -p cyfs-sn sn_device_info -- --test-threads=1
-cd src && cargo test -p cyfs_gateway --test test_sn_bns_integration -- --test-threads=1
+cd src && cargo test -p web3_gateway --test test_sn_bns_integration -- --test-threads=1
 ```
 
 ### 集成回归
@@ -176,14 +176,14 @@ cd src && cargo test -p cyfs_gateway --test test_sn_bns_integration -- --test-th
 涉及 EVM 写入、indexer 同步或 DV 脚本时运行：
 
 ```bash
-cd src && cargo test -p bns-client --test e2e_anvil -- --ignored --test-threads=1
-cd src/apps/bns && scripts/dv-up.sh --fresh && scripts/dv-smoke.sh && scripts/dv-down.sh
+cd ../BNS/src && cargo test --locked -p bns-client --test e2e_anvil -- --ignored --test-threads=1
+cd ../BNS/src/apps/bns && scripts/dv-up.sh --fresh && scripts/dv-smoke.sh && scripts/dv-down.sh
 ```
 
 需要验证恢复路径时追加：
 
 ```bash
-cd src/apps/bns && scripts/dv-up.sh --resume && scripts/dv-smoke.sh && scripts/dv-down.sh
+cd ../BNS/src/apps/bns && scripts/dv-up.sh --resume && scripts/dv-smoke.sh && scripts/dv-down.sh
 ```
 
 涉及 SN seed（make_sn_config seed-v2 / sn_seed.rs / bns_dv seed）时运行：

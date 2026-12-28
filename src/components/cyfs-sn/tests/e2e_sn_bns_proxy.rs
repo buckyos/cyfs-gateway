@@ -81,8 +81,10 @@ fn hardhat_lock() -> &'static tokio::sync::Mutex<()> {
 
 fn bns_app_dir() -> PathBuf {
     // CARGO_MANIFEST_DIR = .../src/components/cyfs-sn
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../apps/bns")
+    std::env::var_os("BNS_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../BNS"))
+        .join("src/apps/bns")
         .canonicalize()
         .expect("bns hardhat project should exist")
 }

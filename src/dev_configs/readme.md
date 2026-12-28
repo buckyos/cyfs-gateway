@@ -4,6 +4,12 @@
 `sn_test` 环境把 `cyfs-sn` 放进真实 VM、真实端口和真实 BNS/Anvil 依赖里运行，
 然后支持不同 DV Test 通过统一入口复用这套环境。
 
+## BNS 依赖
+
+在 cyfs-gateway 同级目录检出 buckyos/BNS 的 main 分支，或通过 BNS_ROOT 指定其绝对路径。
+完整 VM 构建从该仓库构建 bns_dv，并只导出 HEAD 内的合约与 Hardhat 配置。
+单独更新 web3_gateway 时不重新构建 bns_dv。本机联调前在 BNS/src/apps/bns 执行 npm ci。
+
 ## 当前拓扑
 
 - group 名称：`sn_test`
@@ -225,8 +231,8 @@ uv run buckyos-devtest sn_test exec web3-gateway.start_bg --device sn
 ## 选择正确的测试入口
 
 - 快速组件回归：`cd src && cargo test -p cyfs-sn -- --test-threads=1`
-- BNS 真 EVM 集成：`cd src && cargo test -p bns-client --test e2e_anvil -- --ignored --test-threads=1`
-- BNS 本机 DV：`cd src/apps/bns && scripts/dv-up.sh --fresh && scripts/dv-smoke.sh && scripts/dv-down.sh`
+- BNS 真 EVM 集成：`cd ../BNS/src && cargo test --locked -p bns-client --test e2e_anvil -- --ignored --test-threads=1`
+- BNS 本机 DV：`cd ../BNS/src/apps/bns && scripts/dv-up.sh --fresh && scripts/dv-smoke.sh && scripts/dv-down.sh`
 - SN 本机 DV：`cd src/web3-gateway && scripts/sn-dev-up.sh --fresh && scripts/sn-dev-smoke.sh`
 - SN VM DV：按本文启动 `sn_test`，然后运行
   `src/web3-gateway/scripts/sn-dev-smoke.sh --vm ...` 或自定义 DV Test。

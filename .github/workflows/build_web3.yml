@@ -35,6 +35,17 @@ jobs:
             sudo ln -sf /usr/local/bin/musl-ranlib /usr/local/bin/x86_64-linux-musl-ranlib
         - name: install buckyos devkit
           run: pip install "buckyos-devkit @ git+https://github.com/buckyos/buckyos-devkit.git@main"
+        - name: Checkout BNS
+          uses: actions/checkout@v4
+          with:
+            repository: buckyos/BNS
+            ref: main
+            path: .work/BNS
+        - name: Build Web3 development backend
+          working-directory: .work/BNS/src
+          run: |
+            buckyos-build --app=bns
+            install -m 0755 dist/bns_dv "$GITHUB_WORKSPACE/src/web3-gateway/bns_dv"
         - name: Build
           working-directory: ./src
           run: buckyos-build --app=web3-gateway

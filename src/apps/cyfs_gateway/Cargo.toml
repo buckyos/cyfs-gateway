@@ -17,7 +17,7 @@ cyfs-gateway-modules = { path = "../../components/cyfs-gateway-modules", feature
 [dev-dependencies]
 async-compression = { version = "0.4", features = ["tokio", "gzip", "deflate", "brotli"] }
 async-trait.workspace = true
-bns-client = { path = "../../components/bns-client" }
+bns-client.workspace = true
 buckyos-kit.workspace = true
 bytes.workspace = true
 cyfs-gateway-lib = { path = "../../components/cyfs-gateway-lib" }

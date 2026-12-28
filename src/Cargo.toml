@@ -10,10 +10,6 @@ members = [
     "components/cyfs-gateway-app-lib",
     "components/cyfs-gateway-modules",
     "components/cyfs-gateway-lib",
-    "components/bns-evm",
-    "components/bns-client",
-    "components/bns-indexer",
-    "components/bns-server",
     "components/cyfs-sn",
     "components/cyfs-tun",
     "components/cyfs-dns-provider",
@@ -30,6 +26,10 @@ license = "Apache-2.0"
 version = "0.7.1"
 
 [workspace.dependencies]
+bns-client = { git = "https://github.com/buckyos/BNS.git", branch = "main" }
+bns-evm = { git = "https://github.com/buckyos/BNS.git", branch = "main" }
+bns-indexer = { git = "https://github.com/buckyos/BNS.git", branch = "main" }
+bns-server = { git = "https://github.com/buckyos/BNS.git", branch = "main" }
 # 基础异步运行时
 tokio = { version = "1.49.0", features = ["full"] }
 # JS 引擎：cyfs-process-chain 与 buckyos-js-runtime 必须用同一个 Boa 版本

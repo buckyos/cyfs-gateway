@@ -275,10 +275,13 @@ def find_bns_project_dir(current_dir: Path) -> Path | None:
     candidates = []
     if os.environ.get("BNS_PROJECT_DIR"):
         candidates.append(Path(os.environ["BNS_PROJECT_DIR"]))
+    if os.environ.get("BNS_ROOT"):
+        candidates.append(Path(os.environ["BNS_ROOT"]) / "src" / "apps" / "bns")
     candidates += [
         current_dir / "bns",
         current_dir / "apps" / "bns",
         current_dir.parent / "apps" / "bns",
+        current_dir.parent.parent.parent / "BNS" / "src" / "apps" / "bns",
         current_dir.parent / "src" / "apps" / "bns",
     ]
     for candidate in candidates:
