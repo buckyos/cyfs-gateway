@@ -1118,7 +1118,7 @@ impl AcmeItem {
             .any(|member| other.contains_host(&member.host))
     }
 
-    /// Same names, identities and challenge settings: a repeated registration.
+    /// Compare group members and challenge settings. The manager resolves identity roots.
     pub fn same_group(&self, other: &AcmeItem) -> bool {
         self.challenge_type == other.challenge_type
             && self.data == other.data
@@ -1534,7 +1534,10 @@ impl AcmeCertManager {
             if !existing.inner.acme_item.overlaps(&item) {
                 continue;
             }
-            if existing.inner.acme_item.same_group(&item) {
+            // An explicit path and the inherited default can resolve to the same root.
+            if existing.inner.identity_roots == identity_roots
+                && existing.inner.acme_item.same_group(&item)
+            {
                 return Ok(());
             }
             return Err(anyhow::anyhow!(
