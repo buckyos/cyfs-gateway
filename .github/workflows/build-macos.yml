@@ -24,7 +24,9 @@ env:
 jobs:
   build:
     name: macOS ${{ inputs.arch }}
-    runs-on: ${{ inputs.arch == 'aarch64' && 'macos-15' || 'macos-15-intel' }}
+    # Both architectures build on Apple silicon: the hosted Intel runners take about twice as long. The x86_64
+    # payload is cross-compiled, and the version step runs its cyfs_gateway under Rosetta.
+    runs-on: macos-15
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -66,6 +68,18 @@ jobs:
         mkdir -p "$STAGE_ROOT/buckyos"
         buckyos-install --app=cyfs-gateway --all --target-rootfs="$STAGE_ROOT/buckyos"
         test -n "$(find "$STAGE_ROOT/buckyos" -mindepth 1 -print -quit)"
+    - name: Check the architecture of every staged program
+      env:
+        STAGE_ROOT: ${{ runner.temp }}/staged
+        WANT: ${{ inputs.arch == 'x86_64' && 'x86_64' || 'arm64' }}
+      run: |
+        set -euo pipefail
+        find "$STAGE_ROOT/buckyos" -type f -print0 | xargs -0 file | grep 'Mach-O' > "$RUNNER_TEMP/programs.txt"
+        cat "$RUNNER_TEMP/programs.txt"
+        if grep -v "Mach-O.*$WANT" "$RUNNER_TEMP/programs.txt"; then
+          echo "::error::the programs above are not $WANT" >&2
+          exit 1
+        fi
     - name: Get staged CYFS Gateway version
       id: version
       env:
