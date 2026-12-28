@@ -11,6 +11,28 @@ fn test_composition() -> Arc<GatewayComposition> {
     Arc::new(builder.build().unwrap())
 }
 
+#[test]
+fn acme_eab_requires_an_explicit_issuer_and_a_credential_path() {
+    let parser = crate::config_loader::GatewayConfigParser::new(test_composition());
+    let issuer = "https://ca.example/directory";
+    let eab = json!({ "credential_path": "private/eab.json" });
+    let config = parser
+        .parse(json!({ "acme": { "issuer": issuer, "eab": eab } }))
+        .unwrap();
+    assert_eq!(
+        config.acme_config.unwrap().eab.unwrap().credential_path,
+        std::path::Path::new("private/eab.json")
+    );
+    assert!(parser.parse(json!({ "acme": { "eab": eab } })).is_err());
+    assert!(
+        parser
+            .parse(json!({ "acme": { "issuer": issuer, "eab": {} } }))
+            .is_err()
+    );
+    let legacy = parser.parse(json!({ "acme": { "hosts": [] } })).unwrap();
+    assert!(legacy.acme_config.unwrap().eab.is_none());
+}
+
 pub struct TempKeyStore {
     private_key: tokio::sync::Mutex<tempfile::NamedTempFile>,
     public_key: tokio::sync::Mutex<tempfile::NamedTempFile>,

@@ -919,6 +919,7 @@ pub type AcmeCertManagerRef = Arc<AcmeCertManager>;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CertManagerConfig {
+    pub eab: Option<crate::EabConfig>,
     pub account: Option<String>,
     pub acme_server: String,
     pub dns_providers: Option<HashMap<String, serde_json::Value>>,
@@ -938,6 +939,7 @@ fn default_check_interval() -> chrono::Duration {
 impl Default for CertManagerConfig {
     fn default() -> Self {
         Self {
+            eab: None,
             account: None,
             acme_server: "https://acme-v02.api.letsencrypt.org/directory".to_string(),
             dns_providers: None,
@@ -979,20 +981,9 @@ impl AcmeCertManager {
             .insert(name.into(), factory);
     }
 
-    pub async fn create(config: CertManagerConfig) -> Result<AcmeCertManagerRef> {
-        info!("create cert manager, config: {:?}", config);
-
-        if !Path::new(config.keystore_path.as_str()).exists() {
-            tokio::fs::create_dir_all(config.keystore_path.as_str())
-                .await
-                .map_err(|e| {
-                    error!("Failed to create keystore path: {}", e);
-                    e
-                })?;
-        }
-
+    async fn legacy_account(config: &CertManagerConfig) -> AcmeAccount {
         let account_path = buckyos_kit::path_join(&config.keystore_path, "acme_account.json");
-        let account = match AcmeAccount::from_file(&*account_path).await {
+        match AcmeAccount::from_file(&*account_path).await {
             Ok(account) => {
                 info!(
                     "Loading ACME account from {}",
@@ -1032,9 +1023,33 @@ impl AcmeCertManager {
                 }
                 account
             }
-        };
+        }
+    }
 
-        let acme_client = AcmeClient::new(account, config.acme_server.clone()).await?;
+    pub async fn create(config: CertManagerConfig) -> Result<AcmeCertManagerRef> {
+        info!("create cert manager, config: {:?}", config);
+
+        if !Path::new(config.keystore_path.as_str()).exists() {
+            tokio::fs::create_dir_all(config.keystore_path.as_str())
+                .await
+                .map_err(|e| {
+                    error!("Failed to create keystore path: {}", e);
+                    e
+                })?;
+        }
+
+        let acme_client = if let Some(eab) = &config.eab {
+            let (account, registration) = crate::eab::EabRegistration::open(
+                eab,
+                &config.acme_server,
+                Path::new(&config.keystore_path),
+                config.account.as_deref(),
+            )?;
+            AcmeClient::with_registration(account, config.acme_server.clone(), Some(registration))?
+        } else {
+            let account = Self::legacy_account(&config).await;
+            AcmeClient::new(account, config.acme_server.clone()).await?
+        };
 
         let mut dns_providers = HashMap::<String, DnsProviderRef>::new();
         let mut dns_provider_factories = HashMap::<String, DnsProviderFactoryRef>::new();
