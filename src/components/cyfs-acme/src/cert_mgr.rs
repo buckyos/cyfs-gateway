@@ -5,8 +5,8 @@ use crate::default_challenge_responder::DefaultChallengeResponder;
 use crate::{Challenge, ChallengeData, ChallengeType};
 use anyhow::{Context, Result};
 use cyfs_identity_cert::{
-    CertManager, InstalledCertificate, certificate_manager, certificate_summary,
-    install_acme_certificate, installed_certificate, reissue_requested,
+    CertManager, InstalledCertificate, acme_downloaded_at, certificate_manager, certificate_summary,
+    install_downloaded_acme_certificate, installed_certificate, reissue_requested,
     validate_identity_certificate,
 };
 use log::*;
@@ -89,6 +89,8 @@ const PENDING_GROUP_CERTIFICATE_FILE: &str = "pending_group_certificate.json";
 struct IssuedCertificate {
     #[serde(default)]
     group_domains: Vec<String>,
+    #[serde(default)]
+    downloaded_at: Option<chrono::DateTime<chrono::Utc>>,
     domains: Vec<String>,
     fullchain: Vec<u8>,
     private_key: Vec<u8>,
@@ -292,7 +294,12 @@ impl CertStub {
             .unwrap_or(lifetime / 3)
     }
 
-    fn cert_info(&self, cert_data: &[u8], key_data: &[u8]) -> Result<CertInfo> {
+    fn cert_info(
+        &self,
+        cert_data: &[u8],
+        key_data: &[u8],
+        downloaded_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<CertInfo> {
         let key = Self::create_certified_key(cert_data, key_data)?;
         let leaf = key
             .cert
@@ -301,10 +308,20 @@ impl CertStub {
         let validity = certificate_summary(leaf)?;
         let lifetime =
             chrono::Duration::seconds(validity.not_after as i64 - validity.not_before as i64);
+        let expires = chrono::DateTime::from_timestamp(validity.not_after as i64, 0)
+            .ok_or_else(|| anyhow::anyhow!("Invalid certificate expiry"))?;
+        let mut renew_before = Self::renewal_period(self.inner.renew_before_expiry, lifetime);
+        // A backdated notBefore can put a newly issued certificate inside the
+        // configured window. Anchor the fallback once, never to the current check.
+        if let Some(downloaded_at) = downloaded_at {
+            let remaining = expires - downloaded_at;
+            if remaining > chrono::Duration::zero() && renew_before >= remaining {
+                renew_before = remaining / 3;
+            }
+        }
         Ok(CertInfo {
-            expires: chrono::DateTime::from_timestamp(validity.not_after as i64, 0)
-                .ok_or_else(|| anyhow::anyhow!("Invalid certificate expiry"))?,
-            renew_before: Self::renewal_period(self.inner.renew_before_expiry, lifetime),
+            expires,
+            renew_before,
             key: Arc::new(key),
         })
     }
@@ -619,7 +636,9 @@ impl CertStub {
             );
             return Ok(None);
         }
-        let info = match self.cert_info(&cert_data, &key_data) {
+        let downloaded_at =
+            acme_downloaded_at(&cert_match.path.with_file_name("server.meta.json"), leaf);
+        let info = match self.cert_info(&cert_data, &key_data, downloaded_at) {
             Ok(info) => info,
             Err(e) => {
                 debug!(
@@ -695,8 +714,8 @@ impl CertStub {
                 .iter()
                 .all(|domain| certificate.domains.contains(domain))
             && self
-                .validate_pending_group_certificate(&certificate)
-                .is_ok()
+                .validate_group_certificate(&certificate)
+                .is_ok_and(|info| !Self::cert_needs_renewal(&info))
         {
             return Ok(Some(certificate));
         }
@@ -708,7 +727,7 @@ impl CertStub {
         Ok(None)
     }
 
-    fn validate_pending_group_certificate(&self, certificate: &IssuedCertificate) -> Result<()> {
+    fn validate_group_certificate(&self, certificate: &IssuedCertificate) -> Result<CertInfo> {
         let leaf = X509::from_pem(&certificate.fullchain)?;
         let private_key = PKey::private_key_from_pem(&certificate.private_key)?;
         for member in self.inner.acme_item.members() {
@@ -723,12 +742,11 @@ impl CertStub {
                 &private_key,
             )?;
         }
-        let info = self.cert_info(&certificate.fullchain, &certificate.private_key)?;
-        anyhow::ensure!(
-            !Self::cert_needs_renewal(&info),
-            "pending certificate needs renewal"
-        );
-        Ok(())
+        self.cert_info(
+            &certificate.fullchain,
+            &certificate.private_key,
+            certificate.downloaded_at,
+        )
     }
 
     fn save_pending_group_certificate(
@@ -765,6 +783,7 @@ impl CertStub {
             let (fullchain, private_key) = order.start().await?;
             *issued_cert = Some(IssuedCertificate {
                 group_domains: self.certificate_domains(),
+                downloaded_at: Some(chrono::Utc::now()),
                 domains,
                 fullchain,
                 private_key,
@@ -798,30 +817,46 @@ impl CertStub {
             }
             return Ok(false);
         }
-        if let Some(path) = &pending_path
+        let info = if let Some(path) = &pending_path
             && !path.try_exists()?
         {
-            self.validate_pending_group_certificate(certificate)?;
+            let info = self.validate_group_certificate(certificate)?;
             self.save_pending_group_certificate(path, certificate)
                 .with_context(|| {
                     format!("persist pending group certificate at {}", path.display())
                 })?;
-        }
-        let info = self.cert_info(&certificate.fullchain, &certificate.private_key)?;
+            info
+        } else {
+            self.cert_info(
+                &certificate.fullchain,
+                &certificate.private_key,
+                certificate.downloaded_at,
+            )?
+        };
 
+        let mut installed_dirs = std::collections::HashSet::new();
         for member in self.inner.acme_item.members() {
             if !domains.contains(&normalize_domain(&member.host)) || self.is_member_manual(member) {
                 continue;
             }
-            let identity = self.identity_for(member).to_string();
-            install_acme_certificate(
+            let identity = self.identity_for(member);
+            let dir = self
+                .inner
+                .identity_roots
+                .dir_name(identity)
+                .map_err(|e| anyhow::anyhow!("calculate identity directory failed: {}", e))?;
+            if !installed_dirs.insert(dir) {
+                continue;
+            }
+            install_downloaded_acme_certificate(
                 &self.inner.identity_roots,
-                &identity,
+                identity,
                 &member.host,
                 &self.inner.work_dir,
                 &certificate.fullchain,
                 &certificate.private_key,
                 info.renew_before,
+                certificate.downloaded_at,
             )?;
 
             info!(
@@ -837,7 +872,10 @@ impl CertStub {
             warn!("remove {} failed: {}", path.display(), error);
         }
 
-        Ok(self.refresh_cert()? == CertCheck::Current)
+        // A successful installation ends this check even if the renewal
+        // threshold was crossed during installation. Never immediately reorder.
+        self.refresh_cert()?;
+        Ok(true)
     }
 
     async fn start_order(&self) -> Result<()> {
@@ -1608,7 +1646,7 @@ impl AcmeCertManager {
     pub(crate) async fn respond_challenge<'a>(
         &self,
         challenges: &'a [Challenge],
-    ) -> anyhow::Result<&'a Challenge> {
+    ) -> anyhow::Result<(&'a Challenge, Option<DnsProviderRef>)> {
         for challenge in challenges {
             let Some(cert_stub) = self.get_cert_stub_by_member(&challenge.domain) else {
                 continue;
@@ -1619,7 +1657,7 @@ impl AcmeCertManager {
                     if cert_stub.inner.acme_item.challenge_type == ChallengeType::TlsAlpn01 {
                         let mut challenge_certs = self.challenge_certs.lock().unwrap();
                         challenge_certs.insert(challenge.domain.clone(), cert.clone());
-                        return Ok(challenge);
+                        return Ok((challenge, None));
                     } else {
                         continue;
                     }
@@ -1629,14 +1667,15 @@ impl AcmeCertManager {
                     ref key_hash,
                 } => {
                     if cert_stub.inner.acme_item.challenge_type == ChallengeType::Dns01 {
-                        self.call_dns_provider(
-                            &cert_stub,
-                            &challenge.domain,
-                            key_hash.as_str(),
-                            "add_challenge",
-                        )
-                        .await?;
-                        return Ok(challenge);
+                        let provider = self.get_dns_provider_for_cert(&cert_stub)?;
+                        provider
+                            .call(
+                                "add_challenge".to_string(),
+                                dns_challenge_name(&challenge.domain),
+                                key_hash.clone(),
+                            )
+                            .await?;
+                        return Ok((challenge, Some(provider)));
                     } else {
                         continue;
                     }
@@ -1648,7 +1687,7 @@ impl AcmeCertManager {
                     if cert_stub.inner.acme_item.challenge_type == ChallengeType::Http01 {
                         let mut http_challenges = self.http_challenges.lock().unwrap();
                         http_challenges.insert(token.clone(), key_auth.clone());
-                        return Ok(challenge);
+                        return Ok((challenge, None));
                     } else {
                         continue;
                     }
@@ -1663,31 +1702,14 @@ impl AcmeCertManager {
         http_challenges.get(token).cloned()
     }
 
-    pub(crate) fn revert_challenge(self: &Arc<Self>, challenge: &Challenge) {
+    pub(crate) fn revert_challenge(&self, challenge: &Challenge) {
         match challenge.data {
             ChallengeData::TlsAlpn01 { cert: _ } => {
                 let mut challenge_certs = self.challenge_certs.lock().unwrap();
                 challenge_certs.remove(&challenge.domain);
             }
-            ChallengeData::Dns01 {
-                token: _,
-                ref key_hash,
-            } => {
-                let Some(cert_stub) = self.get_cert_stub_by_member(&challenge.domain) else {
-                    return;
-                };
-                let key_hash = key_hash.to_string();
-                let domain = challenge.domain.clone();
-                let this = self.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = this
-                        .call_dns_provider(&cert_stub, &domain, key_hash.as_str(), "del_challenge")
-                        .await
-                    {
-                        error!("revert challenge failed: {}", e);
-                    }
-                });
-            }
+            // DNS cleanup belongs to the responder, which outlives this manager.
+            ChallengeData::Dns01 { .. } => {}
             ChallengeData::Http01 {
                 ref token,
                 key_auth: _,
@@ -1728,64 +1750,34 @@ impl AcmeCertManager {
             })
     }
 
-    pub(crate) async fn wait_challenge_propagation(&self, challenge: &Challenge) -> Result<()> {
-        let ChallengeData::Dns01 { key_hash, .. } = &challenge.data else {
-            return Ok(());
-        };
-        let Some(cert_stub) = self.get_cert_stub_by_member(&challenge.domain) else {
-            return Ok(());
-        };
-        let Some(provider) = cert_stub
+    // Propagation can take minutes. Keep only the factory and its configuration
+    // across that wait so a reload can cancel the old manager immediately.
+    pub(crate) fn dns_propagation(
+        &self,
+        host: &str,
+    ) -> Option<(DnsProviderFactoryRef, Option<Value>)> {
+        let stub = self.get_cert_stub_by_member(host)?;
+        let provider = stub
             .inner
             .acme_item
             .data
-            .clone()
-            .and_then(|data| serde_json::from_value::<DnsProviderInfo>(data).ok())
-        else {
-            return Ok(());
-        };
+            .as_ref()?
+            .get("dns_provider")?
+            .as_str()?;
         let factory = self
             .dns_provider_factories
             .read()
             .unwrap()
-            .get(&provider.dns_provider)
-            .cloned();
-        let Some(factory) = factory else {
-            return Ok(());
-        };
-
-        let domain = dns_challenge_name(&challenge.domain);
-        match self
+            .get(provider)?
+            .clone();
+        let params = self
             .config
             .dns_providers
             .as_ref()
-            .and_then(|configs| configs.get(&provider.dns_provider))
-        {
-            Some(params) if !params.is_null() => {
-                factory
-                    .wait_configured_propagation(&domain, key_hash, params)
-                    .await
-            }
-            _ => factory.wait_propagation(&domain, key_hash).await,
-        }
-    }
-
-    async fn call_dns_provider(
-        &self,
-        cert_stub: &CertStub,
-        challenge_domain: &str,
-        key_hash: &str,
-        op: &str,
-    ) -> Result<()> {
-        let provider = self.get_dns_provider_for_cert(cert_stub)?;
-
-        provider
-            .call(
-                op.to_string(),
-                dns_challenge_name(challenge_domain),
-                key_hash.to_string(),
-            )
-            .await
+            .and_then(|configs| configs.get(provider))
+            .filter(|params| !params.is_null())
+            .cloned();
+        Some((factory, params))
     }
 
     /// Orders the certificate of a host again now; false when it is not managed here.
@@ -1846,7 +1838,7 @@ fn wildcard_covers(host: &str, pattern: &str) -> bool {
 }
 
 /// `<domain>` and `*.<domain>` share one challenge name.
-fn dns_challenge_name(domain: &str) -> String {
+pub(crate) fn dns_challenge_name(domain: &str) -> String {
     format!(
         "_acme-challenge.{}",
         domain.strip_prefix("*.").unwrap_or(domain)

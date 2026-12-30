@@ -697,10 +697,13 @@ TLS 握手拿到同一张证书。组内 `challenge_type`、`dns_provider`、扁
 `*.<domain>` 的 DNS-01 授权落在同一个 `_acme-challenge.<domain>`，provider 必须按值增删，不能
 用一条 TXT 覆盖另一条。每个 host 独立检查其证书是否可用、是否需要续期。已有有效证书的 host 可继续使用，
 直到任一 ACME 成员需要签发或续期，再为全部 ACME 成员合并下单。持有 `manual` 证书的成员保持独立。
-不同条目（组或单域名）出现相同 host 视为配置错误。
+同组多个 host 可共用身份目录，证书的 SAN 必须覆盖每个实际使用它的 host。
+同组内重复列出同一 host，或同一 host 出现在不同的证书配置里，均视为配置错误。重复注册完全相同的配置只生效一次。
 
 `check_interval` 和 `renew_before_expiry` 的单位是秒，默认 12 小时、证书有效期（notAfter − notBefore）的三分之一。
-`renew_before_expiry` 不短于证书有效期时按默认处理。续期失败后从 30 秒开始加倍重试：现有证书剩余超过一天时最长
+`renew_before_expiry` 不短于证书有效期时按默认处理。若首次下载新证书时已经进入续期窗口，
+则改用下载时剩余有效期的三分之一作为续期窗口。重启或重载配置后仍以首次下载时间为准。
+续期失败后从 30 秒开始加倍重试，现有证书剩余超过一天时最长
 1 小时，否则最长 10 分钟；服务器返回的 `Retry-After` 更长时以它为准。
 
 `dns_providers` 的 key 是 DNS-01 provider 名，value 是它的参数。`sn-dns` 两个应用都有，`dns-api` 只有 `cyfs_gateway` 安装：

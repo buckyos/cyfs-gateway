@@ -19,10 +19,12 @@ pub(crate) struct MockAcmeState {
     pub orders: AtomicUsize,
     pub fail_orders: AtomicBool,
     pub refuse_orders: AtomicBool,
-    /// Orders need one dns-01 authorization, validated through `validation_gate`.
+    /// One dns-01 authorization per identifier, validated through `validation_gate`.
     pub dns_challenges: AtomicBool,
     /// Finalizing answers `processing`; the order turns valid when asked for.
     pub issue_later: AtomicBool,
+    /// Test a 24 h certificate with a 1 h allowance for clock skew.
+    pub backdated_day: AtomicBool,
     validations: AtomicUsize,
     identifiers: Mutex<HashMap<String, String>>,
     validated: Mutex<HashSet<String>>,
@@ -219,11 +221,12 @@ async fn serve(
             let csr = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .decode(payload["csr"].as_str().unwrap())
                 .unwrap();
+            let cert = sign_csr(&csr, state.backdated_day.load(Ordering::SeqCst));
             state
                 .certificates
                 .lock()
                 .unwrap()
-                .insert(id.to_string(), sign_csr(&csr));
+                .insert(id.to_string(), cert);
             if state.issue_later.load(Ordering::SeqCst) {
                 json!({"status": "processing"}).to_string().into_bytes()
             } else {
@@ -264,7 +267,7 @@ async fn serve(
     stream.get_mut().write_all(&body).await.unwrap();
 }
 
-fn sign_csr(csr: &[u8]) -> Vec<u8> {
+fn sign_csr(csr: &[u8], backdated_day: bool) -> Vec<u8> {
     let csr = X509Req::from_der(csr).unwrap();
     let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
     let mut cert = X509::builder().unwrap();
@@ -272,10 +275,17 @@ fn sign_csr(csr: &[u8]) -> Vec<u8> {
     cert.set_subject_name(csr.subject_name()).unwrap();
     cert.set_issuer_name(csr.subject_name()).unwrap();
     cert.set_pubkey(&csr.public_key().unwrap()).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(90).unwrap())
-        .unwrap();
+    let (start, end) = if backdated_day {
+        let now = chrono::Utc::now().timestamp();
+        (
+            Asn1Time::from_unix(now - 3600),
+            Asn1Time::from_unix(now + 86_400),
+        )
+    } else {
+        (Asn1Time::days_from_now(0), Asn1Time::days_from_now(90))
+    };
+    cert.set_not_before(&start.unwrap()).unwrap();
+    cert.set_not_after(&end.unwrap()).unwrap();
     for extension in csr.extensions().unwrap() {
         cert.append_extension(extension).unwrap();
     }
