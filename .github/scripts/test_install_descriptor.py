@@ -12,6 +12,24 @@ spec.loader.exec_module(module)
 
 
 class DescriptorTests(unittest.TestCase):
+    def test_windows_requires_toolset_redistributable_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project.yaml'
+            project.write_text('apps: {cyfs-gateway: {modules: {}}}')
+            command = [sys.executable, str(Path(__file__).with_name('write-install-descriptor.py')),
+                       '--root', tmp, '--project', str(project), '--component', 'cyfs-gateway',
+                       '--version', '0.7.1+build261229']
+            for args in ([], ['--vc-redist-min-version', '14.52'],
+                         ['--vc-redist-min-version', '14.52.65536.0'], ['--vc-redist-min-version', 'v14.52.37025.0']):
+                result = subprocess.run(command + ['--platform', 'amd64-windows'] + args, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('--vc-redist-min-version', result.stderr)
+            for platform in ('amd64-windows', 'arm64-windows'):
+                subprocess.run(command + ['--platform', platform, '--vc-redist-min-version', '14.52.37025.0'], check=True)
+                descriptor = json.loads((root / '.install-cyfs-gateway.json').read_text())
+                self.assertEqual(descriptor['vc_redist_min_version'], '14.52.37025.0')
+
     def test_adds_one_file_without_moving_existing_payload(self):
         for component in ('buckyos','cyfs-gateway'):
             with self.subTest(component=component),tempfile.TemporaryDirectory() as tmp:
@@ -33,6 +51,7 @@ class DescriptorTests(unittest.TestCase):
                 self.assertEqual(descriptor['component'],component)
                 self.assertEqual(descriptor['modules'],{'service':'bin/service/'})
                 self.assertEqual(descriptor['platform'],'arm64-linux')
+                self.assertNotIn('vc_redist_min_version', descriptor)
                 self.assertEqual({p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}-set(before),{'.install-'+component+'.json'})
 
     def test_unsafe_and_missing_paths_are_rejected(self):

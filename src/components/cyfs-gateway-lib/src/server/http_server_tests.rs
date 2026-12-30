@@ -2565,10 +2565,15 @@ async fn test_forward_to_silent_upstream_hits_response_timeout() {
 
     let started = std::time::Instant::now();
     let err = server
-        .serve_request(simple_get_request("/slow"), StreamInfo::default())
+        .serve_request(
+            simple_get_request("/api/user/sso_callback?nonce=123456&redirect_url=private"),
+            StreamInfo::default(),
+        )
         .await
         .expect_err("a silent upstream must not produce a response");
     let elapsed = started.elapsed();
+    assert!(err.msg().contains("/api/user/sso_callback?<redacted>"));
+    assert!(!err.msg().contains("123456") && !err.msg().contains("private"));
 
     assert_eq!(
         err.code(),

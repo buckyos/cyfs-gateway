@@ -737,7 +737,7 @@ impl ProcessChainHttpServer {
                 server_err!(
                     ServerErrorCode::InvalidConfig,
                     "Missing SNI host for upstream: {}",
-                    request_url
+                    loggable_url(request_url.as_str())
                 )
             })
     }
@@ -1239,12 +1239,13 @@ impl ProcessChainHttpServer {
             server_err!(
                 ServerErrorCode::InvalidConfig,
                 "Failed to parse request upstream url {}: {}",
-                raw_url,
+                loggable_url(&raw_url),
                 e
             )
         })?;
         let upstream_origin_uri = Self::origin_form_uri(request_url.as_str());
-        debug!("handle_upstream url: {}", request_url);
+        let request_label = loggable_url(request_url.as_str());
+        debug!("handle_upstream url: {}", request_label);
         // Per §6.7 we report the outcome of every business attempt to
         // tunnel_mgr against the *candidate* URL (target_url), not the
         // joined request_url with the user's path. Otherwise every
@@ -1259,14 +1260,14 @@ impl ProcessChainHttpServer {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "Missing upstream host in url: {}",
-                        request_url
+                        request_label
                     )
                 })?;
                 let connect_port = request_url.port_or_known_default().ok_or_else(|| {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "Missing upstream port in url: {}",
-                        request_url
+                        request_label
                     )
                 })?;
 
@@ -1385,7 +1386,7 @@ impl ProcessChainHttpServer {
                 let resp = Self::send_upstream_request(
                     &mut sender,
                     upstream_req,
-                    request_url.as_str(),
+                    &request_label,
                     self.timeouts.response,
                     self.timeouts.request_body_idle,
                     client_upgrade,
@@ -1410,14 +1411,14 @@ impl ProcessChainHttpServer {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "Missing upstream host in url: {}",
-                        request_url
+                        request_label
                     )
                 })?;
                 let connect_port = request_url.port_or_known_default().ok_or_else(|| {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "Missing upstream port in url: {}",
-                        request_url
+                        request_label
                     )
                 })?;
 
