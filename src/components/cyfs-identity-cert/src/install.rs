@@ -78,18 +78,56 @@ pub fn install_acme_certificate(
     key_pem: &[u8],
     renew_before_expiry: chrono::Duration,
 ) -> Result<()> {
+    install_downloaded_acme_certificate(
+        roots,
+        identity,
+        domain,
+        work_dir,
+        fullchain_pem,
+        key_pem,
+        renew_before_expiry,
+        None,
+    )
+}
+
+/// Keep the original download time even when a staged installation resumes later.
+pub fn install_downloaded_acme_certificate(
+    roots: &IdentityRoots,
+    identity: &str,
+    domain: &str,
+    work_dir: &Path,
+    fullchain_pem: &[u8],
+    key_pem: &[u8],
+    renew_before_expiry: chrono::Duration,
+    downloaded_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
     std::fs::create_dir_all(work_dir).map_err(|e| {
         anyhow::anyhow!("create acme work dir {} failed: {}", work_dir.display(), e)
     })?;
-    let renewal = serde_json::json!({
+    let mut renewal = serde_json::json!({
         "manager": CertManager::Acme,
         "renew_before": format!("PT{}S", renew_before_expiry.num_seconds()),
         "last_renewed_at": chrono::Utc::now().to_rfc3339(),
         "state_ref": work_dir.to_string_lossy()
     });
+    if let Some(downloaded_at) = downloaded_at {
+        renewal["downloaded_at"] = serde_json::json!(downloaded_at);
+    }
     let prepared =
         prepare_identity_certificate(roots, identity, domain, fullchain_pem, key_pem, renewal)?;
     install_prepared(&[prepared])
+}
+
+/// Ignore metadata from a different generation if files were replaced separately.
+pub fn acme_downloaded_at(metadata: &Path, leaf: &X509) -> Option<chrono::DateTime<chrono::Utc>> {
+    let meta: X509Metadata = serde_json::from_slice(&std::fs::read(metadata).ok()?).ok()?;
+    let renewal = meta.renewal?;
+    if manager_of(&renewal) != Some(CertManager::Acme)
+        || meta.certificate?.fingerprint_sha256? != cert_fingerprint_sha256(leaf).ok()?
+    {
+        return None;
+    }
+    serde_json::from_value(renewal.get("downloaded_at")?.clone()).ok()
 }
 
 /// The certificate installed for exactly `host` (no wildcard fallback).
@@ -195,18 +233,27 @@ pub fn validate_identity_certificate(
     }
 
     let dns_names = cert_dns_names(cert);
-    let expected_dns = roots
-        .did_web_dns_san(identity)
-        .unwrap_or_else(|_| domain.to_string());
-    if !dns_names
-        .iter()
-        .any(|dns_name| dns_san_matches(dns_name, &expected_dns))
-    {
-        return Err(anyhow::anyhow!(
-            "certificate DNS SAN does not cover identity host: expected {}, got {:?}",
-            expected_dns,
+    // A shared identity can already hold a certificate for just one of its hosts.
+    let covers = |host: &str| {
+        dns_names
+            .iter()
+            .any(|name| dns_san_matches(name, host.trim_end_matches('.')))
+    };
+    let identity_dns = roots.did_web_dns_san(identity).ok();
+    let expected_dns = identity_dns.as_deref().unwrap_or(domain);
+    anyhow::ensure!(
+        covers(expected_dns),
+        "certificate DNS SAN does not cover identity host: expected {}, got {:?}",
+        expected_dns,
+        dns_names
+    );
+    if identity != domain && expected_dns != domain {
+        anyhow::ensure!(
+            covers(domain),
+            "certificate DNS SAN does not cover configured host: expected {}, got {:?}",
+            domain,
             dns_names
-        ));
+        );
     }
 
     Ok(())

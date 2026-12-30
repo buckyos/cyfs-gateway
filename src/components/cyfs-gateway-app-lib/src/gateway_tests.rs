@@ -1736,3 +1736,65 @@ async fn test_build_servers_skips_dir_server_with_missing_root() {
     assert!(server_manager.get_server("site-ok").is_some());
     assert!(server_manager.get_server("site-missing").is_none());
 }
+
+fn acme_config(hosts: Value) -> AcmeConfig {
+    serde_json::from_value(json!({ "hosts": hosts })).unwrap()
+}
+
+#[test]
+fn acme_group_entries_become_one_item() {
+    let items = build_acme_items(&acme_config(json!([
+        {
+            "host": "*.home.example.com",
+            "group": "home.example.com",
+            "challenge_type": "dns-01",
+            "dns_provider": "sn-dns"
+        },
+        {
+            "host": "home.example.com",
+            "group": "home.example.com",
+            "challenge_type": "dns-01",
+            "dns_provider": "sn-dns"
+        }
+    ])))
+    .unwrap();
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].primary().host, "home.example.com");
+    assert_eq!(
+        items[0].domains(),
+        vec![
+            "home.example.com".to_string(),
+            "*.home.example.com".to_string()
+        ]
+    );
+}
+
+#[test]
+fn acme_group_entries_must_share_challenge_settings() {
+    let result = build_acme_items(&acme_config(json!([
+        {
+            "host": "home.example.com",
+            "group": "home.example.com",
+            "challenge_type": "dns-01",
+            "dns_provider": "sn-dns"
+        },
+        {
+            "host": "*.home.example.com",
+            "group": "home.example.com",
+            "challenge_type": "http-01"
+        }
+    ])));
+    assert!(result.is_err());
+}
+
+#[test]
+fn acme_host_rejects_bare_wildcards() {
+    for host in ["*", "*.", "*..", "api.*.example.com"] {
+        let result = build_acme_items(&acme_config(json!([{ "host": host }])));
+        assert!(result.is_err(), "{host}");
+    }
+    for host in ["*.lan", "*.internal", "*.localhost"] {
+        assert!(build_acme_items(&acme_config(json!([{ "host": host }]))).is_ok());
+    }
+}

@@ -633,6 +633,23 @@ fn test_inner_dns_record_manager_caa_records() {
     assert!(manager.get_record("web3.buckyos.ai", "CAA").is_none());
 }
 
+#[test]
+fn test_inner_dns_record_manager_removes_one_txt_value() {
+    let manager = InnerDnsRecordManager::new();
+    let name = "_acme-challenge.home.example.com";
+    manager.add_record(name, "TXT", "apex").unwrap();
+    manager.add_record(name, "TXT", "wildcard").unwrap();
+
+    manager.remove_record_value(name, "TXT", "apex");
+    assert_eq!(
+        manager.get_record(name, "TXT").unwrap().txt,
+        vec!["wildcard".to_string()]
+    );
+
+    manager.remove_record_value(name, "TXT", "wildcard");
+    assert!(manager.get_record(name, "TXT").is_none());
+}
+
 #[tokio::test]
 async fn test_process_chain_dns_server_local_dns() {
     let local_dns_content = r#"

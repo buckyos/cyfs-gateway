@@ -311,6 +311,51 @@ impl InnerDnsRecordManager {
         }
     }
 
+    /// Removes one value, keeping the other records of the same name: `example.com`
+    /// and `*.example.com` share the `_acme-challenge` TXT name.
+    pub fn remove_record_value(
+        &self,
+        name: impl Into<String>,
+        record_type: impl Into<String>,
+        value: &str,
+    ) {
+        let name = name.into();
+        let record_type = record_type.into();
+        let mut records = self.records.write().unwrap();
+        let Some(record) = records.get_mut(name.as_str()) else {
+            return;
+        };
+        let Some(info) = record.get_mut(record_type.as_str()) else {
+            return;
+        };
+        match record_type.as_str() {
+            "A" | "AAAA" => {
+                if let Ok(ip) = IpAddr::from_str(value) {
+                    info.address.retain(|address| *address != ip);
+                }
+            }
+            "TXT" => info.txt.retain(|txt| txt != value),
+            "CAA" => info.caa.retain(|caa| caa != value),
+            "CNAME" => {
+                if info.cname.as_deref() == Some(value) {
+                    info.cname = None;
+                }
+            }
+            _ => {}
+        }
+        let empty = info.address.is_empty()
+            && info.cname.is_none()
+            && info.txt.is_empty()
+            && info.caa.is_empty()
+            && info.ptr_records.is_empty();
+        if empty {
+            record.remove(record_type.as_str());
+        }
+        if record.is_empty() {
+            records.remove(name.as_str());
+        }
+    }
+
     pub fn get_record(
         &self,
         name: impl Into<String>,

@@ -39,6 +39,8 @@ acme_account.json
 src/web3-gateway/bns_dv
 src/deno.lock
 **/*.exe
+.opencode/package-lock.json
+.vscode/launch.json
 
 # Older checkouts can retain local signer files, chain state and build outputs
 # after the BNS project and its nested .gitignore have moved to buckyos/BNS.
