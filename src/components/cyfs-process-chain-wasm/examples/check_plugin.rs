@@ -1,13 +1,15 @@
 //! Validate a third-party Core Wasm plugin with the real host, without Gateway.
 //! cargo run -p cyfs-process-chain-wasm --example check_plugin -- plugin.wasm cases.json
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
 use cyfs_process_chain::{FunctionResult, FunctionValue as V, OrderedStringMap};
-use cyfs_process_chain_wasm::{ABI, MAX_MODULE_BYTES, WasmModule, WasmRuntime};
+use cyfs_process_chain_wasm::{ABI, MAX_MODULE_BYTES, WasmLimits, WasmModule, WasmRuntime};
 use serde::Deserialize;
 use serde_json::Value;
+use wasmparser::{ExternalKind, Parser, Payload};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,16 +61,59 @@ async fn check(module: &WasmModule, case: Case) -> Result<(), String> {
     Ok(())
 }
 
-async fn run(wasm: &Path, cases: &Path) -> Result<(), Box<dyn std::error::Error>> {
+// The original SDK checker intentionally accepts partial suites. A distribution
+// must exercise every business export, including helpers exposed by accident.
+fn package_exports(bytes: &[u8], cases: &[Case]) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut exports = BTreeSet::new();
+    let mut initial_bytes = 0;
+    for section in Parser::new(0).parse_all(bytes) {
+        match section? {
+            Payload::ExportSection(items) => {
+                for item in items {
+                    let export = item?;
+                    if export.kind == ExternalKind::Func && export.name != "pc_alloc" {
+                        exports.insert(export.name);
+                    }
+                }
+            }
+            Payload::MemorySection(items) => {
+                for item in items {
+                    initial_bytes = item?.initial * 65536;
+                }
+            }
+            _ => {}
+        }
+    }
+    let covered: BTreeSet<_> = cases
+        .iter()
+        .filter(|c| matches!(c.expect, Expected::Ok(_)))
+        .map(|c| c.export.as_str())
+        .collect();
+    if exports != covered {
+        return Err(
+            format!("Wasm exports {exports:?} differ from successful cases {covered:?}").into(),
+        );
+    }
+    Ok(initial_bytes)
+}
+
+async fn run(
+    wasm: &Path,
+    cases: &Path,
+    limits: Option<WasmLimits>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
     File::open(wasm)?
         .take(MAX_MODULE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     let runtime = WasmRuntime::new(1)?;
-    let module = runtime.load(&bytes, Default::default())?;
+    let module = runtime.load(&bytes, limits.unwrap_or_default())?;
     let cases: Vec<Case> = serde_json::from_reader(File::open(cases)?)?;
     if cases.is_empty() {
         return Err("provide at least one export test".into());
+    }
+    if limits.is_some() {
+        println!("initial memory: {} bytes", package_exports(&bytes, &cases)?);
     }
     let count = cases.len();
     for (i, case) in cases.into_iter().enumerate() {
@@ -84,15 +129,51 @@ async fn run(wasm: &Path, cases: &Path) -> Result<(), Box<dyn std::error::Error>
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let [wasm, cases] = args.as_slice() else {
-        return Err("usage: check_plugin <module.wasm> <cases.json>".into());
+    let (wasm, cases, limits) = match args.as_slice() {
+        [wasm, cases] => (wasm, cases, None),
+        [wasm, cases, flag, limits] if flag == "--package-limits" => (
+            wasm,
+            cases,
+            Some(serde_json::from_str(
+                limits.to_str().ok_or("invalid limits")?,
+            )?),
+        ),
+        _ => {
+            return Err(
+                "usage: check_plugin <module.wasm> <cases.json> [--package-limits <json>]".into(),
+            );
+        }
     };
-    run(Path::new(wasm), Path::new(cases)).await
+    run(Path::new(wasm), Path::new(cases), limits).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_requires_success_for_every_export_except_allocator() {
+        let bytes = wat::parse_str(
+            r#"(module (memory (export "memory") 2)
+            (func (export "pc_alloc")) (func (export "a")) (func (export "b")))"#,
+        )
+        .unwrap();
+        let mut cases = vec![
+            Case {
+                export: "a".into(),
+                args: vec![],
+                expect: Expected::Ok(false.into()),
+            },
+            Case {
+                export: "b".into(),
+                args: vec![],
+                expect: Expected::Err("x".into()),
+            },
+        ];
+        assert!(package_exports(&bytes, &cases).is_err());
+        cases[1].expect = Expected::Ok(Value::Null);
+        assert_eq!(package_exports(&bytes, &cases).unwrap(), 131072);
+    }
 
     #[tokio::test]
     async fn checker_distinguishes_values_business_errors_and_host_failures() {

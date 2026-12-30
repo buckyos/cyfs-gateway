@@ -81,6 +81,12 @@ fn worker_timeout() -> FunctionError {
     FunctionError::new(Kind::WorkerTimeout, "Wasm worker timed out")
 }
 
+fn worker_runtime() -> Result<tokio::runtime::Handle, FunctionError> {
+    tokio::runtime::Handle::try_current().map_err(|_| {
+        FunctionError::new(Kind::WorkerFailure, "Wasm worker execution requires Tokio")
+    })
+}
+
 fn guest_error(name: &str, error: wasmi::Error) -> FunctionError {
     let kind = match error.as_trap_code() {
         Some(wasmi::TrapCode::OutOfFuel) => Kind::FuelExhausted,
@@ -98,6 +104,9 @@ pub enum WasmExecution {
     Worker,
     /// Explicit opt-in for trusted, short functions. Fuel and store limits still apply.
     Inline,
+    /// Try Inline first. Join the same resource group's Worker queue if
+    /// running slots are full or an older call is already waiting.
+    InlineOrWorker,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -252,9 +261,7 @@ impl WasmRuntime {
         timeout: Duration,
         run: impl FnOnce() -> Outcome + Send + 'static,
     ) -> Outcome {
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
-            FunctionError::new(Kind::WorkerFailure, "Wasm worker execution requires Tokio")
-        })?;
+        let runtime = worker_runtime()?;
         permit.activity.enqueue();
         if let Some(workers) = &self.workers {
             return workers.invoke(permit, timeout, run).await;
@@ -431,6 +438,11 @@ impl WasmModule {
         export: &str,
         execution: WasmExecution,
     ) -> Result<PureFunctionRef, String> {
+        if matches!(execution, WasmExecution::InlineOrWorker) && self.runtime.group.is_none() {
+            return Err(
+                "inline_or_worker requires Wasm resource groups with a running limit".into(),
+            );
+        }
         signature(
             &self.loaded.module,
             export,
@@ -473,20 +485,33 @@ impl WasmFunction {
     async fn execute(&self, args: Vec<FunctionValue>) -> Outcome {
         let runtime = &self.module.runtime;
         let mut permit = runtime.acquire()?;
-        if matches!(self.execution, WasmExecution::Inline) {
-            let _running = match (&runtime.workers, &runtime.group) {
-                (Some(pool), Some(group)) => Some(pool.try_inline(group)?),
-                _ => None,
+        let timeout = Duration::from_millis(self.module.loaded.limits.worker_timeout_ms);
+        // Clone only on the queued path. The job must not retain its own pool.
+        let job = |args: Vec<FunctionValue>| {
+            let module = self.module.loaded.clone();
+            let name = self.name.clone();
+            move || module.call(&name, &args)
+        };
+        if !matches!(self.execution, WasmExecution::Worker) {
+            let pending = match runtime
+                .workers
+                .as_ref()
+                .zip(runtime.group.as_ref())
+                .map(|(pool, group)| pool.try_inline(group))
+                .transpose()
+            {
+                Ok(_running) => {
+                    let _execution = permit.activity.start();
+                    return self.module.loaded.call(&self.name, &args);
+                }
+                Err(busy) if matches!(self.execution, WasmExecution::Inline) => {
+                    return Err(busy.reject());
+                }
+                Err(busy) => busy.enqueue(permit, timeout, job(args))?,
             };
-            let _execution = permit.activity.start();
-            return self.module.loaded.call(&self.name, &args);
+            return pending.wait().await;
         }
-        let module = self.module.loaded.clone();
-        let name = self.name.clone();
-        let timeout = Duration::from_millis(module.limits.worker_timeout_ms);
-        runtime
-            .run_worker(permit, timeout, move || module.call(&name, &args))
-            .await
+        runtime.run_worker(permit, timeout, job(args)).await
     }
 }
 

@@ -2,6 +2,8 @@
 
 纯函数适合做路由选择、参数校验、字段转换和规则计算。脚本显式传入所需的值，函数返回计算结果或业务错误。读取请求、修改集合、选择是否转发等操作由 process-chain 执行。
 
+[官方 Wasm 函数库](../../../cyfs-wasm-libs/README.md)提供 IP 网段分类、稳定灰度分组和采样，包含独立构建、离线包校验、显式注册配置、[网关 HTTP 实测](../../../cyfs-wasm-libs/benches/README.md)和[Inline 与 Worker 高并发对照](../../../cyfs-wasm-libs/benches/execution.md)。
+
 参见 [DSL、Wasm、JS 性能对比](benches/extension_cost/results.md)、[专用 Worker 实测](benches/extension_cost/workers.md)和[真实网关 HTTP 混合负载测试](benches/gateway_mix/results.md)。
 
 [指标采集开销](benches/extension_cost/metrics.md) · [第三方插件开发和校验](sdk/README.md) · [Gateway 降级设计提案，尚未实施](../../../doc/gateway_function_fallback.md)
@@ -78,8 +80,8 @@ functions:
 
 - `function_modules` 声明模块文件和资源上限。文件路径按网关配置的基目录解析。每次加载配置时按模块 ID 编译一次，同一模块的多个导出共享编译结果。
 - `functions` 只把显式列出的导出注册为命令，名称可以与导出名不同。名称以 ASCII 字母或下划线开头，后续允许字母、数字、下划线、连字符和点。不能与内置命令、网关命令或已注册的 JS 命令重名。
-- `execution` 按函数选择，默认 `worker`。示例仅为可信的短函数 `is_read` 显式开启 `inline`。第三方插件建议保留默认值。
-- `function_worker_threads` 只影响 `worker` 的执行位置。设置后会在加载时建立专用线程池，同一运行时的所有模块和别名共用。上例允许总共 4 个调用在途，其中最多 2 个 Worker 同时计算。只有 Worker 调用时，2 个计算、2 个排队后，第 5 个调用立即被拒绝。`inline` 占用同一并发额度，直接在调用线程执行。启用资源组时，即使省略线程数也会创建专用池。
+- `execution` 按函数选择，默认 `worker`。示例仅为可信的短函数 `is_read` 显式开启 `inline`。启用资源组后也可选择 `inline_or_worker`。第三方插件建议保留默认值。
+- `function_worker_threads` 控制专用 Worker 池大小，包括接收回退任务的线程。设置后会在加载时建立专用线程池，同一运行时的所有模块和别名共用。上例允许总共 4 个调用在途，其中最多 2 个 Worker 同时计算。只有 Worker 调用时，2 个计算、2 个排队后，第 5 个调用立即被拒绝。`inline` 占用同一并发额度，直接在调用线程执行。启用资源组时，即使省略线程数也会创建专用池。
 - 模块、ABI、导出签名和限制在加载时校验。更新文件后需触发网关配置重载。已链接的调用持有原模块引用，不会在一次计算中途替换模块。
 - 同一份配置可同时包含 `js_externals` 和 `functions`。注册表会在加载前检查两者与网关命令之间的重名，加载全部成功才交给调用方。仍支持 Rust 类型别名 `JsExternalsManager` 和 `JsExternalsManagerRef`。
 
@@ -101,6 +103,7 @@ function_modules:
   language: { type: wasm, abi: pc-v1, file: ./language.wasm }
 functions:
   route:  { module: routing, export: choose_pool }
+  is_read: { module: routing, export: is_read, execution: inline_or_worker }
   price:  { module: pricing, export: price }
   coupon: { module: coupons, export: check }
   locale: { module: language, export: select_language }
@@ -117,8 +120,21 @@ functions:
 - **启用方式**。省略 `function_resource_groups` 或提供空映射时沿用原路径。非空时所有 Worker 共用一个专用池，省略线程数时取 `min(4, function_concurrency)`。加载时拒绝空白组名、未知组、非法额度和未知配置字段。
 - **未绑定的模块**。分组模式中使用同一 `default` 组。未显式定义该组时，两个上限均取全局并发上限，权重为 1。建议显式设置 `default` 的上限，防止漏填组名的模块占满资源。
 - **队列**。组内按入队顺序取任务，组间使用[平滑加权轮询](src/resource.rs)。每次选择时给有积压且未达运行上限的组加上各自权重，选取累计值最大的组，再从它的累计值中扣除本次参与的总权重。空闲或已满的组保留原值，暂停累计。权重分配的是出队机会，实际 CPU 时间还取决于插件成本。运行中的计算不会被抢占。
-- **Inline**。同步调用也检查全局和分组额度。达到本组运行上限或同组已有排队任务时会立即报错，不等待或插队。Inline 不参与 Worker 权重分配，第三方插件建议使用 Worker。
 - **失败与回收**。超限属于执行错误。取消排队或计算结束时归还名额。调用已开始后，即使调用方超时或取消，运行及在途额度仍保留到实际退出。额度按运行时独立计算，重载期间新旧配置分别生效。
+
+### Inline 准入与排队
+
+| `execution` | 有空闲运行名额且本组队列为空 | 本组运行已满或已有等待任务 |
+|---|---|---|
+| `worker`（默认） | 提交 Worker | 加入本组队尾 |
+| `inline` | 调用线程直接执行 | 立即拒绝，返回 `group_running` 或 `group_backlog` |
+| `inline_or_worker` | 调用线程直接执行 | 同一次调用转入本组 Worker 队尾 |
+
+三种模式都先申请组内和全局在途名额，任一耗尽就立即拒绝。上表仅比较已取得在途名额的调用。独立宿主用 `WasmRuntime::with_resource_groups` 和 `WasmExecution::InlineOrWorker`。该模式依赖分组调度器，未配置非空资源组时会在绑定函数时报告错误。和普通 Worker 一样，回退路径需要带计时器的 Tokio 运行时。
+
+在上例中，若 `builtin` 已有两个调用在运行，第三个 `is_read` 会进入本组队列。如果已有一个 `route` 在等待，`is_read` 即便遇到刚释放的运行名额也排在它后面。调度器在同一把锁下检查名额并入队，释放锁后才执行函数或异步等待。回退任务和普通 Worker 任务共用 FIFO 与组间权重。直接执行不消耗 Worker 调度机会，仍占本组运行名额。权重无法保证不同组占用相同的 CPU 时间或有相同的 HTTP 尾延迟。
+
+回退只发生在开始计算之前，沿用同一个调用预算和两个在途名额。Worker 超时从提交开始，包含排队。直接执行仅受燃料、内存等限制。已经执行的调用遇到业务错误、陷阱或超时均不会再次执行。要吸收运行额度用尽时的突发，需要 `max_inflight > max_running` 并且全局仍有空间。排队越深，越需要同时观察延迟和拒绝率。参见 [net 和 rollout 三模式实测](../../../cyfs-wasm-libs/benches/fallback.md)。
 
 ### 一次执行的累计预算
 
@@ -175,6 +191,7 @@ HTTP Server 的前置链、后置链均按宿主错误类型返回状态码。�
 - `max_inflight`、`worker_threads`、`grouped` 表示全局上限、专用线程数（使用 Tokio 时为 null）和是否启用分组。每个 `groups.<组名>` 带有效的 `limits`，未分组调用计入 `default`。所有组共用同一份 `totals` 汇总。
 - `calls` 从进入 Wasm 函数开始计数，包含准入拒绝。调用结束后只计入 `successes`、`business_errors`、`cancelled`、`rejections.<错误码>` 或 `failures.<错误码>` 之一。其中两个错误表分别对应 429/503 和 504/500。执行器预算、DSL 参数快照在进入 Wasm 前检查，失败时不会增加 Wasm 计数。
 - `inflight`、`queued`、`running` 是当前持有名额、等待 Worker、实际执行的数量。调用方取消或超时后，已开始执行的任务继续占用名额直到退出。`dropped_before_start` 单独统计入队后未执行的任务，可与取消或超时重叠。
+- `inline_fallbacks.group_running` 和 `inline_fallbacks.group_backlog` 分别统计因运行已满和已有等待任务而转入 Worker 的次数。两者同时满足时只计前者。组和全局均提供这两个累计值。回退计入排队计时，和最终成功、取消或失败可以重叠，不增加调用数或拒绝数。单独统计回退比例时应将该模式绑定到独立组，避免普通 Worker 的排队样本混入。
 - `queue_wait` 从提交给 Worker 计至开始执行或移出队列，包含排队中取消和过期的任务。Inline 和直接拒绝没有排队样本。`execution` 统计实际工作耗时，包含实例化、编解码和插件运算，也包含执行失败和调用方超时后才完成的工作。两者均不含 HTTP 传输和其他 DSL 逻辑。
 
 两个耗时分布都提供 `count`、`total_ns`、`max_ns` 和累计桶 `buckets`。每个桶计入耗时不超过对应 `bucket_upper_us` 上界的样本。超过最后一档的样本仍计入 `count`。取同一运行时的两次快照，当计数增量大于零时，区间均值（毫秒）为 `Δtotal_ns / Δcount / 1_000_000`。第一个满足 `Δbuckets[i] >= 0.99 × Δcount` 的上界可估算 P99 的上限。若没有命中，P99 超出最后一档。快照独立读取原子计数，在并发更新时各项可能短暂不一致，精确核对请等所有调用结束。
@@ -184,6 +201,8 @@ HTTP Server 的前置链、后置链均按宿主错误类型返回状态码。�
 先比较相邻快照里的拒绝增量。若只有某组的 `group_inflight` 上升，查看该组的 `queued` 和 `running`。若多组同时出现 `global_concurrency`，先查全局名额和线程占用。
 
 再对照两个耗时分布。排队时间上升而执行耗时稳定时，检查 Worker 数、组权重及 `max_running`。执行耗时也在增加时，检查插件的计算量、输入大小和燃料消耗。超时和 `dropped_before_start` 同时上升说明有任务还没开始计算就离开了队列，单纯提高在途上限可能进一步增加等待。
+
+当前 `worker_timeout_ms` 覆盖排队和计算。单独限制开始计算前的等待时间见 [Worker 排队时间预算提案](../../../doc/wasm_worker_queue_budget.md)，该能力尚未实现。
 
 可用[真实网关校验脚本](benches/gateway_mix/README.md)对照 HTTP 返回和控制端增量。
 

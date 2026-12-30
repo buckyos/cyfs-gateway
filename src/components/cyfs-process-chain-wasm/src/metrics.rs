@@ -89,6 +89,8 @@ pub(super) struct Counters {
     business_errors: AtomicU64,
     cancelled: AtomicU64,
     dropped_before_start: AtomicU64,
+    fallback_running: AtomicU64,
+    fallback_backlog: AtomicU64,
     errors: [AtomicU64; REASONS.len()],
     queue_wait: Timing,
     execution: Timing,
@@ -104,6 +106,9 @@ pub struct WasmCounters {
     pub business_errors: u64,
     pub cancelled: u64,
     pub dropped_before_start: u64,
+    /// Admitted Inline calls redirected to the group queue, by reason.
+    /// These are dispatch decisions, not additional calls or rejections.
+    pub inline_fallbacks: BTreeMap<&'static str, u64>,
     pub rejections: BTreeMap<&'static str, u64>,
     pub failures: BTreeMap<&'static str, u64>,
     pub queue_wait: WasmTiming,
@@ -129,6 +134,14 @@ impl Counters {
             cancelled,
             dropped_before_start
         );
+        for (kind, count) in [
+            (Kind::GroupRunning, &self.fallback_running),
+            (Kind::GroupBacklog, &self.fallback_backlog),
+        ] {
+            let value = count.load(Relaxed);
+            group.inline_fallbacks.insert(kind.as_str(), value);
+            *total.inline_fallbacks.entry(kind.as_str()).or_default() += value;
+        }
         for (kind, count) in REASONS.iter().zip(&self.errors) {
             let value = count.load(Relaxed);
             let (local, all) = if kind.is_rejection() {
@@ -195,6 +208,16 @@ impl Activity {
     pub(super) fn enqueue(&mut self) {
         self.queued = Some(Instant::now());
         self.counters.queued.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn enqueue_fallback(&mut self, reason: Kind) {
+        let counter = match reason {
+            Kind::GroupRunning => &self.counters.fallback_running,
+            Kind::GroupBacklog => &self.counters.fallback_backlog,
+            _ => unreachable!("only a busy Inline slot can fall back"),
+        };
+        counter.fetch_add(1, Relaxed);
+        self.enqueue();
     }
 
     fn leave_queue(&mut self) -> bool {

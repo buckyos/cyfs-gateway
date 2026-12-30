@@ -1,7 +1,7 @@
 """Exercise authenticated metrics and reconcile them against actual HTTP outcomes."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 import json
 import os
@@ -110,9 +110,9 @@ def verify_failures(port, snapshot, before):
     print(f"isolated: 1 fuel_exhausted, {timeouts} worker_timeout, control counters match")
 
 
-def verify(mode):
-    binary = (TARGET / "release/cyfs_gateway").resolve()
-    guests = (TARGET / "guest/wasm32-unknown-unknown/release/examples").resolve()
+@contextmanager
+def monitored_gateway(binary, guests, mode, customize=None):
+    """Start an isolated gateway with authenticated metrics for an HTTP experiment."""
     password = secrets.token_hex(16)
     with socket.socket() as sock:
         sock.bind((ADDRESS, 0))
@@ -121,10 +121,10 @@ def verify(mode):
     def configure(cfg):
         cfg.update(user_name="tester", password=password)
         cfg["stacks"]["__control_server__"]["bind"] = f"{ADDRESS}:{control}"
-        if mode == "isolated":
-            add_failure_routes(cfg)
+        if customize is not None:
+            customize(cfg)
 
-    with gateway(binary, guests, mode, configure=configure) as (_, port), tempfile.TemporaryDirectory() as tmp:
+    with gateway(binary, guests, mode, configure=configure) as (server, port), tempfile.TemporaryDirectory() as tmp:
         # Separate client root. Never read the server's local management keys.
         env = dict(os.environ, BUCKYOS_ROOT=tmp, HOME=tmp, TMPDIR=tmp, BUCKY_LOG="off")
 
@@ -146,6 +146,14 @@ def verify(mode):
                 raise RuntimeError("missing Wasm metrics or unsupported snapshot version")
             return result["wasm"]
 
+        yield server, port, snapshot, cli
+
+
+def verify(mode):
+    binary = (TARGET / "release/cyfs_gateway").resolve()
+    guests = (TARGET / "guest/wasm32-unknown-unknown/release/examples").resolve()
+    customize = add_failure_routes if mode == "isolated" else None
+    with monitored_gateway(binary, guests, mode, customize) as (_, port, snapshot, cli):
         before = snapshot()
         counts = burst(port)
         after = snapshot()

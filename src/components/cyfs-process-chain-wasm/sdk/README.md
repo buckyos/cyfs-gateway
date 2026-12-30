@@ -67,6 +67,8 @@ export_functions!(version(), is_read(method), choose_pool);
 
 ## 发布前校验
 
+[官方库的发布规范](../../../../cyfs-wasm-libs/README.md#发布规范-v1)包含多导出模块的完整示例。打包工具调用 `check_plugin <module.wasm> <cases.json> --package-limits '<JSON>'`，按给定的 WasmLimits 运行，报告初始内存并要求每个业务函数导出至少有一个成功用例。仅传前两个参数时仍使用宿主默认限额，允许只测试一部分导出。
+
 [check_plugin](../examples/check_plugin.rs) 接收一个 Wasm 文件和一个非空 JSON 数组。每个用例指定导出名、参数数组以及唯一的预期分支。每个业务导出至少覆盖一个有效输入，另覆盖空值、边界、参数错误和业务拒绝。
 
 ```json

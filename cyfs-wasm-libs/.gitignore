@@ -1,0 +1,2 @@
+# The independent guest workspace ships reproducible dependency versions.
+!/Cargo.lock

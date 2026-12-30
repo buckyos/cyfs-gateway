@@ -2,7 +2,7 @@
 //! of the runtime's permits, so callers cannot build an unbounded backlog.
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -103,10 +103,22 @@ impl Drop for Running<'_> {
 
 // Remove an unstarted job promptly on timeout or caller cancellation. If a
 // worker won the race, only that worker can release the job's permit.
-struct Pending<'a> {
+pub(super) struct Pending<'a> {
     queue: &'a Queue,
     group: usize,
     id: Option<u64>,
+    deadline: Instant,
+    result: oneshot::Receiver<Outcome>,
+}
+
+impl Pending<'_> {
+    pub(super) async fn wait(mut self) -> Outcome {
+        let outcome = tokio::time::timeout_at(self.deadline.into(), &mut self.result)
+            .await
+            .map_err(|_| worker_timeout())?;
+        self.id = None;
+        outcome.map_err(|_| FunctionError::new(Kind::WorkerFailure, "Wasm worker stopped"))?
+    }
 }
 
 impl Drop for Pending<'_> {
@@ -123,6 +135,42 @@ impl Drop for Pending<'_> {
 pub(super) struct WorkerPool {
     queue: Arc<Queue>,
     groups: Groups,
+}
+
+// Keep the scheduler lock from the failed Inline check through publication
+// at the tail. A new arrival cannot slip into a just-released slot ahead of
+// this caller. Neither execution nor an async wait holds this guard.
+pub(super) struct Busy<'a> {
+    pool: &'a WorkerPool,
+    group: &'a Group,
+    state: MutexGuard<'a, State>,
+    reason: Kind,
+}
+
+impl<'a> Busy<'a> {
+    pub(super) fn reject(self) -> FunctionError {
+        drop(self.state);
+        let reason = if self.reason == Kind::GroupRunning {
+            "max_running reached"
+        } else {
+            "worker queued"
+        };
+        FunctionError::new(
+            self.reason,
+            format!("Wasm resource group '{}' {reason}", self.group.name),
+        )
+    }
+
+    pub(super) fn enqueue(
+        self,
+        mut permit: Admission,
+        timeout: Duration,
+        run: impl FnOnce() -> Outcome + Send + 'static,
+    ) -> Result<Pending<'a>, FunctionError> {
+        crate::worker_runtime()?;
+        permit.activity.enqueue_fallback(self.reason);
+        Ok(self.pool.submit(Some(self.state), permit, timeout, run))
+    }
 }
 
 impl WorkerPool {
@@ -162,25 +210,16 @@ impl WorkerPool {
         self.groups.get(name).cloned()
     }
 
-    pub(super) fn try_inline(&self, group: &Group) -> Result<Running<'_>, FunctionError> {
-        let accepted = self
-            .queue
-            .state
-            .lock()
-            .unwrap()
-            .jobs
-            .try_inline(group.index);
-        accepted.map_err(|kind| {
-            let reason = if kind == Kind::GroupRunning {
-                "max_running reached"
-            } else {
-                "worker queued"
-            };
-            FunctionError::new(
-                kind,
-                format!("Wasm resource group '{}' {reason}", group.name),
-            )
-        })?;
+    pub(super) fn try_inline<'a>(&'a self, group: &'a Group) -> Result<Running<'a>, Busy<'a>> {
+        let mut state = self.queue.state.lock().unwrap();
+        if let Err(reason) = state.jobs.try_inline(group.index) {
+            return Err(Busy {
+                pool: self,
+                group,
+                state,
+                reason,
+            });
+        }
         Ok(Running {
             queue: &self.queue,
             group: group.index,
@@ -194,12 +233,22 @@ impl WorkerPool {
         timeout: Duration,
         run: impl FnOnce() -> Outcome + Send + 'static,
     ) -> Outcome {
+        self.submit(None, permit, timeout, run).wait().await
+    }
+
+    fn submit<'a>(
+        &'a self,
+        locked: Option<MutexGuard<'a, State>>,
+        permit: Admission,
+        timeout: Duration,
+        run: impl FnOnce() -> Outcome + Send + 'static,
+    ) -> Pending<'a> {
         let deadline = Instant::now() + timeout;
         let (reply, result) = oneshot::channel();
         let run = Box::new(run);
         let group = permit.group.as_ref().map_or(0, |(index, _)| *index);
         let (id, wake) = {
-            let mut state = self.queue.state.lock().unwrap();
+            let mut state = locked.unwrap_or_else(|| self.queue.state.lock().unwrap());
             let id = state.next_id;
             state.next_id = id.wrapping_add(1);
             let eligible = state.jobs.push(
@@ -214,19 +263,17 @@ impl WorkerPool {
             );
             (id, if eligible { state.idle.pop() } else { None })
         };
-        let mut pending = Pending {
+        let pending = Pending {
             queue: &self.queue,
             group,
             id: Some(id),
+            deadline,
+            result,
         };
         if let Some(index) = wake {
             self.queue.ready[index].notify_one();
         }
-        let outcome = tokio::time::timeout_at(deadline.into(), result)
-            .await
-            .map_err(|_| worker_timeout())?;
-        pending.id = None;
-        outcome.map_err(|_| FunctionError::new(Kind::WorkerFailure, "Wasm worker stopped"))?
+        pending
     }
 }
 

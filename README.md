@@ -39,6 +39,10 @@ Open a new terminal to pick up the PATH change. On Linux, you can also run
 
 ## Development
 
+The optional [Wasm function libraries](cyfs-wasm-libs/README.md) provide IP
+classification and stable traffic cohorts. Their separate Cargo workspace
+includes offline packaging, compatibility checks and HTTP benchmarks.
+
 Development Python scripts now follow the same `uv run` pattern as `buckyos`.
 
 Examples:

@@ -1,0 +1,39 @@
+schema_version: 1
+id: cyfs.net
+version: 1.0.0
+description: IP address operations and bounded longest-prefix classification
+runtime: {type: wasm, abi: pc-v1}
+recommended_limits: {memory_bytes: 2097152, fuel: 1000000, input_bytes: 8192, output_bytes: 1024}
+exports:
+  - name: ip_valid
+    binding: net.ip_valid
+    params: [{name: ip, type: string}]
+    returns: bool
+  - name: ip_normalize
+    binding: net.ip_normalize
+    params: [{name: ip, type: string}]
+    returns: string
+  - name: ip_version
+    binding: net.ip_version
+    params: [{name: ip, type: string}]
+    returns: int
+  - name: ip_is_private
+    binding: net.ip_is_private
+    params: [{name: ip, type: string}]
+    returns: bool
+  - name: ip_is_loopback
+    binding: net.ip_is_loopback
+    params: [{name: ip, type: string}]
+    returns: bool
+  - name: ip_in_cidr
+    binding: net.ip_in_cidr
+    params: [{name: ip, type: string}, {name: cidr, type: string}]
+    returns: bool
+  - name: ip_in_cidrs
+    binding: net.ip_in_cidrs
+    params: [{name: ip, type: string}, {name: cidrs, type: list}]
+    returns: bool
+  - name: ip_classify
+    binding: net.ip_classify
+    params: [{name: ip, type: string}, {name: rules, type: list}]
+    returns: string?

@@ -1,0 +1,23 @@
+schema_version: 1
+id: cyfs.rollout
+version: 1.0.0
+description: Stable cohorts, weighted variants and independent sampling
+runtime: {type: wasm, abi: pc-v1}
+recommended_limits: {memory_bytes: 2097152, fuel: 1000000, input_bytes: 8192, output_bytes: 1024}
+exports:
+  - name: bucket_v1
+    binding: rollout.bucket
+    params: [{name: experiment, type: string}, {name: subject, type: string}]
+    returns: int
+  - name: hit_v1
+    binding: rollout.hit
+    params: [{name: experiment, type: string}, {name: subject, type: string}, {name: basis_points, type: int}]
+    returns: bool
+  - name: variant_v1
+    binding: rollout.variant
+    params: [{name: experiment, type: string}, {name: subject, type: string}, {name: variants, type: list}]
+    returns: string
+  - name: sample_v1
+    binding: rollout.sample
+    params: [{name: experiment, type: string}, {name: subject, type: string}, {name: basis_points, type: int}]
+    returns: bool

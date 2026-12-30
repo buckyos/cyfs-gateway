@@ -1,0 +1,19 @@
+[workspace]
+members = ["common", "libs/net", "libs/rollout"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+cyfs-wasm-common = { path = "common" }
+pc = { package = "cyfs-process-chain-wasm-sdk", path = "../src/components/cyfs-process-chain-wasm/sdk" }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
