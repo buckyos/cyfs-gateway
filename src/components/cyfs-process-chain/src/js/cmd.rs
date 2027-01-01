@@ -100,6 +100,7 @@ impl JavaScriptExternalCommand {
 
 enum AsyncRequest {
     Exit(()),
+    Unload(String),
     Load(
         RuntimeHandleWrapper,
         String,
@@ -126,6 +127,7 @@ impl AsyncRequest {
     pub fn _type(&self) -> &'static str {
         match self {
             AsyncRequest::Exit(_) => "Exit",
+            AsyncRequest::Unload(_) => "Unload",
             AsyncRequest::Load(_, _, _, _) => "Load",
             AsyncRequest::Help(_, _, _) => "Help",
             // AsyncRequest::Check(_, _, _) => "Check",
@@ -170,7 +172,7 @@ impl AsyncJavaScriptCommandExecutor {
         let sender = self.get_sender().await;
         let mut ret = AsyncJavaScriptExternalCommand::new(name, sender.clone());
         ret.load(src).await?;
-        ret.counter = stats.map(|stats| stats.register(ret.name()));
+        ret.attach_stats(stats);
         Ok(ret)
     }
 
@@ -212,6 +214,15 @@ impl AsyncJavaScriptCommandExecutor {
         });
     }
 
+    pub(crate) fn unload(&self, name: &str) {
+        if let Some(sender) = self.sender.get() {
+            let _ = sender
+                .lock()
+                .unwrap()
+                .send(AsyncRequest::Unload(name.to_owned()));
+        }
+    }
+
     pub fn stop(&self) {
         if let Some(sender) = self.sender.get()
             && let Err(e) = sender.lock().unwrap().send(AsyncRequest::Exit(()))
@@ -222,6 +233,9 @@ impl AsyncJavaScriptCommandExecutor {
 
     fn handle_request(request: AsyncRequest) {
         match request {
+            AsyncRequest::Unload(name) => {
+                COMMANDS.with(|cmds| cmds.borrow_mut().remove(&name));
+            }
             AsyncRequest::Load(runtime_handle, name, src, responder) => {
                 Self::on_load(runtime_handle, name, src, responder)
             }
@@ -335,6 +349,10 @@ impl AsyncJavaScriptExternalCommand {
             sender,
             counter: None,
         }
+    }
+
+    pub(crate) fn attach_stats(&mut self, stats: Option<&JsRuntimeStats>) {
+        self.counter = stats.map(|stats| stats.register(self.name()));
     }
 
     pub async fn load(&self, src: String) -> Result<(), String> {

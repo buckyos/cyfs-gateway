@@ -117,6 +117,16 @@ impl StreamRequestMap {
 
 #[async_trait::async_trait]
 impl MapCollection for StreamRequestMap {
+    fn is_request_scoped(&self) -> bool {
+        true
+    }
+
+    async fn collect_nested_handles(&self, out: &mut Vec<CollectionValue>) {
+        if let Some(ext) = &self.request.read().await.ext {
+            out.push(CollectionValue::Map(ext.clone()));
+        }
+    }
+
     async fn len(&self) -> Result<usize, String> {
         Ok(STREAM_REQUEST_LEN)
     }

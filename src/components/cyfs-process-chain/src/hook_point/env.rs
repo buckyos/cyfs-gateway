@@ -1,8 +1,7 @@
 use super::types::{HookPoint, HookPointExecutor, HookPointExecutorRef};
 use crate::chain::*;
-use crate::cmd::{ExternalCommand, ExternalCommandRef};
+use crate::cmd::ExternalCommandRef;
 use crate::collection::*;
-use crate::js::AsyncJavaScriptCommandExecutor;
 use crate::pipe::CommandPipe;
 use crate::pipe::SharedMemoryPipe;
 use std::path::{Path, PathBuf};
@@ -28,10 +27,6 @@ pub struct HookPointEnv {
     pipe: SharedMemoryPipe,
     parser_context: ParserContextRef,
     execution_policy: AtomicExecutionPolicy,
-
-    // Each hook point env has its own JavaScript command executor, which is used to execute JavaScript commands in the hook point
-    // This allows the hook point to execute JavaScript commands independently in its own thread
-    js_command_executor: AsyncJavaScriptCommandExecutor,
 }
 
 impl HookPointEnv {
@@ -59,7 +54,6 @@ impl HookPointEnv {
 
         let hook_point_env = Arc::new(Env::new(EnvLevel::Global, None));
         let parser_context = ParserContext::new();
-        let js_command_executor = AsyncJavaScriptCommandExecutor::new();
 
         Self {
             id: id.into(),
@@ -68,7 +62,6 @@ impl HookPointEnv {
             pipe,
             parser_context: Arc::new(parser_context),
             execution_policy: AtomicExecutionPolicy::default(),
-            js_command_executor,
         }
     }
 
@@ -134,20 +127,11 @@ impl HookPointEnv {
         source: String,
         stats: Option<&crate::JsRuntimeStats>,
     ) -> Result<(), String> {
-        let cmd = self
-            .js_command_executor
-            .load_command(name.to_owned(), source, stats)
+        self.parser_context.check_local_name(name)?;
+        self.parser_context
+            .get_external_command_factory()
+            .register_js_external_command_with_stats(name, source, stats)
             .await
-            .map_err(|e| {
-                let msg = format!(
-                    "Failed to register JavaScript external command '{}': {}",
-                    name, e
-                );
-                error!("{}", msg);
-                msg
-            })?;
-
-        self.register_external_command(name, Arc::new(Box::new(cmd) as Box<dyn ExternalCommand>))
     }
 
     pub fn get_external_command(&self, name: &str) -> Option<ExternalCommandRef> {

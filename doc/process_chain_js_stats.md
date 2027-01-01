@@ -18,7 +18,7 @@ let report = kRPC::kRPC::new(&url, Some(token.clone()))
     .await?;
 ```
 
-- 关闭时返回 `{"enabled":false,"stats":null}`。开启且没有 JS 命令时，`enabled` 为 true，`stats.commands` 是空对象。已注册但未使用的命令有独立的零值记录。
+- 关闭时返回 `{"enabled":false,"stats":null}`。开启且没有 JS 命令时，`enabled` 为 true，`stats.commands` 是空对象。成功注册但尚未使用的命令有独立的零值记录。注册期间先预留名称，重名、脚本编译失败或取消注册都不会给采集器增加记录。清理已排队的加载操作后，同名命令可以重试。
 - `stats.commands` 按注册名索引。同一注册命令在不同服务器、栈、定时器和请求 fork 的调用合并计数。记录不含参数、输入、源文件路径、脚本、结果或异常文本。原有日志策略不受影响。
 - `stats.generation` 为进程内的统计代次，`started_at_unix_ms` 为采集器创建的墙钟时间，`elapsed_ns` 为单调时钟测得的经过时间。刷新不会清零。成功重建配置时切换到新的一组命令和计数，旧连接仍在执行的调用不会混入新代次。提交前拒绝的新配置保留现有快照。若网关执行了完整回滚重建，也会产生新代次。重启或重载后重新建立对照点。
 - Rust 嵌入方可创建 `JsRuntimeStats::default()`，通过 `HookPointEnv` 或 `ExternalCommandFactory` 的 `register_js_external_command_with_stats(name, source, Some(&stats))` 选择需要观察的命令，调用 `stats.snapshot()` 读取。原有注册接口默认关闭。每组独立配置应使用新的采集器。

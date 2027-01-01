@@ -29,7 +29,8 @@ impl CollectionWrapperHelper {
         match value {
             CollectionValue::String(s) => Ok(JsValue::new(JsString::from(s))),
             CollectionValue::Map(map) => {
-                let wrapper = MapCollectionWrapper::new(map);
+                let rt = context.get_data::<RuntimeHandleWrapper>().unwrap();
+                let wrapper = MapCollectionWrapper::new(map, rt);
                 wrapper.into_js_object(context).map(Into::into)
             }
             CollectionValue::Set(set) => {
@@ -48,7 +49,10 @@ impl CollectionWrapperHelper {
         }
     }
 
-    pub fn js_value_to_collection_value(value: &JsValue) -> JsResult<CollectionValue> {
+    pub fn js_value_to_collection_value(
+        value: &JsValue,
+        context: &JsContext,
+    ) -> JsResult<CollectionValue> {
         if value.is_string() {
             let s = value
                 .as_string()
@@ -63,7 +67,7 @@ impl CollectionWrapperHelper {
             if let Some(wrapper) = obj.downcast_ref::<SetCollectionWrapper>() {
                 Ok(CollectionValue::Set(wrapper.collection.clone()))
             } else if let Some(wrapper) = obj.downcast_ref::<MapCollectionWrapper>() {
-                Ok(CollectionValue::Map(wrapper.resolve()?))
+                Ok(CollectionValue::Map(wrapper.resolve(context)?))
             } else {
                 let msg = "Expected a valid CollectionValue object".to_string();
                 error!("{}", msg);
@@ -74,6 +78,24 @@ impl CollectionWrapperHelper {
             error!("{}", msg);
             Err(JsNativeError::error().with_message(msg).into())
         }
+    }
+
+    // A JS-owned collection can outlive the execution. Do not let a new
+    // edge turn it (or an existing alias) into a strong request owner.
+    pub(super) fn persistent_value(
+        value: &JsValue,
+        context: &JsContext,
+    ) -> JsResult<CollectionValue> {
+        if let Some(obj) = value.as_object()
+            && let Some(wrapper) = obj.downcast_ref::<MapCollectionWrapper>()
+            && matches!(wrapper.collection, MapHandle::Request { .. })
+        {
+            wrapper.resolve(context)?;
+            return Err(JsNativeError::error()
+                .with_message("Cannot store a request map in a persistent collection")
+                .into());
+        }
+        Self::js_value_to_collection_value(value, context)
     }
 
     pub fn js_value_to_string_list(
@@ -335,8 +357,14 @@ impl Class for SetCollectionWrapper {
 
 #[derive(Clone)]
 enum MapHandle {
-    Owned(MapCollectionRef),
-    Request(Weak<Box<dyn MapCollection>>),
+    Owned {
+        owner: Weak<crate::Env>,
+        map: MapCollectionRef,
+    },
+    Request {
+        owner: Weak<crate::Env>,
+        map: Weak<Box<dyn MapCollection>>,
+    },
 }
 
 #[derive(Clone, JsData, Finalize)]
@@ -345,23 +373,90 @@ pub struct MapCollectionWrapper {
 }
 
 impl MapCollectionWrapper {
-    pub fn new(collection: MapCollectionRef) -> Self {
-        let collection = if collection.is_request_scoped() {
-            MapHandle::Request(Arc::downgrade(&collection))
+    fn new(collection: MapCollectionRef, rt: &RuntimeHandleWrapper) -> Self {
+        if collection.is_request_scoped()
+            || rt.block_on(super::scope::contains_request(&collection))
+        {
+            Self::borrowed(collection)
         } else {
-            MapHandle::Owned(collection)
-        };
-        Self { collection }
+            Self::owned(collection)
+        }
     }
 
-    fn resolve(&self) -> JsResult<MapCollectionRef> {
+    fn owned(map: MapCollectionRef) -> Self {
+        Self {
+            collection: MapHandle::Owned {
+                owner: super::scope::current_owner(),
+                map,
+            },
+        }
+    }
+
+    fn borrowed(collection: MapCollectionRef) -> Self {
+        Self {
+            collection: MapHandle::Request {
+                map: Arc::downgrade(&collection),
+                owner: super::scope::borrow_map(collection),
+            },
+        }
+    }
+
+    fn receiver(this: &JsValue, context: &JsContext) -> JsResult<(MapCollectionRef, bool)> {
+        let obj = this
+            .as_object()
+            .ok_or_else(|| JsNativeError::error().with_message("Expected this to be an object"))?;
+        let wrapper = obj.downcast_ref::<Self>().ok_or_else(|| {
+            JsNativeError::error().with_message("Failed to get MapCollectionWrapper from this")
+        })?;
+        Ok((
+            wrapper.resolve(context)?,
+            matches!(wrapper.collection, MapHandle::Request { .. }),
+        ))
+    }
+
+    // A request can expose an otherwise ordinary sub-map, e.g. TCP ext.
+    // Its wrapper must not turn into an independently owned JS object.
+    fn entry(
+        value: Option<CollectionValue>,
+        scoped: bool,
+        context: &mut JsContext,
+    ) -> JsResult<JsValue> {
+        match value {
+            Some(CollectionValue::Map(map)) if scoped => {
+                Self::borrowed(map).into_js_object(context).map(Into::into)
+            }
+            Some(v) => CollectionWrapperHelper::collection_value_to_js_value(v, context),
+            None => Ok(JsValue::null()),
+        }
+    }
+
+    fn resolve(&self, context: &JsContext) -> JsResult<MapCollectionRef> {
         match &self.collection {
-            MapHandle::Owned(map) => Ok(map.clone()),
-            MapHandle::Request(map) => map.upgrade().ok_or_else(|| {
-                JsNativeError::error()
+            MapHandle::Owned { owner, map } => {
+                // Host code may have added a request to an ordinary map
+                // after JS saved an alias. Do not rebind it to a later fork.
+                if !super::scope::is_current(owner)
+                    && context
+                        .get_data::<RuntimeHandleWrapper>()
+                        .unwrap()
+                        .block_on(super::scope::contains_request(map))
+                {
+                    return Err(JsNativeError::error()
+                        .with_message("Request map expired")
+                        .into());
+                }
+                Ok(map.clone())
+            }
+            MapHandle::Request { owner, map } => {
+                if super::scope::is_current(owner)
+                    && let Some(map) = map.upgrade()
+                {
+                    return Ok(map);
+                }
+                Err(JsNativeError::error()
                     .with_message("Request map expired")
-                    .into()
-            }),
+                    .into())
+            }
         }
     }
 
@@ -388,20 +483,7 @@ impl MapCollectionWrapper {
     }
 
     fn insert_new(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
-        })?;
-        let this = obj.downcast_ref::<Self>();
-        let collection = match this {
-            Some(this) => this.resolve()?,
-            None => {
-                let msg = "Failed to get MapCollectionWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
+        let (collection, _) = Self::receiver(this, context)?;
 
         if args.len() < 2 {
             let msg = "Expected at least 2 arguments: key and value".to_string();
@@ -414,7 +496,7 @@ impl MapCollectionWrapper {
             .map(|s| s.to_std_string_escaped())
             .ok_or_else(|| JsNativeError::error().with_message("Expected a string key"))?;
 
-        let value = CollectionWrapperHelper::js_value_to_collection_value(&args[1])?;
+        let value = CollectionWrapperHelper::persistent_value(&args[1], context)?;
 
         let rt = context.get_data::<RuntimeHandleWrapper>().unwrap();
         match rt.block_on(collection.insert_new(&key, value)) {
@@ -428,20 +510,7 @@ impl MapCollectionWrapper {
     }
 
     fn insert(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
-        })?;
-        let this = obj.downcast_ref::<Self>();
-        let collection = match this {
-            Some(this) => this.resolve()?,
-            None => {
-                let msg = "Failed to get MapCollectionWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
+        let (collection, scoped) = Self::receiver(this, context)?;
 
         let key = args
             .first()
@@ -456,19 +525,11 @@ impl MapCollectionWrapper {
             JsError::from(JsNativeError::error().with_message("Expected a value"))
         })?;
 
-        let value = CollectionWrapperHelper::js_value_to_collection_value(value)?;
+        let value = CollectionWrapperHelper::persistent_value(value, context)?;
 
         let rt = context.get_data::<RuntimeHandleWrapper>().unwrap();
         match rt.block_on(collection.insert(&key, value)) {
-            Ok(prev_value) => {
-                // Convert previous value to JsValue
-                let prev_js_value = match prev_value {
-                    Some(v) => CollectionWrapperHelper::collection_value_to_js_value(v, context)?,
-                    None => JsValue::null(),
-                };
-
-                Ok(prev_js_value)
-            }
+            Ok(previous) => Self::entry(previous, scoped, context),
             Err(e) => {
                 let msg = format!("Failed to insert into map collection: {}", e);
                 error!("{}", msg);
@@ -478,20 +539,7 @@ impl MapCollectionWrapper {
     }
 
     fn get(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
-        })?;
-        let this = obj.downcast_ref::<Self>();
-        let collection = match this {
-            Some(this) => this.resolve()?,
-            None => {
-                let msg = "Failed to get MapCollectionWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
+        let (collection, scoped) = Self::receiver(this, context)?;
 
         let key = args
             .first()
@@ -501,10 +549,7 @@ impl MapCollectionWrapper {
 
         let rt = context.get_data::<RuntimeHandleWrapper>().unwrap();
         match rt.block_on(collection.get(&key)) {
-            Ok(value) => match value {
-                Some(v) => CollectionWrapperHelper::collection_value_to_js_value(v, context),
-                None => Ok(JsValue::null()),
-            },
+            Ok(value) => Self::entry(value, scoped, context),
             Err(e) => {
                 let msg = format!("Failed to get from map collection: {}", e);
                 error!("{}", msg);
@@ -518,20 +563,7 @@ impl MapCollectionWrapper {
         args: &[JsValue],
         context: &mut JsContext,
     ) -> JsResult<JsValue> {
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
-        })?;
-        let this = obj.downcast_ref::<Self>();
-        let collection = match this {
-            Some(this) => this.resolve()?,
-            None => {
-                let msg = "Failed to get MapCollectionWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
+        let (collection, _) = Self::receiver(this, context)?;
 
         let key = args
             .first()
@@ -551,20 +583,7 @@ impl MapCollectionWrapper {
     }
 
     fn remove(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
-        })?;
-        let this = obj.downcast_ref::<Self>();
-        let collection = match this {
-            Some(this) => this.resolve()?,
-            None => {
-                let msg = "Failed to get MapCollectionWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
+        let (collection, scoped) = Self::receiver(this, context)?;
 
         let key = args
             .first()
@@ -577,15 +596,7 @@ impl MapCollectionWrapper {
 
         let rt = context.get_data::<RuntimeHandleWrapper>().unwrap();
         match rt.block_on(collection.remove(&key)) {
-            Ok(prev_value) => {
-                // Convert previous value to JsValue
-                let prev_js_value = match prev_value {
-                    Some(v) => CollectionWrapperHelper::collection_value_to_js_value(v, context)?,
-                    None => JsValue::null(),
-                };
-
-                Ok(prev_js_value)
-            }
+            Ok(previous) => Self::entry(previous, scoped, context),
             Err(e) => {
                 let msg = format!("Failed to remove from map collection: {}", e);
                 error!("{}", msg);
@@ -638,9 +649,7 @@ impl Class for MapCollectionWrapper {
         _args: &[JsValue],
         _context: &mut JsContext,
     ) -> JsResult<Self> {
-        let collection = MemoryMapCollection::new();
-        let collection: MapCollectionRef = Arc::new(Box::new(collection) as Box<dyn MapCollection>);
-        Ok(Self::new(collection))
+        Ok(Self::owned(MemoryMapCollection::new_ref()))
     }
 }
 

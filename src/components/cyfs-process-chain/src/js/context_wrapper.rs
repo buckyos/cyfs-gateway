@@ -55,6 +55,11 @@ impl ContextWrapper {
             JsNativeError::error().with_message(msg)
         })?;
 
+        if !super::scope::is_current(wrapper.env_manager.owner()) {
+            return Err(JsNativeError::error()
+                .with_message("Process-chain context expired")
+                .into());
+        }
         let env = EnvManagerWrapper::new(wrapper.env_manager.clone());
         let obj = EnvManagerWrapper::into_js_object(env, context)?;
         Ok(obj.into())

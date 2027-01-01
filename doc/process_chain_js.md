@@ -53,7 +53,18 @@ git grep -IlE 'js_externals|register_js_external_command|add_js_external|AsyncJa
 | `ctx.env().get("REQ_host")` | 0 | 32 | 同上 |
 | `$REQ` 的 `get("host")` | 0 | 32 | 旧 Map 原型错误，进入转交前已抛异常 |
 
-**兼容性**　宿主释放后，旧 `ctx` 的环境读写、旧环境句柄及请求专属 Map 上的方法会抛出失效错误。需要跨请求使用的字段应显式复制为值。脚本全局状态和普通内存集合仍可保留。只有标记 `MapCollection::is_request_scoped()` 的 HTTP 视图采用弱引用。显式把请求对象存入其他长寿命的宿主集合仍可能延长其生存期。未更改持久化格式、线上协议或默认配置。
+### JS 句柄的有效范围
+
+每个独立执行器 fork 有自己的全局环境，同一次执行的 block 和 chain 共用它。JS 工作线程在调用期间检查句柄是否属于当前执行，检查范围包括参数转换、脚本调用及返回对象的 getter。即使请求 A 仍在处理，请求 B 也不能通过 JS 全局变量保存的 A 的 `ctx`、环境句柄、HTTP 或 TCP 请求 Map、响应 Map 访问 A。异步命令暂停后，A 恢复执行仍可使用自己的有效句柄。
+
+- 同一个 block 内，旧环境句柄仍能访问原来的局部变量。block 结束后，隐式读取从仍存活的原 chain 开始，继续向上查找全局变量。显式访问已经结束的 block 会抛出失效错误，不会指向下一个 block 的同名变量。跨 block 更新全局变量时可明确指定 `"global"`。通过 `invoke` 调用的子 chain 结束且原作用域释放后，旧句柄只允许显式访问同一请求的 `"global"`，不能绑定到调用方的 chain。
+- 网关和脚本库的流请求、HTTP 请求和响应视图使用弱引用。JS 桥还识别指向请求的内存 Map 和列表，以及 TCP 请求的扩展 Map。临时参数如 `{req: $REQ}` 的宿主对象至少保留到本次调用的返回值转换完成，之后由宿主持有者决定其寿命。请求交接和异常退出无需等 JS 垃圾回收。
+- 普通自有 Map 仍可跨调用使用。可以给当前执行的环境根变量绑定请求别名。JS 通过 `insert`、`insert_new` 或环境的嵌套路径把请求句柄写进可长期保存的集合时会报错。需要保存某个字段时，请显式复制值。脚本的全局标量、主动复制的数据和宿主显式共享的业务集合仍由脚本和嵌入方管理。
+- 自定义请求视图应实现 `MapCollection::is_request_scoped()`。有嵌套对象的自定义集合可通过 `collect_nested_handles` 提供直接持有的 Map 和列表。桥接层不会为了判断归属遍历外部数据源或求值 visitor。宿主主动将请求写入长寿命集合仍可能延长它的生存期。
+
+普通路由不进入上述 JS 检查。工作线程在最后一个发送端释放后处理完已排队的工作并退出，显式停止仍然有效。以上变更保留持久化格式、线上协议和默认配置。
+
+回归用例包括[重叠请求和 TCP 回收](../src/components/cyfs-gateway-lib/tests/process_chain_js_isolation.rs)、[HTTP 交接](../src/components/cyfs-gateway-lib/tests/process_chain_js_handoff.rs)、[脚本作用域和注册](../src/components/cyfs-process-chain/src/test/test_js_external.rs)以及[双版本交叉验证](../src/components/cyfs-gateway-lib/tests/process_chain_cross.rs)。
 
 ## 性能验证
 

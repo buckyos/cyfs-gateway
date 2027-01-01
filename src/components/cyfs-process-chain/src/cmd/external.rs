@@ -54,8 +54,28 @@ pub type ExternalCommandRef = Arc<Box<dyn ExternalCommand>>;
 
 #[derive(Clone)]
 pub struct ExternalCommandFactory {
-    commands: Arc<Mutex<HashMap<String, ExternalCommandRef>>>,
+    // None reserves a name while the JS worker compiles it. Readers only
+    // see fully initialized commands. No registry lock spans an await.
+    commands: Arc<Mutex<HashMap<String, Option<ExternalCommandRef>>>>,
     js_command_executor: AsyncJavaScriptCommandExecutorRef,
+}
+
+struct PendingJsRegistration<'a> {
+    factory: &'a ExternalCommandFactory,
+    name: &'a str,
+}
+
+impl Drop for PendingJsRegistration<'_> {
+    fn drop(&mut self) {
+        let mut commands = self.factory.commands.lock().unwrap();
+        if matches!(commands.get(self.name), Some(None)) {
+            // A cancelled future may have left an unacknowledged Load in
+            // flight. Queue cleanup before allowing anyone to reuse the
+            // name. FIFO ordering also covers cancellation after the ack.
+            self.factory.js_command_executor.unload(self.name);
+            commands.remove(self.name);
+        }
+    }
 }
 
 impl ExternalCommandFactory {
@@ -63,16 +83,20 @@ impl ExternalCommandFactory {
         Self::default()
     }
 
-    pub fn register(&self, name: &str, command: ExternalCommandRef) -> Result<(), String> {
+    fn insert(&self, name: &str, command: Option<ExternalCommandRef>) -> Result<(), String> {
         let mut commands = self.commands.lock().unwrap();
         if commands.contains_key(name) {
-            let msg = format!("External command {} already exists, will be replaced", name);
+            let msg = format!("External command {} already exists", name);
             error!("{}", msg);
             return Err(msg);
         }
 
         commands.insert(name.to_string(), command);
+        Ok(())
+    }
 
+    pub fn register(&self, name: &str, command: ExternalCommandRef) -> Result<(), String> {
+        self.insert(name, Some(command))?;
         info!("Registered external command: {}", name);
         Ok(())
     }
@@ -93,9 +117,14 @@ impl ExternalCommandFactory {
         source: String,
         stats: Option<&crate::JsRuntimeStats>,
     ) -> Result<(), String> {
-        let cmd = self
+        self.insert(name, None)?;
+        let _reservation = PendingJsRegistration {
+            factory: self,
+            name,
+        };
+        let mut cmd = self
             .js_command_executor
-            .load_command(name.to_owned(), source, stats)
+            .load_command(name.to_owned(), source, None)
             .await
             .map_err(|e| {
                 let msg = format!(
@@ -106,17 +135,26 @@ impl ExternalCommandFactory {
                 msg
             })?;
 
-        self.register(name, Arc::new(Box::new(cmd) as Box<dyn ExternalCommand>))
+        let mut commands = self.commands.lock().unwrap();
+        let Some(slot @ None) = commands.get_mut(name) else {
+            return Err(format!("Registration of {name} was cancelled"));
+        };
+        cmd.attach_stats(stats);
+        *slot = Some(Arc::new(Box::new(cmd)));
+        Ok(())
     }
 
     pub fn get_command(&self, name: &str) -> Option<ExternalCommandRef> {
         let commands = self.commands.lock().unwrap();
-        commands.get(name).cloned()
+        commands.get(name).cloned().flatten()
     }
 
     pub fn get_command_list(&self) -> Vec<String> {
         let commands = self.commands.lock().unwrap();
-        commands.keys().cloned().collect()
+        commands
+            .iter()
+            .filter_map(|(name, cmd)| cmd.as_ref().map(|_| name.clone()))
+            .collect()
     }
 
     pub fn finalize(&self) {
@@ -318,5 +356,39 @@ impl CommandExecutor for ExternalCommandExecutor {
         };
 
         self.finish(self.command.exec(context, args, &self.args).await)
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abandoned_load_is_unpublished_and_the_name_is_reusable() -> Result<(), String> {
+        let factory = ExternalCommandFactory::new();
+        let name = "probe";
+        let source = "function probe(ctx) { return true; }";
+        // Simulate cancellation after the worker has loaded the command,
+        // but before the registering future processes its acknowledgement.
+        factory.insert(name, None)?;
+        let pending = PendingJsRegistration {
+            factory: &factory,
+            name,
+        };
+        let loaded = factory
+            .js_command_executor
+            .load_command(name.into(), source.into(), None)
+            .await?;
+        assert!(factory.get_command(name).is_none());
+        assert!(factory.get_command_list().is_empty());
+        drop(loaded);
+        drop(pending);
+        let stats = crate::JsRuntimeStats::default();
+        factory
+            .register_js_external_command_with_stats(name, source.into(), Some(&stats))
+            .await?;
+        assert_eq!(factory.get_command_list(), [name]);
+        assert_eq!(stats.snapshot().commands[name].calls, 0);
+        Ok(())
     }
 }

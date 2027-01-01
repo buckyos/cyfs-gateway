@@ -481,3 +481,134 @@ async fn directory_service_uses_a_fresh_hook_for_each_request() {
         assert_eq!(response.status(), status);
     }
 }
+
+// A single linked handler serves all these requests. Exercise the isolated
+// block locals and the distinct post-hook environment in the same response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_host_captures_and_post_hook_stay_with_the_request() {
+    use cyfs_gateway_lib::{
+        HttpServer, ProcessChainConfigs, ProcessChainHttpServer, ServerManager, StreamInfo,
+        TunnelManager,
+    };
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+
+    let chains = |script: &str| -> ProcessChainConfigs {
+        serde_yaml_ng::from_str(&format!(
+            "- id: main\n  priority: 1\n  blocks:\n    - id: main\n      block: |\n        {script}\n"
+        )).unwrap()
+    };
+    let manager = Arc::new(ServerManager::new());
+    let server = ProcessChainHttpServer::builder()
+        .id("concurrent_hosts")
+        .version("HTTP/1.1")
+        .hook_point(chains(concat!(
+            r#"match-host --capture-named h $REQ.host "{service}-{env}.example.com" || reject; "#,
+            r#"match-path --capture-named p $REQ.path "/api/{node}/{plane}/**" || reject; "#,
+            r#"local dest="redirect https://${REQ_host}/${h.service}/${h.env}/${p.node}/${p.plane}"; "#,
+            r#"return --from lib $dest;"#
+        )))
+        .post_hook_point(chains("map-add RESP x-destination-port $REQ_target_port;"))
+        .server_mgr(Arc::downgrade(&manager))
+        .tunnel_manager(TunnelManager::new())
+        .build().await.unwrap();
+    let server = Arc::new(server);
+    let mut jobs = tokio::task::JoinSet::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(16));
+    for client in 0..16 {
+        let server = server.clone();
+        let barrier = barrier.clone();
+        jobs.spawn(async move {
+            barrier.wait().await;
+            for index in 0..64 {
+                let id = client * 64 + index;
+                let host = format!("s{id}-e{id}.example.com");
+                let req = http::Request::builder()
+                    .uri(format!("/api/n{id}/p{id}/data"))
+                    .header("host", &host)
+                    .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+                    .unwrap();
+                let port = 20000 + id;
+                let info = StreamInfo {
+                    dst_addr: Some(format!("127.0.0.1:{port}")),
+                    ..Default::default()
+                };
+                let response = server.serve_request(req, info).await.unwrap();
+                assert_eq!(response.status(), 302);
+                assert_eq!(
+                    response.headers()["location"].to_str().unwrap(),
+                    format!("https://{host}/s{id}/e{id}/n{id}/p{id}")
+                );
+                assert_eq!(
+                    response.headers()["x-destination-port"].to_str().unwrap(),
+                    port.to_string()
+                );
+            }
+        });
+    }
+    while let Some(result) = jobs.join_next().await {
+        result.unwrap();
+    }
+}
+
+// Kept on the public API so the pre-optimization main branch is an
+// independent oracle for both implicit and explicit scope selection.
+#[tokio::test]
+async fn js_handles_keep_live_global_and_chain_bindings_across_blocks() -> Result<(), String> {
+    let env = HookPointEnv::new("scopes", std::env::temp_dir());
+    env.register_js_external_command(
+        "saved_scope",
+        r#"
+        let saved, old;
+        function saved_scope(ctx, phase, expected) {
+            if (phase === "save") {
+                saved = ctx;
+                old = ctx.env();
+                return old.create("name", expected, "chain");
+            }
+            if (old.get("title") !== expected || old.get("name", "chain") !== expected ||
+                old.get("extra", "global") !== expected ||
+                saved.env().get("title", "global") !== expected ||
+                ctx.env().get("title", "block") !== "local") return false;
+            old.set("title", expected + "-updated", "global");
+            return ctx.env().get("title", "global") === expected + "-updated";
+        }
+    "#
+        .into(),
+    )
+    .await?;
+    let hook = HookPoint::new("scopes");
+    hook.load_process_chain_lib(
+        "lib",
+        0,
+        r#"
+        <root><process_chain id="main">
+            <block id="save"><![CDATA[
+                call saved_scope "save" $title || reject;
+            ]]></block>
+            <block id="read"><![CDATA[
+                local title="local";
+                call saved_scope "read" $extra || reject;
+                return --from lib $title;
+            ]]></block>
+        </process_chain></root>
+    "#,
+    )
+    .await?;
+    let template = env.link_hook_point(&hook).await?.prepare_exec_lib("lib")?;
+    for value in ["first", "second", "测试"] {
+        let fork = template.fork();
+        for key in ["title", "extra"] {
+            fork.global_env()
+                .create(key, CollectionValue::String(value.into()))
+                .await?;
+        }
+        let global = fork.global_env().clone();
+        assert_eq!(fork.execute_lib().await?.value(), "local");
+        assert_eq!(
+            global.get("title").await?.unwrap().as_str(),
+            Some(format!("{value}-updated").as_str())
+        );
+    }
+    Ok(())
+}

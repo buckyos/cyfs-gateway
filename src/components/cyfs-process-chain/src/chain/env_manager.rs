@@ -295,11 +295,29 @@ pub(crate) struct WeakEnvManager {
 }
 
 impl WeakEnvManager {
-    pub(crate) fn upgrade(&self) -> Option<EnvManager> {
+    pub(crate) fn owner(&self) -> &Weak<Env> {
+        &self.global
+    }
+
+    pub(crate) fn upgrade(&self, level: Option<EnvLevel>) -> Option<EnvManager> {
+        let global = self.global.upgrade()?;
+        let chain = match self.chain.upgrade() {
+            Some(chain) => chain,
+            None if level == Some(EnvLevel::Global) => global.create_child_env(EnvLevel::Chain),
+            None => return None,
+        };
+        // A saved handle belongs to its original block. Once that block
+        // ends, implicit lookup starts at the surviving chain (and then
+        // global). Never bind to a later block or revive its local values.
+        let scope = match self.scope.upgrade() {
+            Some(scope) => scope,
+            None if level == Some(EnvLevel::Block) => return None,
+            None => Arc::new(ScopeState::default()),
+        };
         Some(EnvManager {
-            global: self.global.upgrade()?,
-            chain: self.chain.upgrade()?,
-            scope: self.scope.upgrade()?,
+            global,
+            chain,
+            scope,
         })
     }
 }

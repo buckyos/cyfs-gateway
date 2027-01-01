@@ -98,6 +98,11 @@ impl ParserContext {
         name: &str,
         command: ExternalCommandRef,
     ) -> Result<(), String> {
+        self.check_local_name(name)?;
+        self.external_commands.register(name, command)
+    }
+
+    pub(crate) fn check_local_name(&self, name: &str) -> Result<(), String> {
         // First check if the command already exists in global factory
         // Local commands should not override global commands to avoid confusion
         if EXTERNAL_COMMAND_FACTORY.get_command(name).is_some() {
@@ -106,7 +111,7 @@ impl ParserContext {
             return Err(msg);
         }
 
-        self.external_commands.register(name, command)
+        Ok(())
     }
 
     pub fn get_external_command(&self, name: &str) -> Option<ExternalCommandRef> {

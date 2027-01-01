@@ -111,6 +111,21 @@ impl Env {
         }
     }
 
+    // The JS bridge needs the actual request views, including their
+    // extensions. Never resolve visitors or consult an external provider
+    // just to identify a handle.
+    pub(crate) async fn request_views(&self) -> Vec<MapCollectionRef> {
+        let Some(values) = self.values.get() else {
+            return Vec::new();
+        };
+        let data = values.data().read().await;
+        data.values()
+            .filter_map(CollectionValue::as_map)
+            .filter(|map| map.is_request_scoped())
+            .cloned()
+            .collect()
+    }
+
     fn writable_values(&self) -> &MemoryMapCollection {
         self.values.get_or_init(MemoryMapCollection::new)
     }

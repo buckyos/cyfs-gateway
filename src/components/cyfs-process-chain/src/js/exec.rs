@@ -247,7 +247,10 @@ impl JavaScriptFunctionCaller {
         // Convert args to JsValue
         let mut js_args: Vec<_> = Vec::with_capacity(args.len());
 
-        // First put context include env_manager
+        // Covers argument conversion, user code and getters on structured
+        // results. The worker may handle a different fork on its next call.
+        let _call = super::scope::CallGuard::enter(env_manager.get_global());
+
         let context_wrapper = ContextWrapper::new(&env_manager);
         let js_context: JsObject = context_wrapper.into_js_object(context).map_err(|e| {
             let msg = format!("Failed to convert ContextWrapper to JsObject: {:?}", e);
@@ -346,11 +349,12 @@ impl JavaScriptFunctionCaller {
                     exception: true,
                 }
             })?;
-        let value = CollectionWrapperHelper::js_value_to_collection_value(&value).map_err(|e| {
-            let msg = format!("Failed to convert result to CollectionValue: {:?}", e);
-            error!("{}", msg);
-            msg
-        })?;
+        let value = CollectionWrapperHelper::js_value_to_collection_value(&value, context)
+            .map_err(|e| {
+                let msg = format!("Failed to convert result to CollectionValue: {:?}", e);
+                error!("{}", msg);
+                msg
+            })?;
 
         let ret = match state {
             true => CommandResult::success_with_value(value),

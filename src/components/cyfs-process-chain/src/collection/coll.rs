@@ -482,6 +482,11 @@ pub type ListCollectionTraverseCallBackRef = Arc<Box<dyn ListCollectionTraverseC
 
 #[async_trait::async_trait]
 pub trait ListCollection: Send + Sync {
+    /// Append directly held map/list handles for host lifetime checks.
+    /// Opaque and persistent collections need not enumerate their data.
+    /// Never follow visitors or recurse while holding a collection lock.
+    async fn collect_nested_handles(&self, _out: &mut Vec<TypedValue>) {}
+
     /// Returns the number of elements in the collection.
     async fn len(&self) -> Result<usize, String>;
 
@@ -583,6 +588,11 @@ impl MapCollectionCursor for DumpMapCollectionCursor {
 
 #[async_trait::async_trait]
 pub trait MapCollection: Send + Sync {
+    /// Append directly held map/list handles for host lifetime checks.
+    /// Opaque and persistent collections need not enumerate their data.
+    /// Never follow visitors or recurse while holding a collection lock.
+    async fn collect_nested_handles(&self, _out: &mut Vec<TypedValue>) {}
+
     /// Request-owned views must not be kept alive by a garbage-collected
     /// script wrapper after the host has finished handling the request.
     fn is_request_scoped(&self) -> bool {

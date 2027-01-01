@@ -141,3 +141,52 @@ async fn js_map_insert_new_does_not_overwrite_a_previous_value() -> Result<(), S
     }
     Ok(())
 }
+
+// The outer argument is temporary, so it has to survive the call. Keeping
+// that same wrapper in JS must not block either HTTP ownership transfer.
+#[tokio::test]
+async fn js_nested_maps_expire_without_retaining_request_or_response() {
+    let manager = Arc::new(ServerManager::new());
+    manager
+        .add_server(Server::Http(Arc::new(handoff::Echo)))
+        .unwrap();
+    let js = Arc::new(JsExternalsManager::new());
+    js.add_js_external(
+        "nested",
+        r#"
+        let previous, leaf;
+        function nested(ctx, outer, phase) {
+            for (const old of [previous, leaf]) {
+                if (!old) continue;
+                try { old.get("host"); return false; }
+                catch (e) { if (!String(e).includes("expired")) throw e; }
+            }
+            previous = outer;
+            leaf = outer.get("box").get("map");
+            if (phase === "request") {
+                leaf.insert("x-pre", leaf.get("host"));
+            } else {
+                leaf.insert("x-post", leaf.get("x-pre"));
+            }
+            return true;
+        }"#
+        .into(),
+    )
+    .await
+    .unwrap();
+    let server = gateway(
+        &manager,
+        &js,
+        r#"call nested {box: {map: $REQ}} "request" || reject;"#,
+        Some(r#"call nested {box: {map: $RESP}} "response" || reject;"#),
+    )
+    .await;
+    for host in ["a.example", "b.example"] {
+        let mut req = requests::request();
+        req.headers_mut().insert("host", host.parse().unwrap());
+        let resp = server.serve_request(req, requests::info()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-pre"], host);
+        assert_eq!(resp.headers()["x-post"], host);
+    }
+}
