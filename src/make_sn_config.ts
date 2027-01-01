@@ -44,7 +44,10 @@
 //                                    web3.$base, *.web3.$base
 //   <rootfs>/ca/                      dev CA cert+key (client trust install)
 //   <rootfs>/sn_server/.buckycli/     sn admin owner config
+//   <rootfs>/sn_aicc.json             which AICC server each user is assigned to
+//                                    (`provider.profile` of /kapi/aicc)
 //   <rootfs>/web3_gateway.yaml        patched when present to load sn.sqlite3
+//                                    and sn_aicc.json
 //   <rootfs>/web3_dns.yaml            独立部署拆分（DNS/relay/SN API），存在时
 //   <rootfs>/web3_relay.yaml          与 web3_gateway.yaml 打同样的 web3_sn
 //   <rootfs>/web3_sn_api.yaml         文本补丁（db 路径、dev bns_proxy 注入）
@@ -95,6 +98,9 @@ const PROVISION_SN_DB_FILE = "sn_db.sqlite3";
 const SN_DB_FILE = "sn.sqlite3";
 const SN_AUTH_DATA_DIR = "sn_token_key";
 const SN_DID_WEB_ROOT_DIR = "sn_did_web";
+const SN_AICC_CONFIG_FILE = "sn_aicc.json";
+// 测试环境里当 SN 的 AICC 服务器的两个种子 Zone；其余用户默认分配到第一个。
+const SN_AICC_SERVER_USERS = ["bob", "charlie"];
 const WEB3_GATEWAY_CONFIG_FILE = "web3_gateway.yaml";
 // web3_gateway.yaml 的独立部署拆分（DNS / 流量转发 / SN API）。每个文件都有
 // 自己的 web3_sn server 块，provision 阶段的文本补丁（sn.sqlite3 db 路径、
@@ -389,7 +395,7 @@ function leadingSpaces(line: string): number {
   return match ? match[0].length : 0;
 }
 
-function patchWeb3GatewayConfigText(text: string): string | null {
+export function patchWeb3GatewayConfigText(text: string): string | null {
   const lines = text.split(/\r?\n/);
   const start = lines.findIndex((line) => line.trim() === "web3_sn:");
   if (start < 0) {
@@ -421,7 +427,8 @@ function patchWeb3GatewayConfigText(text: string): string | null {
       lineIndent === childIndent &&
       (trim.startsWith("v2_auth_data_dir:") ||
         trim.startsWith("auth_data_dir:") ||
-        trim.startsWith("db_path:"))
+        trim.startsWith("db_path:") ||
+        trim.startsWith("aicc_config_path:"))
     ) {
       continue;
     }
@@ -431,6 +438,7 @@ function patchWeb3GatewayConfigText(text: string): string | null {
   const insertLines = [
     `${" ".repeat(childIndent)}auth_data_dir: "{{sn_auth_data_dir}}"`,
     `${" ".repeat(childIndent)}db_path: "{{sn_db_path}}"`,
+    `${" ".repeat(childIndent)}aicc_config_path: "${SN_AICC_CONFIG_FILE}"`,
   ];
   const ipLine = filtered.findIndex((line) =>
     leadingSpaces(line) === childIndent && line.trim().startsWith("ip:")
@@ -470,7 +478,9 @@ function patchWeb3GatewayConfig(targetDir: string): void {
     }
     if (patched !== original) {
       fs.writeFileSync(configPath, patched);
-      console.log(`Patched ${configPath} to use ${SN_DB_FILE}`);
+      console.log(
+        `Patched ${configPath} to use ${SN_DB_FILE} and ${SN_AICC_CONFIG_FILE}`,
+      );
     } else {
       console.log(`${configPath} already uses ${SN_DB_FILE}`);
     }
@@ -657,7 +667,7 @@ async function makeSnConfigs(
 // 1. bns_dv【已实现】`serve --config/--seed-config <yaml>`：seed（签名 key、
 //    幂等策略）+ on_init_txs（type=register_name + initial_documents，
 //    if_exists=apply_mutations 幂等重放；inline_json*/inline_text* 两类文档
-//    载体）。真值见 src/components/bns-server/src/bin/bns_dv.rs 的
+//    载体）。真值见 BNS 仓库 src/components/bns-server/src/bin/bns_dv.rs 的
 //    BnsDvInitConfig。【待扩展】controller policy / owner 变更类 tx type
 //    （P1，托管代发需要）。
 // 2. web3-gateway/start.py【已实现】部署目录存在 bns_dv_seed.yaml 时给
@@ -831,6 +841,29 @@ export function getSeedUserSpecs(): SnSeedUserSpec[] {
       userDomain: isBnsZone ? undefined : params.zone_id,
     };
   });
+}
+
+/**
+ * 产出 `/kapi/aicc` 的分配文件：bob 和 charlie 的 Zone 各当一台 AICC 服务器，
+ * 其他用户默认分配到 bob。两台服务器自己不分配，否则 bob 会被指向它自己。
+ * 改这个文件就是给用户换服务器，立即生效，不用重启 SN。
+ */
+export function makeSnAiccConfig(targetDir: string, snBaseHost: string): void {
+  const specs = getSeedUserSpecs();
+  const servers: Record<string, string> = {};
+  const users: Record<string, { state: string }> = {};
+  for (const username of SN_AICC_SERVER_USERS) {
+    const spec = specs.find((user) => user.username === username);
+    if (!spec) {
+      throw new Error(`${SN_AICC_CONFIG_FILE}: no seed user ${username}`);
+    }
+    const host = spec.userDomain ?? `${username}.web3.${snBaseHost}`;
+    servers[username] = `https://${host}/kapi/aicc`;
+    users[username] = { state: "ineligible" };
+  }
+  const configPath = path.join(targetDir, SN_AICC_CONFIG_FILE);
+  writeJson(configPath, { servers, default: SN_AICC_SERVER_USERS[0], users });
+  console.log(`# Write file: ${configPath}`);
 }
 
 /**
@@ -1704,6 +1737,7 @@ async function main(): Promise<void> {
   await makeSnConfigs(targetDir, snBaseHost, snIp, caDir, DEFAULT_CA_NAME);
   const snDbPath = path.join(targetDir, SN_DB_FILE);
   await makeSnSeedV2(targetDir, envRoot);
+  makeSnAiccConfig(targetDir, snBaseHost);
   applyBindParams(targetDir, devLocal);
   if (devLocal) {
     enableDevLocalBnsProxy(targetDir);

@@ -1,6 +1,8 @@
 use super::*;
 use crate::test_acme::MockAcme;
-use cyfs_identity_cert::{PreparedCertificate, clear_manual_mark, install_manual_certificates};
+use cyfs_identity_cert::{
+    PreparedCertificate, clear_manual_mark, install_acme_certificate, install_manual_certificates,
+};
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNum;
 use openssl::hash::MessageDigest;
@@ -41,12 +43,13 @@ fn install_test_cert(stub: &CertStub, valid_days: i64) {
 
 // A certificate of `lifetime` that expires in `left`.
 fn install_aged_cert(stub: &CertStub, lifetime: chrono::Duration, left: chrono::Duration) {
-    let domain = &stub.inner.acme_item.domain;
+    let primary = stub.inner.acme_item.primary();
+    let domain = &primary.host;
     let not_after = chrono::Utc::now() + left;
     let (cert, key) = generate_test_cert_between(domain, not_after - lifetime, not_after);
     install_acme_certificate(
         &stub.inner.identity_roots,
-        stub.inner.acme_item.identity(),
+        stub.identity_for(primary),
         domain,
         &stub.inner.work_dir,
         &cert,
@@ -114,6 +117,32 @@ async fn concurrent_managers_issue_once_per_domain() {
         let second_cert = second.get_cert_by_host(domain).unwrap().get_cert().unwrap();
         assert_eq!(first_cert.cert, second_cert.cert);
     }
+}
+
+#[tokio::test]
+async fn repeated_group_registration_rejects_conflicting_identity_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let config = test_config(temp.path(), &server);
+    let group = AcmeItem::new_group(
+        vec![
+            AcmeHostMember::new("example.com", None),
+            AcmeHostMember::new("*.example.com", None),
+        ],
+        ChallengeType::Dns01,
+        Some(serde_json::json!({ "dns_provider": "sn-dns" })),
+        config.identity_manager.clone(),
+    )
+    .unwrap();
+    let manager = AcmeCertManager::create(config).await.unwrap();
+    manager.add_acme_item(group.clone()).unwrap();
+    manager.add_acme_item(group.clone()).unwrap();
+    let inherited = group.clone().with_identity(None, None);
+    manager.add_acme_item(inherited).unwrap();
+
+    let other_roots = test_config(&temp.path().join("other"), &server).identity_manager;
+    let conflict = group.with_identity(None, other_roots);
+    assert!(manager.add_acme_item(conflict).is_err());
 }
 
 #[tokio::test]
@@ -232,6 +261,67 @@ async fn the_issued_certificate_records_its_renewal_period() {
     );
 }
 
+async fn wait_for_one_installation(stub: &CertStub, server: &MockAcme) {
+    wait_until(|| {
+        let worker = stub.inner.handle.lock().unwrap();
+        server.orders() > 1 || worker.as_ref().unwrap().is_finished()
+    })
+    .await;
+    assert_eq!(server.orders(), 1);
+    assert_eq!(stub.status().last_error, None);
+}
+
+// The CA backdates a 24-hour certificate by an hour. Its 25-hour validity
+// allows a 24-hour renewal window which the fresh certificate is already in.
+async fn check_backdated_certificate(item: AcmeItem) {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    server.state.backdated_day.store(true, Ordering::SeqCst);
+    server.order_gate.add_permits(1);
+    let mut config = test_config(temp.path(), &server);
+    config.renew_before_expiry = Some(chrono::Duration::days(1));
+    let manager = AcmeCertManager::create(config.clone()).await.unwrap();
+    let member_count = item.members().len();
+    manager.add_acme_item(item.clone()).unwrap();
+
+    let stub = manager.get_cert_by_host("example.com").unwrap();
+    wait_for_one_installation(&stub, &server).await;
+    let statuses = manager.cert_statuses();
+    assert_eq!(statuses.len(), member_count);
+    for status in statuses {
+        assert_eq!(status.state, AcmeCertState::Ready);
+        let cert = status.installed.unwrap();
+        assert_eq!(cert.not_after - cert.not_before, 25 * 3600);
+        let member = manager.get_cert_by_host(&status.host).unwrap();
+        assert!(member.get_cert().is_some());
+    }
+    drop(stub);
+    drop(manager);
+
+    // A restart must keep the original renewal deadline, not place another order.
+    let reloaded = AcmeCertManager::create(config).await.unwrap();
+    reloaded.add_acme_item(item).unwrap();
+    let stub = reloaded.get_cert_by_host("example.com").unwrap();
+    wait_for_one_installation(&stub, &server).await;
+    assert_eq!(stub.status().state, AcmeCertState::Ready);
+}
+
+#[tokio::test]
+async fn a_new_certificate_inside_the_renewal_window_is_installed_once() {
+    let item = AcmeItem::new("example.com".into(), ChallengeType::Http01, None);
+    check_backdated_certificate(item).await;
+}
+
+#[tokio::test]
+async fn a_group_inside_the_renewal_window_is_installed_once() {
+    let members = vec![
+        AcmeHostMember::new("example.com", None),
+        AcmeHostMember::new("*.example.com", None),
+    ];
+    let group = AcmeItem::new_group(members, ChallengeType::Dns01, None, None).unwrap();
+    check_backdated_certificate(group).await;
+}
+
 // Retry delays in the order they were chosen, each listed once.
 async fn retry_delays(stub: &CertStub, time: Duration) -> Vec<u64> {
     let mut delays = Vec::new();
@@ -326,14 +416,17 @@ async fn waiting_renewal_serves_existing_certificate_only_until_expiry() {
         .unwrap();
     let stub = test_stub(&manager, "example.com");
     install_aged_cert(&stub, chrono::Duration::days(90), chrono::Duration::days(3));
-    let _guard = stub.inner.order_lock.lock().await;
+    let mut guards = Vec::new();
+    for lock in &stub.inner.order_locks {
+        guards.push(lock.lock().await);
+    }
+    let _guards = guards;
     stub.load_cert();
     wait_until(|| stub.get_cert().is_some()).await;
     {
         let mut state = stub.inner.mut_part.lock().unwrap();
-        let CertState::Renewing(info) = &mut state.state else {
-            panic!("expected renewal")
-        };
+        assert!(matches!(state.state, CertState::Renewing(_)));
+        let info = state.certificates.get_mut("example.com").unwrap();
         info.expires = chrono::Utc::now() - chrono::Duration::seconds(1);
     }
     assert!(stub.get_cert().is_none());
@@ -376,7 +469,7 @@ async fn retry_wait_honors_deadline_and_observes_external_certificate() {
     let stub = test_stub(&manager, "example.com");
     let start = tokio::time::Instant::now();
     assert!(
-        stub.wait_for_retry(Duration::from_secs(3600))
+        stub.wait_for_retry(Duration::from_secs(3600), false)
             .await
             .unwrap()
             == RetryWait::Elapsed
@@ -384,10 +477,13 @@ async fn retry_wait_honors_deadline_and_observes_external_certificate() {
     assert!(start.elapsed() >= Duration::from_secs(3600));
 
     let start = tokio::time::Instant::now();
-    let (loaded, ()) = tokio::join!(stub.wait_for_retry(Duration::from_secs(3600)), async {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        install_test_cert(&stub, 90);
-    });
+    let (loaded, ()) = tokio::join!(
+        stub.wait_for_retry(Duration::from_secs(3600), false),
+        async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            install_test_cert(&stub, 90);
+        }
+    );
     assert_eq!(loaded.unwrap(), RetryWait::Superseded);
     assert!(start.elapsed() < Duration::from_secs(3600));
     assert!(stub.get_cert().is_some());
@@ -464,7 +560,7 @@ fn install_acme_certificate_rejects_san_mismatch_without_overwrite() {
 }
 
 fn install_manual(stub: &CertStub, valid_days: u32) {
-    let domain = &stub.inner.acme_item.domain;
+    let domain = &stub.inner.acme_item.primary().host;
     let (fullchain_pem, key_pem) = generate_test_cert(domain, valid_days);
     install_manual_certificates(
         &stub.inner.identity_roots,
@@ -505,9 +601,8 @@ async fn manual_certificate_is_neither_ordered_nor_replaced() {
     // Expired: not served any more, still nobody else's to replace.
     {
         let mut mut_part = stub.inner.mut_part.lock().unwrap();
-        let CertState::Manual(Some(info)) = &mut mut_part.state else {
-            panic!("expected a manual certificate")
-        };
+        assert!(matches!(mut_part.state, CertState::Manual));
+        let info = mut_part.certificates.get_mut("example.com").unwrap();
         info.expires = chrono::Utc::now() - chrono::Duration::seconds(1);
     }
     assert!(stub.get_cert().is_none());
@@ -583,7 +678,13 @@ async fn an_upload_during_an_order_is_not_overwritten() {
     let manual = installed_fingerprint(&stub);
     assert_eq!(stub.status().state, AcmeCertState::Manual);
     server.order_gate.add_permits(100);
-    wait_until(|| stub.inner.order_lock.try_lock().is_ok()).await;
+    wait_until(|| {
+        stub.inner
+            .order_locks
+            .iter()
+            .all(|lock| lock.try_lock().is_ok())
+    })
+    .await;
     tokio::time::sleep(MANUAL_CHECK_INTERVAL * 5).await;
     assert_eq!(installed_fingerprint(&stub), manual);
     assert_eq!(server.orders(), 1);
@@ -753,6 +854,8 @@ async fn issuing_in_the_background_is_awaited() {
 struct FakeDns {
     records: Mutex<HashMap<String, Vec<String>>>,
     propagates: std::sync::atomic::AtomicBool,
+    propagation_checks: Mutex<Vec<String>>,
+    propagation_gate: Option<tokio::sync::Semaphore>,
 }
 
 impl FakeDns {
@@ -795,6 +898,14 @@ impl DnsProviderFactory for FakeDnsFactory {
 
     async fn wait_propagation(&self, domain: &str, key_hash: &str) -> Result<()> {
         assert!(self.0.values(domain).iter().any(|value| value == key_hash));
+        self.0
+            .propagation_checks
+            .lock()
+            .unwrap()
+            .push(key_hash.to_owned());
+        if let Some(gate) = &self.0.propagation_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.0.propagates.load(Ordering::SeqCst) {
             Ok(())
         } else {
@@ -831,6 +942,550 @@ async fn dns_manager(
             .unwrap();
     }
     manager
+}
+
+async fn dns_group_manager(
+    temp: &Path,
+    server: &MockAcme,
+    provider: &str,
+    dns: &Arc<FakeDns>,
+) -> AcmeCertManagerRef {
+    server.validation_gate.add_permits(100);
+    dns_group_awaiting_validation(temp, server, provider, dns).await
+}
+
+async fn dns_group_awaiting_validation(
+    temp: &Path,
+    server: &MockAcme,
+    provider: &str,
+    dns: &Arc<FakeDns>,
+) -> AcmeCertManagerRef {
+    server.state.dns_challenges.store(true, Ordering::SeqCst);
+    server.order_gate.add_permits(100);
+    AcmeCertManager::register_dns_provider_factory(
+        provider,
+        Arc::new(FakeDnsFactory(dns.clone())),
+    );
+    let mut config = test_config(temp, server);
+    config.dns_providers = Some(HashMap::from([(
+        provider.to_string(),
+        serde_json::json!({}),
+    )]));
+    let manager = AcmeCertManager::create(config).await.unwrap();
+    let members = ["example.com", "*.example.com"]
+        .iter()
+        .map(|host| AcmeHostMember::new(*host, None))
+        .collect();
+    manager
+        .add_acme_item(
+            AcmeItem::new_group(
+                members,
+                ChallengeType::Dns01,
+                Some(serde_json::json!({ "dns_provider": provider })),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    manager
+}
+
+#[tokio::test]
+async fn grouped_dns_publishes_both_values_before_waiting_and_validating() {
+    const NAME: &str = "_acme-challenge.example.com";
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns {
+        propagation_gate: Some(tokio::sync::Semaphore::new(0)),
+        ..Default::default()
+    });
+    dns.propagates.store(true, Ordering::SeqCst);
+    let manager = dns_group_manager(temp.path(), &server, "test-group-propagation", &dns).await;
+
+    // A resolver can cache this first answer for both authorizations.
+    wait_until(|| !dns.propagation_checks.lock().unwrap().is_empty()).await;
+    let values = dns.values(NAME);
+    assert_eq!(values.len(), 2);
+    assert_ne!(values[0], values[1]);
+    // Both waits must start without either completing (one shared TTL window).
+    wait_until(|| dns.propagation_checks.lock().unwrap().len() == 2).await;
+    let checked = dns.propagation_checks.lock().unwrap().clone();
+    assert!(values.iter().all(|value| checked.contains(value)));
+    assert_eq!(server.validations(), 0);
+    dns.propagation_gate.as_ref().unwrap().add_permits(2);
+    wait_until(|| {
+        dns.values(NAME).is_empty()
+            && manager
+                .cert_statuses()
+                .iter()
+                .all(|s| s.state == AcmeCertState::Ready)
+    })
+    .await;
+    assert_eq!(server.validations(), 2);
+    assert_eq!(server.orders(), 1);
+}
+
+#[tokio::test]
+async fn grouped_dns_propagation_failure_cleans_all_values_without_validation() {
+    const NAME: &str = "_acme-challenge.example.com";
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    // The first value is visible. Hold the second until we can fail its check.
+    let dns = Arc::new(FakeDns {
+        propagation_gate: Some(tokio::sync::Semaphore::new(1)),
+        ..Default::default()
+    });
+    dns.propagates.store(true, Ordering::SeqCst);
+    dns.records
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), vec!["unrelated".into()]);
+    let manager = dns_group_manager(temp.path(), &server, "test-group-timeout", &dns).await;
+    wait_until(|| dns.propagation_checks.lock().unwrap().len() == 2).await;
+    assert_eq!(dns.values(NAME).len(), 3);
+    assert_eq!(server.validations(), 0);
+    dns.propagates.store(false, Ordering::SeqCst);
+    dns.propagation_gate.as_ref().unwrap().add_permits(1);
+    wait_until(|| {
+        manager
+            .cert_statuses()
+            .iter()
+            .all(|s| s.last_error.is_some())
+    })
+    .await;
+    wait_until(|| dns.values(NAME) == ["unrelated"]).await;
+    assert_eq!(server.validations(), 0);
+    assert_eq!(server.orders(), 1);
+}
+
+#[tokio::test]
+async fn dropping_a_group_during_propagation_cancels_both_waits_and_cleans_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns {
+        propagation_gate: Some(tokio::sync::Semaphore::new(0)),
+        ..Default::default()
+    });
+    let manager = dns_group_manager(temp.path(), &server, "test-drop-propagation", &dns).await;
+    wait_until(|| dns.propagation_checks.lock().unwrap().len() == 2).await;
+    drop(manager);
+    wait_until(|| dns.values("_acme-challenge.example.com").is_empty()).await;
+    assert_eq!(server.validations(), 0);
+}
+
+#[tokio::test]
+async fn dropping_a_group_during_validation_removes_only_its_txt_values() {
+    const NAME: &str = "_acme-challenge.example.com";
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns::default());
+    dns.propagates.store(true, Ordering::SeqCst);
+    dns.records
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), vec!["unrelated".into()]);
+    let manager =
+        dns_group_awaiting_validation(temp.path(), &server, "test-group-drop", &dns).await;
+
+    wait_until(|| server.validations_waiting() == 1).await;
+    assert_eq!(dns.values(NAME).len(), 3);
+    drop(manager);
+    wait_until(|| dns.values(NAME) == ["unrelated"]).await;
+}
+
+#[tokio::test]
+async fn a_group_gets_one_order_and_one_certificate() {
+    const NAME: &str = "_acme-challenge.example.com";
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns::default());
+    dns.propagates.store(true, Ordering::SeqCst);
+    let manager = dns_group_manager(temp.path(), &server, "test-group-one", &dns).await;
+
+    wait_until(|| {
+        manager
+            .cert_statuses()
+            .iter()
+            .all(|status| status.state == AcmeCertState::Ready)
+    })
+    .await;
+    assert_eq!(server.orders(), 1);
+
+    let statuses = manager.cert_statuses();
+    assert_eq!(statuses.len(), 2);
+    let installed = statuses
+        .iter()
+        .map(|status| status.installed.clone().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(installed[0].fingerprint, installed[1].fingerprint);
+    for certificate in &installed {
+        assert!(certificate.dns_names.contains(&"example.com".to_string()));
+        assert!(certificate.dns_names.contains(&"*.example.com".to_string()));
+    }
+
+    let primary = manager.get_cert_by_host("example.com").unwrap();
+    let wildcard = manager.get_cert_by_host("*.example.com").unwrap();
+    assert!(primary.get_cert().is_some());
+    assert!(wildcard.get_cert().is_some());
+    assert!(manager.get_cert_by_host("sub.example.com").is_some());
+    assert!(manager.get_cert_by_host("other.example").is_none());
+    assert!(manager.restart_cert("*.example.com"));
+
+    wait_until(|| dns.values(NAME).is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_group_serves_the_same_certificate_for_both_tls_names() {
+    use openssl::ssl::{SslConnector, SslMethod};
+    use openssl::x509::verify::X509VerifyFlags;
+    use std::io;
+
+    // Exchange TLS records directly between the OpenSSL client and rustls.
+    #[derive(Debug)]
+    struct Server(rustls::ServerConnection);
+
+    impl io::Read for Server {
+        fn read(&mut self, mut buf: &mut [u8]) -> io::Result<usize> {
+            self.0.write_tls(&mut buf)
+        }
+    }
+
+    impl io::Write for Server {
+        fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+            let n = self.0.read_tls(&mut buf)?;
+            self.0.process_new_packets().map_err(io::Error::other)?;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns::default());
+    dns.propagates.store(true, Ordering::SeqCst);
+    let manager = dns_group_manager(temp.path(), &server, "test-group-sni", &dns).await;
+    let apex = manager.get_cert_by_host("example.com").unwrap();
+    wait_until(|| apex.get_cert().is_some()).await;
+    assert_eq!(server.orders(), 1);
+    let key = apex.get_cert().unwrap();
+
+    // Trust the mock leaf directly and let the client verify each hostname.
+    let mut client = SslConnector::builder(SslMethod::tls()).unwrap();
+    let store = client.cert_store_mut();
+    store
+        .add_cert(X509::from_der(&key.cert[0]).unwrap())
+        .unwrap();
+    store.set_flags(X509VerifyFlags::PARTIAL_CHAIN).unwrap();
+    let client = client.build();
+    #[allow(deprecated)]
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(manager);
+    let config = Arc::new(config);
+    for host in ["example.com", "sub.example.com"] {
+        let peer = Server(rustls::ServerConnection::new(config.clone()).unwrap());
+        let tls = client.connect(host, peer).unwrap();
+        assert!(!tls.get_ref().0.is_handshaking());
+        let cert = tls.ssl().peer_certificate().unwrap();
+        assert_eq!(cert.to_der().unwrap(), key.cert[0].as_ref());
+    }
+}
+
+#[tokio::test]
+async fn a_shared_identity_must_cover_each_member() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let manager = AcmeCertManager::create(test_config(temp.path(), &server))
+        .await
+        .unwrap();
+    install_test_cert(&test_stub(&manager, "example.com"), 90);
+    let members = vec![
+        AcmeHostMember::new("example.com", Some("did:web:example.com".into())),
+        AcmeHostMember::new("*.example.com", Some("did:web:example.com".into())),
+    ];
+    manager
+        .add_acme_item(AcmeItem::new_group(members, ChallengeType::Dns01, None, None).unwrap())
+        .unwrap();
+
+    // Pause the new order to inspect what each name serves during migration.
+    let apex = manager.get_cert_by_host("example.com").unwrap();
+    let sub = manager.get_cert_by_host("sub.example.com").unwrap();
+    wait_until(|| server.orders() == 1).await;
+    let old = apex.get_cert().unwrap();
+    assert_eq!(
+        certificate_summary(&old.cert[0]).unwrap().dns_names,
+        ["example.com"]
+    );
+    assert!(sub.get_cert().is_none());
+
+    server.order_gate.add_permits(1);
+    wait_for_one_installation(&apex, &server).await;
+    let issued = sub.get_cert().unwrap();
+    assert_ne!(issued.cert, old.cert);
+    assert_eq!(apex.get_cert().unwrap().cert, issued.cert);
+    let names = certificate_summary(&issued.cert[0]).unwrap().dns_names;
+    assert!(names.iter().any(|n| n == "example.com"));
+    assert!(names.iter().any(|n| n == "*.example.com"));
+}
+
+#[tokio::test]
+async fn a_group_resumes_installation_after_restart_without_a_new_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns::default());
+    dns.propagates.store(true, Ordering::SeqCst);
+    let roots = IdentityRoots::new(temp.path().join("identity"), temp.path().join("security"));
+    let wildcard = roots
+        .x509_paths("*.example.com", IdentityUsage::Server)
+        .unwrap();
+    let blocked_dir = wildcard.private_key.parent().unwrap();
+    std::fs::create_dir_all(blocked_dir.parent().unwrap()).unwrap();
+    std::fs::write(blocked_dir, "block installation of the second member").unwrap();
+
+    let manager = dns_group_manager(temp.path(), &server, "test-group-resume", &dns).await;
+    let stub = manager.get_cert_by_host("example.com").unwrap();
+    wait_until(|| stub.status().last_error.is_some()).await;
+    let first = installed_certificate(&roots, "example.com")
+        .unwrap()
+        .unwrap();
+    assert!(
+        installed_certificate(&roots, "*.example.com")
+            .unwrap()
+            .is_none()
+    );
+    let pending_path = stub.pending_group_certificate_path().unwrap();
+    assert!(pending_path.is_file());
+    assert_eq!(server.orders(), 1);
+    stub.cancel_load();
+    drop(manager);
+
+    std::fs::remove_file(blocked_dir).unwrap();
+    // Even with an independently valid certificate restored for the other
+    // member, the group still has a shared installation to finish.
+    let (old_cert, old_key) = generate_test_cert("*.example.com", 90);
+    install_acme_certificate(
+        &roots,
+        "*.example.com",
+        "*.example.com",
+        pending_path.parent().unwrap(),
+        &old_cert,
+        &old_key,
+        chrono::Duration::days(7),
+    )
+    .unwrap();
+    let manager = dns_group_manager(temp.path(), &server, "test-group-resume", &dns).await;
+    wait_until(|| {
+        !pending_path.exists()
+            && manager
+                .cert_statuses()
+                .iter()
+                .all(|status| status.state == AcmeCertState::Ready)
+    })
+    .await;
+
+    let second = installed_certificate(&roots, "*.example.com")
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.fingerprint, first.fingerprint);
+    assert_eq!(server.orders(), 1);
+    assert!(!pending_path.exists());
+}
+
+#[tokio::test]
+async fn existing_host_certificates_are_merged_on_the_next_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns::default());
+    dns.propagates.store(true, Ordering::SeqCst);
+    let roots = IdentityRoots::new(
+        temp.path().join("identity"),
+        temp.path().join("security"),
+    );
+    let seed_work = temp.path().join("seed");
+    std::fs::create_dir_all(&seed_work).unwrap();
+    for host in ["example.com", "*.example.com"] {
+        let (cert, key) = generate_test_cert(host, 90);
+        install_acme_certificate(
+            &roots,
+            host,
+            host,
+            &seed_work,
+            &cert,
+            &key,
+            chrono::Duration::days(7),
+        )
+        .unwrap();
+    }
+
+    let manager = dns_group_manager(temp.path(), &server, "test-group-merge", &dns).await;
+    wait_until(|| {
+        manager
+            .cert_statuses()
+            .iter()
+            .all(|status| status.state == AcmeCertState::Ready)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.orders(), 0, "valid per-host certificates are kept");
+    let before = manager.cert_statuses();
+    assert_ne!(
+        before[0].installed.as_ref().unwrap().fingerprint,
+        before[1].installed.as_ref().unwrap().fingerprint
+    );
+    for (member, host) in [
+        ("example.com", "example.com"),
+        ("*.example.com", "sub.example.com"),
+    ] {
+        let installed = installed_certificate(&roots, member).unwrap().unwrap();
+        let served = manager.get_cert_by_host(host).unwrap().get_cert().unwrap();
+        assert_eq!(
+            certificate_summary(&served.cert[0]).unwrap().fingerprint,
+            installed.fingerprint
+        );
+    }
+
+    // The wildcard is still usable, but it alone has entered its renewal window.
+    let now = chrono::Utc::now();
+    let (cert, key) = generate_test_cert_between(
+        "*.example.com",
+        now - chrono::Duration::days(87),
+        now + chrono::Duration::days(3),
+    );
+    install_acme_certificate(
+        &roots,
+        "*.example.com",
+        "*.example.com",
+        &seed_work,
+        &cert,
+        &key,
+        chrono::Duration::days(7),
+    )
+    .unwrap();
+    manager.check_all_certs().unwrap();
+    wait_until(|| server.orders() == 1).await;
+    wait_until(|| {
+        let statuses = manager.cert_statuses();
+        let fingerprints = statuses
+            .iter()
+            .filter_map(|status| {
+                status
+                    .installed
+                    .as_ref()
+                    .map(|certificate| certificate.fingerprint.clone())
+            })
+            .collect::<Vec<_>>();
+        fingerprints.len() == 2 && fingerprints[0] == fingerprints[1]
+    })
+    .await;
+    let after = manager.cert_statuses();
+    assert_eq!(
+        after[0].installed.as_ref().unwrap().fingerprint,
+        after[1].installed.as_ref().unwrap().fingerprint
+    );
+    assert_eq!(server.orders(), 1);
+}
+
+#[tokio::test]
+async fn manual_member_is_excluded_and_can_rejoin_the_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    let dns = Arc::new(FakeDns::default());
+    dns.propagates.store(true, Ordering::SeqCst);
+    let roots = IdentityRoots::new(temp.path().join("identity"), temp.path().join("security"));
+    let (fullchain_pem, key_pem) = generate_test_cert("example.com", 90);
+    install_manual_certificates(
+        &roots,
+        &[PreparedCertificate {
+            host: "example.com".into(),
+            fullchain_pem,
+            key_pem,
+        }],
+    )
+    .unwrap();
+    let manual = installed_certificate(&roots, "example.com")
+        .unwrap()
+        .unwrap();
+
+    let manager = dns_group_manager(temp.path(), &server, "test-group-manual", &dns).await;
+    wait_until(|| {
+        manager.cert_statuses().iter().any(|status| {
+            status.host == "*.example.com" && status.state == AcmeCertState::Ready
+        })
+    })
+    .await;
+    let wildcard = installed_certificate(&roots, "*.example.com")
+        .unwrap()
+        .unwrap();
+    assert_eq!(wildcard.dns_names, ["*.example.com"]);
+    assert_eq!(
+        installed_certificate(&roots, "example.com")
+            .unwrap()
+            .unwrap(),
+        manual
+    );
+    assert_eq!(server.orders(), 1);
+
+    clear_manual_mark(&roots, "example.com").unwrap();
+    assert!(manager.restart_cert("example.com"));
+    wait_until(|| {
+        server.orders() == 2
+            && manager.cert_statuses().iter().all(|status| {
+                status.state == AcmeCertState::Ready
+                    && status.installed.as_ref().is_some_and(|cert| {
+                        cert.dns_names.len() == 2 && cert.manager == Some(CertManager::Acme)
+                    })
+            })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_group_order_counts_when_only_one_member_needs_a_certificate() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockAcme::new().await;
+    server.state.refuse_orders.store(true, Ordering::SeqCst);
+    let roots = IdentityRoots::new(temp.path().join("identity"), temp.path().join("security"));
+    let (cert, key) = generate_test_cert("example.com", 90);
+    install_acme_certificate(
+        &roots,
+        "example.com",
+        "example.com",
+        temp.path(),
+        &cert,
+        &key,
+        chrono::Duration::days(7),
+    )
+    .unwrap();
+
+    let manager = dns_group_manager(
+        temp.path(),
+        &server,
+        "test-group-refusal",
+        &Arc::new(FakeDns::default()),
+    )
+    .await;
+    let apex = manager.get_cert_by_host("example.com").unwrap();
+    wait_until(|| apex.status().last_error.is_some()).await;
+    assert_eq!(apex.inner.mut_part.lock().unwrap().refused_orders, 1);
+    assert!(apex.get_cert().is_some());
+    let wildcard = manager.get_cert_by_host("sub.example.com").unwrap();
+    assert!(wildcard.get_cert().is_none());
+    let statuses = manager.cert_statuses();
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|status| status.host == "*.example.com")
+            .unwrap()
+            .state,
+        AcmeCertState::Ordering
+    );
 }
 
 #[tokio::test]

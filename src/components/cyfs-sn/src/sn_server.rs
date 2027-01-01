@@ -1,10 +1,11 @@
 use crate::api::{
-    handle_auth, handle_bns_proxy, handle_device, handle_dns, handle_domain, handle_user,
-    handle_zone,
+    handle_aicc, handle_auth, handle_bns_proxy, handle_device, handle_dns, handle_domain,
+    handle_user, handle_zone,
 };
 use crate::name_info_cache::{
     NameInfoCache, NameInfoCacheQueryResult, NameInfoCacheRef, MIN_NAME_INFO_CACHE_TTL_SECS,
 };
+use crate::sn_aicc::AiccConfigFile;
 use crate::sn_auth_manager::SnAuthManager;
 use crate::sn_bns_proxy::{
     SNBnsProxyConfig, SnBnsControllerBindingStoreRef, SnBnsProxy, SnBnsProxyController,
@@ -358,6 +359,7 @@ enum SnRpcPath {
     Auth,
     DeviceInfo,
     BnsProxy,
+    Aicc,
     InternalRoot,
 }
 
@@ -396,6 +398,7 @@ impl SnRpcPath {
             "/kapi/sn/auth" => Some(Self::Auth),
             "/kapi/sn/deviceinfo" => Some(Self::DeviceInfo),
             "/kapi/sn/bns-proxy" => Some(Self::BnsProxy),
+            "/kapi/aicc" => Some(Self::Aicc),
             _ => None,
         }
     }
@@ -406,6 +409,7 @@ impl SnRpcPath {
             Self::Auth => "/kapi/sn/auth",
             Self::DeviceInfo => "/kapi/sn/deviceinfo",
             Self::BnsProxy => "/kapi/sn/bns-proxy",
+            Self::Aicc => "/kapi/aicc",
             Self::InternalRoot => "/",
         }
     }
@@ -462,6 +466,7 @@ pub struct SNServer {
     bns_owner_reader: Arc<BnsRpcDocumentReader>,
     region_probe_config: Arc<RegionProbeConfigPublisher>,
     region_probe_diagnosed_etag: Arc<RwLock<Option<String>>>,
+    aicc_config: Arc<AiccConfigFile>,
     /// `auth.owner_login` 声明的 jti → exp；只在本进程内防重放。
     owner_login_jti: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Last `resolve_ood_by_hostname` answers; only set when the databases are
@@ -513,6 +518,7 @@ impl SNServer {
             "bns.publish_dns_txt" | "bns.publish_document" | "owner.remove_bound_zone" => {
                 SnRpcPath::BnsProxy
             }
+            "provider.profile" => SnRpcPath::Aicc,
             // internal/admin only：不在外部 HTTP 路径开放（QA/loopback 通道可用）。
             "bns.publish_relay_assignment" | "bns.register_name_bootstrap" => {
                 SnRpcPath::InternalRoot
@@ -593,6 +599,7 @@ impl SNServer {
             SnRpcPath::Auth
             | SnRpcPath::DeviceInfo
             | SnRpcPath::BnsProxy
+            | SnRpcPath::Aicc
             | SnRpcPath::InternalRoot => Self::preferred_rpc_path(method) == path,
             SnRpcPath::Root => false,
         }
@@ -609,7 +616,13 @@ impl SNServer {
             server_config
                 .region_probe_config_path
                 .as_deref()
-                .map(resolve_region_probe_config_path),
+                .map(resolve_config_file_path),
+        ));
+        let aicc_config = Arc::new(AiccConfigFile::new(
+            server_config
+                .aicc_config_path
+                .as_deref()
+                .map(resolve_config_file_path),
         ));
         let server_host = server_config.host;
         let server_ip = Self::parse_server_ip(server_config.ip.as_deref())?;
@@ -672,6 +685,7 @@ impl SNServer {
             bns_owner_reader,
             region_probe_config,
             region_probe_diagnosed_etag: Arc::new(RwLock::new(None)),
+            aicc_config,
             owner_login_jti: Arc::new(std::sync::Mutex::new(HashMap::new())),
             hostname_ood_cache: None,
         };
@@ -885,6 +899,10 @@ impl SNServer {
 
     pub fn did_resolver(&self) -> SnDidResolverRef {
         self.did_resolver.clone()
+    }
+
+    pub(crate) fn aicc_config(&self) -> &AiccConfigFile {
+        &self.aicc_config
     }
 
     pub(crate) fn bns_proxy(&self) -> Option<Arc<SnBnsProxy>> {
@@ -1383,6 +1401,7 @@ impl SNServer {
                 handle_bns_proxy(self, Self::rewrite_rpc_method(req, bare_method.as_str())).await
             }
             "owner.remove_bound_zone" => handle_bns_proxy(self, req).await,
+            "provider.profile" => handle_aicc(self, req).await,
             "admin.clear_state_by_active_code" => {
                 self.clear_state_by_active_code(Self::rewrite_rpc_method(
                     req,
@@ -2325,7 +2344,7 @@ enum ResolvedRemoteTransportSecurity {
 }
 
 /// 相对路径按网关主配置目录解析，与 `seed_path` / local DNS 文件一致。
-pub fn resolve_region_probe_config_path(config_path: &str) -> PathBuf {
+pub fn resolve_config_file_path(config_path: &str) -> PathBuf {
     let path = Path::new(config_path);
     if path.is_absolute() {
         path.to_path_buf()
@@ -2359,6 +2378,10 @@ pub struct SNServerConfig {
     /// 两种情况都不影响 `auth.register`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region_probe_config_path: Option<String>,
+    /// `/kapi/aicc` 的 `provider.profile` 使用的 AICC 分配文件，格式见 SN-API.md 第 11 节。
+    /// 相对路径按网关主配置目录解析；改文件立即生效。未配置时所有用户都是 `ineligible`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aicc_config_path: Option<String>,
     /// C 类种子文件（sn_seed.yaml）路径；相对路径按网关主配置目录解析
     /// （与 local_dns 的 file_path 同语义）。文件缺失时跳过导入。
     #[serde(default)]

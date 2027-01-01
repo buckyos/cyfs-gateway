@@ -2707,6 +2707,38 @@ fn simple_get_request(uri: &str) -> http::Request<BoxBody<Bytes, ServerError>> {
         .unwrap()
 }
 
+#[test]
+fn upstream_sni_error_redacts_query_only() {
+    for (suffix, expected) in [("", ""), ("?nonce=secret&next=private", "?<redacted>")] {
+        let url = Url::parse(&format!("file:///callback{suffix}")).unwrap();
+        let err = ProcessChainHttpServer::upstream_sni_host(&url).unwrap_err();
+        assert_eq!(err.code(), ServerErrorCode::InvalidConfig);
+        assert!(err.msg().contains(&format!("file:///callback{expected}")));
+        assert!(!err.msg().contains("secret") && !err.msg().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn malformed_forward_target_redacts_the_joined_request_query() {
+    let server = build_forward_server(
+        "invalid_upstream",
+        "127.0.0.1:1".parse().unwrap(),
+        HttpServerTimeouts::default(),
+    )
+    .await;
+    let err = server
+        .handle_forward_upstream(
+            simple_get_request("/callback?nonce=secret&next=private"),
+            "http://[invalid",
+            &StreamInfo::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ServerErrorCode::InvalidConfig);
+    assert!(err.msg().contains("/callback?<redacted>"));
+    assert!(!err.msg().contains("secret") && !err.msg().contains("private"));
+}
+
 #[tokio::test]
 async fn test_forward_to_silent_upstream_hits_response_timeout() {
     let silent = spawn_silent_upstream().await;
@@ -2722,10 +2754,15 @@ async fn test_forward_to_silent_upstream_hits_response_timeout() {
 
     let started = std::time::Instant::now();
     let err = server
-        .serve_request(simple_get_request("/slow"), StreamInfo::default())
+        .serve_request(
+            simple_get_request("/api/user/sso_callback?nonce=123456&redirect_url=private"),
+            StreamInfo::default(),
+        )
         .await
         .expect_err("a silent upstream must not produce a response");
     let elapsed = started.elapsed();
+    assert!(err.msg().contains("/api/user/sso_callback?<redacted>"));
+    assert!(!err.msg().contains("123456") && !err.msg().contains("private"));
 
     assert_eq!(
         err.code(),

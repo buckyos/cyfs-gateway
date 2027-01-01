@@ -11,10 +11,12 @@ import {
   enableDevVmBnsProxy,
   getSeedUserSpecs,
   makeBnsDvSeedConfig,
+  makeSnAiccConfig,
   makeSnAuthSeedConfig,
   materializeSnDidWebDocuments,
   omitSnSelfBootstrapParams,
   patchLocalDnsBnsRecord,
+  patchWeb3GatewayConfigText,
   prepareSeedIdentities,
   writeMachineConfig,
 } from "./make_sn_config.ts";
@@ -32,6 +34,44 @@ Deno.test("machine config sets independent BNS resolver and bridge hosts", async
     }
   } finally {
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("AICC assignment sends users to bob and keeps the servers unassigned", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    makeSnAiccConfig(root, "devtests.org");
+    const config = JSON.parse(await Deno.readTextFile(`${root}/sn_aicc.json`));
+    const expected = {
+      servers: {
+        bob: "https://bob.web3.devtests.org/kapi/aicc",
+        charlie: "https://charlie.me/kapi/aicc",
+      },
+      default: "bob",
+      users: { bob: { state: "ineligible" }, charlie: { state: "ineligible" } },
+    };
+    if (JSON.stringify(config) !== JSON.stringify(expected)) {
+      throw new Error(`unexpected sn_aicc.json: ${JSON.stringify(config)}`);
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("only the generated deployment points web3_sn at the AICC assignment", async () => {
+  const template = await Deno.readTextFile(
+    new URL("./web3-gateway/web3_gateway.yaml", import.meta.url),
+  );
+  if (template.includes("aicc_config_path")) {
+    throw new Error("production template must not assign AICC servers");
+  }
+  const once = patchWeb3GatewayConfigText(template);
+  const twice = patchWeb3GatewayConfigText(once ?? "");
+  if (once === null || once !== twice) {
+    throw new Error("patching web3_sn is not idempotent");
+  }
+  if (once.split('    aicc_config_path: "sn_aicc.json"').length !== 2) {
+    throw new Error("aicc_config_path was not patched exactly once");
   }
 });
 

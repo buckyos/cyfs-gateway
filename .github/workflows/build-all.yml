@@ -16,7 +16,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  build-date:
+    # One date for the version of every platform. Re-running only the failed jobs keeps this
+    # output, so a platform rebuilt on a later day still matches the others.
+    runs-on: ubuntu-24.04
+    outputs:
+      value: ${{ steps.date.outputs.value }}
+    steps:
+    - id: date
+      run: echo "value=$(date -u +%y%m%d)" >> "$GITHUB_OUTPUT"
   build-windows:
+    needs: build-date
     strategy:
       fail-fast: false
       matrix:
@@ -24,8 +34,10 @@ jobs:
     uses: ./.github/workflows/build-windows.yml
     with:
       arch: ${{ matrix.arch }}
+      build_date: ${{ needs.build-date.outputs.value }}
       enable_tests: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_tests }}
   build-linux:
+    needs: build-date
     strategy:
       fail-fast: false
       matrix:
@@ -33,8 +45,10 @@ jobs:
     uses: ./.github/workflows/build-linux.yml
     with:
       arch: ${{ matrix.arch }}
+      build_date: ${{ needs.build-date.outputs.value }}
       enable_tests: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_tests }}
   build-macos:
+    needs: build-date
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +56,7 @@ jobs:
     uses: ./.github/workflows/build-macos.yml
     with:
       arch: ${{ matrix.arch }}
+      build_date: ${{ needs.build-date.outputs.value }}
       enable_tests: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_tests }}
 
   upload-payloads:

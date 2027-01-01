@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import argparse
+import io
+import tarfile
 import os
 import platform
 import shutil
@@ -11,6 +13,7 @@ from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = SRC_ROOT.parent
+BNS_ROOT = Path(os.environ.get("BNS_ROOT", REPO_ROOT.parent / "BNS")).resolve()
 STAGING_ROOT = Path("/tmp/buckyos-vmtest/cyfs-gateway")
 STAGING_DIR = STAGING_ROOT / "web3-gateway"
 
@@ -28,6 +31,7 @@ REQUIRED_FILES = (
     "bns_dv",
     "web3_gateway.yaml",
     "region-probe-config.json",
+    "sn_aicc.json",
     "params.json",
     "sn_seed.yaml",
     "bns_dv_seed.yaml",
@@ -56,6 +60,7 @@ DEPLOYMENT_CONFIG_FILES = (
     "params.json",
     "web3_gateway.yaml",
     "region-probe-config.json",
+    "sn_aicc.json",
     "machine.json",
     "sn_seed.yaml",
     "bns_dv_seed.yaml",
@@ -281,20 +286,18 @@ def discard_failed_update_binary() -> None:
 
 
 def copy_bns_source() -> None:
-    source = SRC_ROOT / "apps" / "bns"
+    # Local Hardhat overrides can contain deployment keys. Only export committed inputs.
+    archive = subprocess.check_output([
+        "git", "-C", str(BNS_ROOT), "archive", "--format=tar", "HEAD:src/apps/bns",
+        "--", "package.json", "package-lock.json", "hardhat.config.ts", "tsconfig.json",
+        "src", "hardhat-scripts",
+    ])
     target = STAGING_DIR / "bns"
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True)
-    for filename in (
-        "package.json",
-        "package-lock.json",
-        "hardhat.config.ts",
-        "tsconfig.json",
-    ):
-        shutil.copy2(source / filename, target / filename)
-    for dirname in ("src", "hardhat-scripts"):
-        shutil.copytree(source / dirname, target / dirname)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(target, filter="data")
     print(f"[staging] copied BNS Hardhat project: {target}")
 
 
@@ -319,6 +322,11 @@ def make_sn_config(sn_ip: str, enable_bns_proxy: bool = False) -> None:
 def build_all(target: str, sn_ip: str, enable_bns_proxy: bool = False) -> None:
     recreate_staging()
     run_build(target)
+    subprocess.run(
+        [devkit_command("buckyos-build"), target, "--app=bns"],
+        cwd=BNS_ROOT / "src", check=True,
+    )
+    shutil.copy2(BNS_ROOT / "src/dist/bns_dv", STAGING_DIR / "bns_dv")
     copy_bns_source()
     make_sn_config(sn_ip, enable_bns_proxy)
     validate_complete_staging()

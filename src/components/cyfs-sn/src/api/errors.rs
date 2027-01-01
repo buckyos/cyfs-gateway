@@ -39,6 +39,8 @@ pub(crate) enum SnApiErrorCode {
     OwnerDocumentConflict = 1030,
     OwnerAuthorizationFailed = 1031,
     ZoneNotBound = 1032,
+    /// `provider.profile` 暂时读不到 AICC 分配，稍后重试。
+    AiccProfileUnavailable = 1033,
     InternalError = 1099,
 }
 
@@ -78,6 +80,7 @@ impl SnApiErrorCode {
             Self::OwnerDocumentConflict => "owner_document_conflict",
             Self::OwnerAuthorizationFailed => "owner_authorization_failed",
             Self::ZoneNotBound => "zone_not_bound",
+            Self::AiccProfileUnavailable => "aicc_profile_unavailable",
             Self::InternalError => "internal_error",
         }
     }

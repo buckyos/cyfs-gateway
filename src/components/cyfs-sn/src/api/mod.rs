@@ -1,3 +1,4 @@
+mod aicc;
 mod auth;
 mod bns_proxy;
 mod common;
@@ -8,6 +9,7 @@ mod errors;
 mod user;
 mod zone;
 
+pub(crate) use aicc::handle_aicc;
 pub(crate) use auth::handle_auth;
 pub(crate) use bns_proxy::handle_bns_proxy;
 pub(crate) use common::RpcCallResult;

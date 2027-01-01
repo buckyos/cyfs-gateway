@@ -740,7 +740,7 @@ impl ProcessChainHttpServer {
                 server_err!(
                     ServerErrorCode::InvalidConfig,
                     "Missing SNI host for upstream: {}",
-                    request_url
+                    LoggableUrl(request_url.as_str())
                 )
             })
     }
@@ -883,7 +883,7 @@ impl ProcessChainHttpServer {
     async fn send_upstream_request<B>(
         sender: &mut hyper::client::conn::http1::SendRequest<ProgressTrackedBody<B>>,
         req: http::Request<B>,
-        upstream: &str,
+        upstream: &LoggableUrl<&str>,
         head_budget: Duration,
         body_idle_budget: Duration,
         client_upgrade: Option<hyper::upgrade::OnUpgrade>,
@@ -1242,12 +1242,13 @@ impl ProcessChainHttpServer {
             server_err!(
                 ServerErrorCode::InvalidConfig,
                 "Failed to parse request upstream url {}: {}",
-                raw_url,
+                LoggableUrl(&raw_url),
                 e
             )
         })?;
         let upstream_origin_uri = Self::origin_form_uri(request_url.as_str());
-        debug!("handle_upstream url: {}", request_url);
+        let request_label = LoggableUrl(request_url.as_str());
+        debug!("handle_upstream url: {}", request_label);
         // Per §6.7 we report the outcome of every business attempt to
         // tunnel_mgr against the *candidate* URL (target_url), not the
         // joined request_url with the user's path. Otherwise every
@@ -1262,14 +1263,14 @@ impl ProcessChainHttpServer {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "Missing upstream host in url: {}",
-                        request_url
+                        request_label
                     )
                 })?;
                 let connect_port = request_url.port_or_known_default().ok_or_else(|| {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "Missing upstream port in url: {}",
-                        request_url
+                        request_label
                     )
                 })?;
 
@@ -1388,7 +1389,7 @@ impl ProcessChainHttpServer {
                 let resp = Self::send_upstream_request(
                     &mut sender,
                     upstream_req,
-                    request_url.as_str(),
+                    &request_label,
                     self.timeouts.response,
                     self.timeouts.request_body_idle,
                     client_upgrade,
@@ -1413,14 +1414,14 @@ impl ProcessChainHttpServer {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "Missing upstream host in url: {}",
-                        request_url
+                        request_label
                     )
                 })?;
                 let connect_port = request_url.port_or_known_default().ok_or_else(|| {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "Missing upstream port in url: {}",
-                        request_url
+                        request_label
                     )
                 })?;
 
@@ -1613,7 +1614,7 @@ impl ProcessChainHttpServer {
                 let resp = Self::send_upstream_request(
                     &mut sender,
                     upstream_req,
-                    &upstream_label,
+                    &LoggableUrl(upstream_label.as_str()),
                     self.timeouts.response,
                     self.timeouts.request_body_idle,
                     client_upgrade,
@@ -1632,11 +1633,12 @@ impl ProcessChainHttpServer {
                 // open failure leaves `req_slot` intact for the caller
                 // to retry on another candidate. tunnel_manager itself
                 // writes URL history on the underlying open per §6.7.
+                let target_label = LoggableUrl(target_url);
                 let tunnel_url = Url::parse(target_url).map_err(|e| {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "invalid forward url {}: {}",
-                        target_url,
+                        target_label,
                         e
                     )
                 })?;
@@ -1664,7 +1666,7 @@ impl ProcessChainHttpServer {
                         if !tunnel_open_timeout.is_zero() {
                             warn!(
                                 "open tunnel {} failed within {}ms budget server={}: {}",
-                                target_url,
+                                target_label,
                                 tunnel_open_timeout.as_millis(),
                                 self.id,
                                 e
@@ -1673,7 +1675,7 @@ impl ProcessChainHttpServer {
                         return Err(server_err!(
                             ServerErrorCode::TunnelError,
                             "Failed to open tunnel to {}: {}",
-                            target_url,
+                            target_label,
                             e
                         ));
                     }
@@ -1693,7 +1695,7 @@ impl ProcessChainHttpServer {
                         return Err(server_err!(
                             ServerErrorCode::StreamError,
                             "Failed to build tunnel client connection to {}: {}",
-                            target_url,
+                            target_label,
                             e
                         ));
                     }
@@ -1702,7 +1704,7 @@ impl ProcessChainHttpServer {
                         return Err(server_err!(
                             ServerErrorCode::StreamError,
                             "Failed to build tunnel client connection to {}: http handshake timeout after {}ms",
-                            target_url,
+                            target_label,
                             handshake_budget.as_millis()
                         ));
                     }
@@ -1738,7 +1740,7 @@ impl ProcessChainHttpServer {
                 let resp = Self::send_upstream_request(
                     &mut sender,
                     upstream_req,
-                    target_url,
+                    &target_label,
                     self.timeouts.response,
                     self.timeouts.request_body_idle,
                     client_upgrade,
@@ -2590,7 +2592,7 @@ async fn relay_upgraded_connection(
 fn spawn_upgrade_relay_if_switching(
     resp: &mut http::Response<hyper::body::Incoming>,
     client_upgrade: Option<hyper::upgrade::OnUpgrade>,
-    target: &str,
+    target: &LoggableUrl<&str>,
 ) {
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         return;

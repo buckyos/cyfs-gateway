@@ -6,8 +6,8 @@ use crate::{
     RelayAssignment, RelayHeartbeat, RelayMigrationReq, RelayNode, RelayNodeAddressUpdate,
     RelayNodeHealth, RelayNodeIpMapReq, RelayNodeIpMapSnapshot, RelayNodeRegistration, SNUserInfo,
     SnAuthDB, SnAuthDbCapabilities, SnAuthInfo, SnClearStateResult, SnError, SnErrorCode, SnResult,
-    UserDnsChangePage, UserDnsLookup, UserDnsMutationResult, UserDnsRecordType, UserDnsRrset,
-    UserState, ZoneInfo, ZoneInfoPatch,
+    UserAiccInfo, UserDnsChangePage, UserDnsLookup, UserDnsMutationResult, UserDnsRecordType,
+    UserDnsRrset, UserState, ZoneInfo, ZoneInfoPatch,
 };
 use ::kRPC::{kRPC, RPCErrors, RPCHandler, RPCRequest, RPCResponse, RPCResult};
 use async_trait::async_trait;
@@ -59,6 +59,7 @@ pub const METHOD_GET_USER_DNS_RRSET: &str = "sn_auth_db.get_user_dns_rrset";
 pub const METHOD_LIST_USER_DNS_RRSETS: &str = "sn_auth_db.list_user_dns_rrsets";
 pub const METHOD_LIST_USER_DNS_CHANGES: &str = "sn_auth_db.list_user_dns_changes";
 pub const METHOD_GET_ZONE_INFO: &str = "sn_auth_db.get_zone_info";
+pub const METHOD_GET_USER_AICC: &str = "sn_auth_db.get_user_aicc";
 pub const METHOD_UPDATE_ZONE_INFO: &str = "sn_auth_db.update_zone_info";
 pub const METHOD_UPDATE_ZONE_RELAY_SN: &str = "sn_auth_db.update_zone_relay_sn";
 pub const METHOD_REGISTER_RELAY_NODE: &str = "sn_auth_db.register_relay_node";
@@ -1485,6 +1486,16 @@ impl SnAuthDB for SnAuthDbClient {
         }
     }
 
+    async fn get_user_aicc(&self, username: &str) -> SnResult<Option<UserAiccInfo>> {
+        match self {
+            Self::InProcess(handler) => handler.get_user_aicc(username).await,
+            Self::KRPC(_) => {
+                self.call(METHOD_GET_USER_AICC, &SnAuthDbUsernameReq::new(username))
+                    .await
+            }
+        }
+    }
+
     async fn update_zone_info(&self, username: &str, patch: ZoneInfoPatch) -> SnResult<()> {
         match self {
             Self::InProcess(handler) => handler.update_zone_info(username, patch).await,
@@ -1965,6 +1976,10 @@ where
             METHOD_GET_ZONE_INFO | "get_zone_info" => {
                 let parsed = SnAuthDbUsernameReq::from_json(req.params.clone())?;
                 rpc_envelope_response(self.0.get_zone_info(&parsed.username).await, &req)
+            }
+            METHOD_GET_USER_AICC => {
+                let parsed = SnAuthDbUsernameReq::from_json(req.params.clone())?;
+                rpc_envelope_response(self.0.get_user_aicc(&parsed.username).await, &req)
             }
             METHOD_UPDATE_ZONE_INFO | "update_zone_info" => {
                 let parsed = SnAuthDbUpdateZoneInfoReq::from_json(req.params.clone())?;
