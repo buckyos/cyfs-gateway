@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::ConfigResult;
 use crate::{
     GlobalCollectionManagerRef, GlobalProcessChainsRef, JsExternalsManagerRef, ProcessChainConfigs,
-    ServerManagerWeakRef, create_process_chain_executor, get_external_commands,
+    ServerManagerWeakRef, create_service_chain_executor, get_external_commands,
 };
 use log::{debug, error, info};
 use tokio::task::JoinHandle;
@@ -62,7 +62,7 @@ impl TimerManager {
 
             let task = tokio::task::spawn(async move {
                 let external_commands = Some(get_external_commands(server_manager.clone()));
-                let (executor, _) = match create_process_chain_executor(
+                let (executor, _) = match create_service_chain_executor(
                     &process_chains,
                     Some(global_process_chains),
                     Some(global_collection_manager),

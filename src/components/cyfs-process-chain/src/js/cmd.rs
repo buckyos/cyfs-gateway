@@ -1,4 +1,7 @@
-use super::exec::{JavaScriptExecutor, JavaScriptFunctionCaller, RuntimeHandleWrapper};
+use super::exec::{
+    JavaScriptExecutor, JavaScriptFunctionCaller, JsExecError, RuntimeHandleWrapper,
+};
+use super::stats::{CommandCounter, JsRuntimeStats, QueuedCall};
 use crate::block::CommandArgs;
 use crate::chain::Context;
 use crate::cmd::CommandResult;
@@ -79,14 +82,14 @@ impl JavaScriptExternalCommand {
         &self,
         env_manager: EnvManager,
         args: Vec<CollectionValue>,
-    ) -> Result<CommandResult, String> {
+    ) -> Result<CommandResult, JsExecError> {
         let mut js_context = self.context.context().lock().unwrap();
         self.exec
             .exec_call(&mut js_context, env_manager, args)
-            .map_err(|e| {
-                let msg = format!("Failed to execute command: {}, {}", self.name, e);
-                error!("{}", msg);
-                msg
+            .map_err(|mut e| {
+                e.message = format!("Failed to execute command: {}, {}", self.name, e.message);
+                error!("{}", e.message);
+                e
             })
             .map(|ret| {
                 info!("Command {} executed successfully {:?}", self.name, ret);
@@ -97,6 +100,7 @@ impl JavaScriptExternalCommand {
 
 enum AsyncRequest {
     Exit(()),
+    Unload(String),
     Load(
         RuntimeHandleWrapper,
         String,
@@ -111,6 +115,7 @@ enum AsyncRequest {
         EnvManager,
         Vec<CollectionValue>,
         oneshot::Sender<Result<CommandResult, String>>,
+        Option<QueuedCall>,
     ),
 }
 
@@ -122,10 +127,11 @@ impl AsyncRequest {
     pub fn _type(&self) -> &'static str {
         match self {
             AsyncRequest::Exit(_) => "Exit",
+            AsyncRequest::Unload(_) => "Unload",
             AsyncRequest::Load(_, _, _, _) => "Load",
             AsyncRequest::Help(_, _, _) => "Help",
             // AsyncRequest::Check(_, _, _) => "Check",
-            AsyncRequest::Exec(_, _, _, _) => "Exec",
+            AsyncRequest::Exec(..) => "Exec",
         }
     }
 }
@@ -138,14 +144,6 @@ thread_local! {
 
 pub struct AsyncJavaScriptCommandExecutor {
     sender: Arc<OnceCell<AsyncRequestSenderRef>>,
-}
-
-impl Drop for AsyncJavaScriptCommandExecutor {
-    fn drop(&mut self) {
-        info!("Dropping AsyncJavaScriptCommandExecutor...");
-        // Stop the executor when it is dropped
-        self.stop();
-    }
 }
 
 impl AsyncJavaScriptCommandExecutor {
@@ -169,16 +167,17 @@ impl AsyncJavaScriptCommandExecutor {
         &self,
         name: String,
         src: String,
+        stats: Option<&JsRuntimeStats>,
     ) -> Result<AsyncJavaScriptExternalCommand, String> {
         let sender = self.get_sender().await;
-        let ret = AsyncJavaScriptExternalCommand::new(name, sender.clone());
+        let mut ret = AsyncJavaScriptExternalCommand::new(name, sender.clone());
         ret.load(src).await?;
-
+        ret.attach_stats(stats);
         Ok(ret)
     }
 
     fn start(rx: mpsc::Receiver<AsyncRequest>) {
-        let thread = std::thread::spawn(move || {
+        let _worker = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -200,10 +199,7 @@ impl AsyncJavaScriptCommandExecutor {
                             error!("AsyncJavaScriptCommandExecutor panicked: {:?}", e);
                         }
                     }
-                    Err(e) => {
-                        error!("Failed to receive request: {}", e);
-                        break;
-                    }
+                    Err(_) => break,
                 }
             }
 
@@ -216,22 +212,14 @@ impl AsyncJavaScriptCommandExecutor {
             });
             info!("AsyncJavaScriptCommandExecutor stopped");
         });
+    }
 
-        // Only wait on release, not on debug version
-        #[cfg(not(debug_assertions))]
-        {
-            tokio::task::spawn_blocking(move || match thread.join() {
-                Ok(_) => info!("AsyncJavaScriptCommandExecutor thread exited successfully"),
-                Err(e) => error!("AsyncJavaScriptCommandExecutor thread panicked: {:?}", e),
-            });
-        }
-        #[cfg(debug_assertions)]
-        {
-            // Ingore the thread handle in debug mode
-            info!(
-                "AsyncJavaScriptCommandExecutor thread started, but not waiting for it in debug mode {}",
-                thread.thread().name().unwrap_or("unknown")
-            );
+    pub(crate) fn unload(&self, name: &str) {
+        if let Some(sender) = self.sender.get() {
+            let _ = sender
+                .lock()
+                .unwrap()
+                .send(AsyncRequest::Unload(name.to_owned()));
         }
     }
 
@@ -245,14 +233,17 @@ impl AsyncJavaScriptCommandExecutor {
 
     fn handle_request(request: AsyncRequest) {
         match request {
+            AsyncRequest::Unload(name) => {
+                COMMANDS.with(|cmds| cmds.borrow_mut().remove(&name));
+            }
             AsyncRequest::Load(runtime_handle, name, src, responder) => {
                 Self::on_load(runtime_handle, name, src, responder)
             }
             AsyncRequest::Help(name, help_type, responder) => {
                 Self::on_help(name, help_type, responder)
             }
-            AsyncRequest::Exec(name, env_manager, args, responder) => {
-                Self::on_exec(name, env_manager, args, responder)
+            AsyncRequest::Exec(name, env_manager, args, responder, timing) => {
+                Self::on_exec(name, env_manager, args, responder, timing)
             }
             _ => unreachable!("Unexpected request type: {:?}", request._type()),
         }
@@ -314,17 +305,22 @@ impl AsyncJavaScriptCommandExecutor {
         env_manager: EnvManager,
         args: Vec<CollectionValue>,
         responder: oneshot::Sender<Result<CommandResult, String>>,
+        timing: Option<QueuedCall>,
     ) {
         COMMANDS.with(|cmds| {
             if let Some(cmd) = cmds.borrow().get(&name) {
-                match cmd.exec(env_manager, args) {
+                let result = match timing {
+                    Some(call) => call.measure(|| cmd.exec(env_manager, args)),
+                    None => cmd.exec(env_manager, args),
+                };
+                match result {
                     Ok(result) => {
                         if responder.send(Ok(result)).is_err() {
                             error!("Failed to send exec result for {}", name);
                         }
                     }
                     Err(e) => {
-                        if responder.send(Err(e)).is_err() {
+                        if responder.send(Err(e.message)).is_err() {
                             error!("Failed to send exec error for {}", name);
                         }
                     }
@@ -343,11 +339,20 @@ pub type AsyncJavaScriptCommandExecutorRef = Arc<AsyncJavaScriptCommandExecutor>
 pub struct AsyncJavaScriptExternalCommand {
     name: String,
     sender: AsyncRequestSenderRef,
+    counter: Option<CommandCounter>,
 }
 
 impl AsyncJavaScriptExternalCommand {
     fn new(name: String, sender: AsyncRequestSenderRef) -> Self {
-        Self { name, sender }
+        Self {
+            name,
+            sender,
+            counter: None,
+        }
+    }
+
+    pub(crate) fn attach_stats(&mut self, stats: Option<&JsRuntimeStats>) {
+        self.counter = stats.map(|stats| stats.register(self.name()));
     }
 
     pub async fn load(&self, src: String) -> Result<(), String> {
@@ -405,10 +410,16 @@ impl ExternalCommand for AsyncJavaScriptExternalCommand {
         _origin_args: &CommandArgs,
     ) -> Result<CommandResult, String> {
         let (tx, rx) = oneshot::channel();
-        let request =
-            AsyncRequest::Exec(self.name.clone(), context.env().clone(), args.to_vec(), tx);
-
-        let ret = self.sender.lock().unwrap().send(request);
+        let name = self.name.clone();
+        let env = context.env().clone();
+        let args = args.to_vec();
+        let ret = {
+            let sender = self.sender.lock().unwrap();
+            // Do not charge argument preparation or producer lock contention
+            // to the FIFO. Uninstrumented commands never read the clock.
+            let timing = self.counter.as_ref().map(QueuedCall::new);
+            sender.send(AsyncRequest::Exec(name, env, args, tx, timing))
+        };
         if ret.is_ok() {
             // Wait for the response
             match rx.await {
@@ -425,5 +436,50 @@ impl ExternalCommand for AsyncJavaScriptExternalCommand {
                 self.name
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Env, EnvLevel};
+
+    #[tokio::test]
+    async fn js_stats_count_executions_when_the_reply_is_abandoned() {
+        let stats = JsRuntimeStats::default();
+        let worker = AsyncJavaScriptCommandExecutor::new();
+        let cmd = worker
+            .load_command(
+                "probe".into(),
+                "function probe(ctx) { return true; }".into(),
+                Some(&stats),
+            )
+            .await
+            .unwrap();
+        let global = Arc::new(Env::new(EnvLevel::Global, None));
+        let env = EnvManager::new(global.clone(), global.create_child_env(EnvLevel::Chain));
+        let enqueue = |reply| {
+            let request = AsyncRequest::Exec(
+                cmd.name.clone(),
+                env.clone(),
+                vec![CollectionValue::String(cmd.name.clone())],
+                reply,
+                cmd.counter.as_ref().map(QueuedCall::new),
+            );
+            assert!(cmd.sender.lock().unwrap().send(request).is_ok());
+        };
+
+        // Drop the receiver first to make cancellation deterministic. A second
+        // request on the same FIFO proves the worker completed both calls.
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        enqueue(tx);
+        let (tx, rx) = oneshot::channel();
+        enqueue(tx);
+        rx.await.unwrap().unwrap();
+        let snapshot = stats.snapshot();
+        let counts = &snapshot.commands["probe"];
+        assert_eq!((counts.calls, counts.errors, counts.exceptions), (2, 0, 0));
+        worker.stop();
     }
 }

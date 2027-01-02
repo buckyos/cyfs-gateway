@@ -91,8 +91,33 @@ pin-project = "1.1.10"
 #buckyos-api = { path = "../../kernel/buckyos-api" }
 
 [dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }
 rcgen.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "json_map"
+harness = false
+
+[[bench]]
+name = "forward"
+harness = false
+
+[[bench]]
+name = "process_chain_allocations"
+harness = false
+
+[[bench]]
+name = "process_chain_load"
+harness = false
+
+[[bench]]
+name = "process_chain_http_rate"
+harness = false
+
+[[bench]]
+name = "process_chain_http_connections"
+harness = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage,coverage_nightly)'] }

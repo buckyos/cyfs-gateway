@@ -1,5 +1,5 @@
 use super::env_wrapper::EnvManagerWrapper;
-use crate::chain::EnvManager;
+use crate::chain::{EnvManager, WeakEnvManager};
 use boa_engine::prelude::*;
 use boa_engine::{
     Context as JsContext, JsResult, JsValue, NativeFunction, Trace,
@@ -10,12 +10,14 @@ use boa_gc::Tracer;
 
 #[derive(Clone, JsData, Finalize)]
 pub struct ContextWrapper {
-    env_manager: EnvManager,
+    env_manager: WeakEnvManager,
 }
 
 impl ContextWrapper {
-    pub fn new(env_manager: EnvManager) -> Self {
-        Self { env_manager }
+    pub fn new(env_manager: &EnvManager) -> Self {
+        Self {
+            env_manager: env_manager.downgrade(),
+        }
     }
 
     pub fn register(context: &mut JsContext) -> Result<(), String> {
@@ -53,6 +55,11 @@ impl ContextWrapper {
             JsNativeError::error().with_message(msg)
         })?;
 
+        if !super::scope::is_current(wrapper.env_manager.owner()) {
+            return Err(JsNativeError::error()
+                .with_message("Process-chain context expired")
+                .into());
+        }
         let env = EnvManagerWrapper::new(wrapper.env_manager.clone());
         let obj = EnvManagerWrapper::into_js_object(env, context)?;
         Ok(obj.into())

@@ -8,7 +8,7 @@ use crate::forward::{
     BalanceMethod, ForwardFailureRegistry, ForwardPlan, HttpMethodClass, NextUpstreamCondition,
     apply_least_time_via_tunnel_mgr,
 };
-use crate::global_process_chains::{GlobalProcessChainsRef, create_process_chain_executor};
+use crate::global_process_chains::{GlobalProcessChainsRef, create_service_chain_executor};
 use crate::tunnel_url_status::TunnelFailureReason;
 use crate::{
     GlobalCollectionManagerRef, HttpRequestHeaderMap, HttpRequestProcessChainVars,
@@ -29,6 +29,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::{Deserialize, Serialize};
+use std::fmt::{self, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -641,8 +642,10 @@ pub struct ProcessChainHttpServer {
     version: http::Version,
     h3_port: Option<u16>,
     server_mgr: ServerManagerWeakRef,
-    executor: Arc<Mutex<ProcessChainLibExecutor>>,
-    post_executor: Option<Arc<Mutex<ProcessChainLibExecutor>>>,
+    // The server owns the linked templates. Each request forks its own
+    // execution state, including a separate environment for the post hook.
+    executor: ProcessChainLibExecutor,
+    post_executor: Option<ProcessChainLibExecutor>,
     tunnel_manager: TunnelManager,
     compression: HttpCompressionSettings,
     trusted_upstreams: Vec<TrustedUpstreamMatcher>,
@@ -737,7 +740,7 @@ impl ProcessChainHttpServer {
                 server_err!(
                     ServerErrorCode::InvalidConfig,
                     "Missing SNI host for upstream: {}",
-                    loggable_url(request_url.as_str())
+                    LoggableUrl(request_url.as_str())
                 )
             })
     }
@@ -880,7 +883,7 @@ impl ProcessChainHttpServer {
     async fn send_upstream_request<B>(
         sender: &mut hyper::client::conn::http1::SendRequest<ProgressTrackedBody<B>>,
         req: http::Request<B>,
-        upstream: &str,
+        upstream: &LoggableUrl<&str>,
         head_budget: Duration,
         body_idle_budget: Duration,
         client_upgrade: Option<hyper::upgrade::OnUpgrade>,
@@ -1108,7 +1111,7 @@ impl ProcessChainHttpServer {
         let global_process_chains = builder.global_process_chains.clone();
         let global_collection_manager = builder.global_collection_manager.clone();
         let external_commands = Some(get_external_commands(Arc::downgrade(&server_mgr_ref)));
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             builder.hook_point.as_ref().unwrap(),
             global_process_chains.clone(),
             global_collection_manager.clone(),
@@ -1118,7 +1121,7 @@ impl ProcessChainHttpServer {
         .await
         .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;
         let post_executor = if let Some(post_hook_point) = builder.post_hook_point.as_ref() {
-            let (post_executor, _) = create_process_chain_executor(
+            let (post_executor, _) = create_service_chain_executor(
                 post_hook_point,
                 global_process_chains,
                 global_collection_manager,
@@ -1127,7 +1130,7 @@ impl ProcessChainHttpServer {
             )
             .await
             .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;
-            Some(Arc::new(Mutex::new(post_executor)))
+            Some(post_executor)
         } else {
             None
         };
@@ -1137,7 +1140,7 @@ impl ProcessChainHttpServer {
             version,
             h3_port: builder.h3_port,
             server_mgr,
-            executor: Arc::new(Mutex::new(executor)),
+            executor,
             post_executor,
             tunnel_manager: builder.tunnel_manager.unwrap(),
             compression: builder.compression,
@@ -1239,12 +1242,12 @@ impl ProcessChainHttpServer {
             server_err!(
                 ServerErrorCode::InvalidConfig,
                 "Failed to parse request upstream url {}: {}",
-                loggable_url(&raw_url),
+                LoggableUrl(&raw_url),
                 e
             )
         })?;
         let upstream_origin_uri = Self::origin_form_uri(request_url.as_str());
-        let request_label = loggable_url(request_url.as_str());
+        let request_label = LoggableUrl(request_url.as_str());
         debug!("handle_upstream url: {}", request_label);
         // Per §6.7 we report the outcome of every business attempt to
         // tunnel_mgr against the *candidate* URL (target_url), not the
@@ -1611,7 +1614,7 @@ impl ProcessChainHttpServer {
                 let resp = Self::send_upstream_request(
                     &mut sender,
                     upstream_req,
-                    &upstream_label,
+                    &LoggableUrl(upstream_label.as_str()),
                     self.timeouts.response,
                     self.timeouts.request_body_idle,
                     client_upgrade,
@@ -1630,11 +1633,12 @@ impl ProcessChainHttpServer {
                 // open failure leaves `req_slot` intact for the caller
                 // to retry on another candidate. tunnel_manager itself
                 // writes URL history on the underlying open per §6.7.
+                let target_label = LoggableUrl(target_url);
                 let tunnel_url = Url::parse(target_url).map_err(|e| {
                     server_err!(
                         ServerErrorCode::InvalidConfig,
                         "invalid forward url {}: {}",
-                        target_url,
+                        target_label,
                         e
                     )
                 })?;
@@ -1662,7 +1666,7 @@ impl ProcessChainHttpServer {
                         if !tunnel_open_timeout.is_zero() {
                             warn!(
                                 "open tunnel {} failed within {}ms budget server={}: {}",
-                                target_url,
+                                target_label,
                                 tunnel_open_timeout.as_millis(),
                                 self.id,
                                 e
@@ -1671,7 +1675,7 @@ impl ProcessChainHttpServer {
                         return Err(server_err!(
                             ServerErrorCode::TunnelError,
                             "Failed to open tunnel to {}: {}",
-                            target_url,
+                            target_label,
                             e
                         ));
                     }
@@ -1691,7 +1695,7 @@ impl ProcessChainHttpServer {
                         return Err(server_err!(
                             ServerErrorCode::StreamError,
                             "Failed to build tunnel client connection to {}: {}",
-                            target_url,
+                            target_label,
                             e
                         ));
                     }
@@ -1700,7 +1704,7 @@ impl ProcessChainHttpServer {
                         return Err(server_err!(
                             ServerErrorCode::StreamError,
                             "Failed to build tunnel client connection to {}: http handshake timeout after {}ms",
-                            target_url,
+                            target_label,
                             handshake_budget.as_millis()
                         ));
                     }
@@ -1736,7 +1740,7 @@ impl ProcessChainHttpServer {
                 let resp = Self::send_upstream_request(
                     &mut sender,
                     upstream_req,
-                    target_url,
+                    &target_label,
                     self.timeouts.response,
                     self.timeouts.request_body_idle,
                     client_upgrade,
@@ -2366,18 +2370,41 @@ impl ProcessChainHttpServer {
         sources
     }
 
-    async fn create_source_env_vars(
-        global_env: &EnvRef,
-        sources: &RequestSourceInfo,
-    ) -> ServerResult<()> {
-        for (name, value) in [
+    fn source_env_vars(sources: &RequestSourceInfo) -> [(&'static str, Option<&String>); 6] {
+        [
             ("REQ_remote_ip", sources.source_ip.as_ref()),
             ("REQ_remote_port", sources.source_port.as_ref()),
             ("REQ_conn_remote_ip", sources.conn_source_ip.as_ref()),
             ("REQ_conn_remote_port", sources.conn_source_port.as_ref()),
             ("REQ_real_remote_ip", sources.real_source_ip.as_ref()),
             ("REQ_real_remote_port", sources.real_source_port.as_ref()),
-        ] {
+        ]
+    }
+
+    // Capacity only. Count individual IP and port fields since a restored
+    // source may have no port. An invalid destination can overestimate by
+    // two entries. Parsing and registration still happen exactly once.
+    fn stream_var_count(info: Option<&StreamInfo>, sources: Option<&RequestSourceInfo>) -> usize {
+        let source_count = sources.map_or(0, |s| {
+            Self::source_env_vars(s)
+                .iter()
+                .filter(|(_, v)| v.is_some())
+                .count()
+        });
+        source_count
+            + info.map_or(0, |i| {
+                2 * usize::from(i.dst_addr.is_some())
+                    + usize::from(i.source_mac.is_some())
+                    + usize::from(i.source_hostname.is_some())
+                    + usize::from(i.source_online_secs.is_some())
+            })
+    }
+
+    async fn create_source_env_vars(
+        global_env: &EnvRef,
+        sources: &RequestSourceInfo,
+    ) -> ServerResult<()> {
+        for (name, value) in Self::source_env_vars(sources) {
             if let Some(value) = value {
                 global_env
                     .create(name, CollectionValue::String(value.clone()))
@@ -2399,12 +2426,14 @@ impl ProcessChainHttpServer {
         sources: Option<&RequestSourceInfo>,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         let post_executor = match &self.post_executor {
-            Some(executor) => executor.lock().unwrap().fork(),
+            Some(executor) => executor.fork(),
             None => return Ok(resp),
         };
 
         let resp_map = HttpResponseHeaderMap::new(resp);
         let global_env = post_executor.global_env();
+        // The post hook also binds RESP.
+        global_env.init_local_with_capacity(1 + Self::stream_var_count(info, sources));
         if let Some(sources) = sources {
             Self::create_source_env_vars(global_env, sources).await?;
         }
@@ -2563,7 +2592,7 @@ async fn relay_upgraded_connection(
 fn spawn_upgrade_relay_if_switching(
     resp: &mut http::Response<hyper::body::Incoming>,
     client_upgrade: Option<hyper::upgrade::OnUpgrade>,
-    target: &str,
+    target: &LoggableUrl<&str>,
 ) {
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         return;
@@ -2589,6 +2618,22 @@ fn spawn_upgrade_relay_if_switching(
 }
 
 impl ProcessChainHttpServer {
+    // Only a downstream service or forwarder can observe this extension.
+    // Always replace a previous hop's values, even when all fields are absent.
+    fn attach_request_sources(
+        req: &mut http::Request<BoxBody<Bytes, ServerError>>,
+        sources: &RequestSourceInfo,
+    ) {
+        req.extensions_mut().insert(HttpRequestProcessChainVars {
+            req_remote_ip: sources.source_ip.clone(),
+            req_remote_port: sources.source_port.clone(),
+            req_conn_remote_ip: sources.conn_source_ip.clone(),
+            req_conn_remote_port: sources.conn_source_port.clone(),
+            req_real_remote_ip: sources.real_source_ip.clone(),
+            req_real_remote_port: sources.real_source_port.clone(),
+        });
+    }
+
     /// Everything one request does. Every per-stage budget inside is applied
     /// to a third-party socket/handshake call; nothing wraps this entry point
     /// in a timeout.
@@ -2599,7 +2644,10 @@ impl ProcessChainHttpServer {
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         Self::normalize_multiplexed_request(&mut req);
         let dispatch = is_dispatch(&req);
-        let dispatch_target = dispatch_target(&req).unwrap_or_default();
+        // Use the normalized ingress target for logs, dispatch rejections and
+        // authenticated service handoffs, even if the chain rewrites the request.
+        let original_host = req.headers().get(http::header::HOST).cloned();
+        let original_uri = req.uri().clone();
         let dispatch_credentials: Vec<_> = req
             .headers()
             .iter()
@@ -2617,7 +2665,7 @@ impl ProcessChainHttpServer {
             .as_millis() as u64;
         let req_info = CompressionRequestInfo::from_request(&req);
         let sources = self.resolve_request_sources(&info, req.headers());
-        let mut req = match apply_request_decompression(req, &self.compression) {
+        let req = match apply_request_decompression(req, &self.compression) {
             Ok(req) => req,
             Err(err) => {
                 let mut response = http::Response::new(
@@ -2632,48 +2680,39 @@ impl ProcessChainHttpServer {
             }
         };
 
-        // Capture request meta early so we can log it even if the process chain
-        // decides to drop/reject without forwarding the request.
-        let req_method = req.method().to_string();
-        let req_host = req
-            .headers()
-            .get("host")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("none")
-            .to_string();
-        let req_uri = loggable_url(&req.uri().to_string());
-        let req_remote = info.src_addr.as_deref().unwrap_or("unknown").to_string();
-        let req_version = Self::request_version(req.version());
-        let req_user_agent = Self::request_header_value(&req, "user-agent").to_string();
-        let req_referer = loggable_url(Self::request_header_value(&req, "referer"));
-        let req_x_forwarded_for = Self::request_header_value(&req, "x-forwarded-for").to_string();
+        let req_host = original_host
+            .as_ref()
+            .and_then(|host| host.to_str().ok())
+            .unwrap_or("none");
+        let req_remote = info.src_addr.as_deref().unwrap_or("unknown");
 
         info!(
             "{} - - \"{} {} {}\" host=\"{}\" ua=\"{}\" referer=\"{}\" xff=\"{}\" server=\"{}\"",
             req_remote,
-            req_method,
-            req_uri,
-            req_version,
+            req_info.method,
+            LoggableUrl(&original_uri),
+            Self::request_version(req.version()),
             req_host,
-            req_user_agent,
-            req_referer,
-            req_x_forwarded_for,
+            Self::request_header_value(&req, "user-agent"),
+            LoggableUrl(Self::request_header_value(&req, "referer")),
+            Self::request_header_value(&req, "x-forwarded-for"),
             self.id,
         );
 
-        let mut process_chain_vars = HttpRequestProcessChainVars::default();
-        let executor = { self.executor.lock().unwrap().fork() };
+        // Keep the ingress snapshot for post hooks and handoff. The script
+        // can rewrite forwarded headers, so never resolve these fields again.
+        let sources = Arc::new(sources);
+        let executor = self.executor.fork();
 
         let global_env = executor.global_env();
-        process_chain_vars.req_remote_ip = sources.source_ip.clone();
-        process_chain_vars.req_remote_port = sources.source_port.clone();
-        process_chain_vars.req_conn_remote_ip = sources.conn_source_ip.clone();
-        process_chain_vars.req_conn_remote_port = sources.conn_source_port.clone();
-        process_chain_vars.req_real_remote_ip = sources.real_source_ip.clone();
-        process_chain_vars.req_real_remote_port = sources.real_source_port.clone();
+        // Header aliases, REQ, REQ_url and the available stream fields.
+        global_env.init_local_with_capacity(
+            cyfs_process_chain::HTTP_REQUEST_HEADER_VARS.len()
+                + 2
+                + Self::stream_var_count(Some(&info), Some(&sources)),
+        );
         Self::create_source_env_vars(global_env, &sources).await?;
-        req.extensions_mut().insert(process_chain_vars);
-        let req_map = HttpRequestHeaderMap::new_with_sources(req, sources.clone());
+        let req_map = HttpRequestHeaderMap::new_with_shared_sources(req, Arc::clone(&sources));
         if let Some(dst_addr) = info.dst_addr.as_ref() {
             if let Ok(socket_addr) = dst_addr.parse::<SocketAddr>() {
                 global_env
@@ -2735,12 +2774,19 @@ impl ProcessChainHttpServer {
             .flatten()
             .and_then(|v| v.try_as_str().ok().map(str::to_string));
         drop(auth_env);
+
+        // Most requests never need a delivery identity. Defer URL parsing and
+        // canonicalization to the one branch that consumes it. A verified
+        // service handoff needs it even when is_dispatch returned false.
+        let original_target = || {
+            dispatch_target_from_parts(original_host.as_ref(), &original_uri).unwrap_or_default()
+        };
         let ret = match ret {
             Ok(ret) => ret,
             Err(_) if dispatch => {
                 return Ok(dispatch_rejected(
                     StatusCode::BAD_GATEWAY,
-                    &dispatch_target,
+                    &original_target(),
                     "routing-failed",
                 ));
             }
@@ -2756,7 +2802,7 @@ impl ProcessChainHttpServer {
                         .apply_post_chain_result(
                             Ok(dispatch_rejected(
                                 StatusCode::FORBIDDEN,
-                                &dispatch_target,
+                                &original_target(),
                                 "dropped",
                             )),
                             &req_info,
@@ -2780,7 +2826,7 @@ impl ProcessChainHttpServer {
                         .apply_post_chain_result(
                             Ok(dispatch_rejected(
                                 StatusCode::FORBIDDEN,
-                                &dispatch_target,
+                                &original_target(),
                                 "policy-denied",
                             )),
                             &req_info,
@@ -2791,7 +2837,11 @@ impl ProcessChainHttpServer {
                 }
                 debug!(
                     "process_chain_reject server={} remote={} method={} host={} uri={}",
-                    self.id, req_remote, req_method, req_host, req_uri,
+                    self.id,
+                    req_remote,
+                    req_info.method,
+                    req_host,
+                    LoggableUrl(&original_uri),
                 );
                 let mut response =
                     http::Response::new(Full::new(Bytes::new()).map_err(|e| match e {}).boxed());
@@ -2806,7 +2856,7 @@ impl ProcessChainHttpServer {
                         .apply_post_chain_result(
                             Ok(dispatch_rejected(
                                 StatusCode::BAD_GATEWAY,
-                                &dispatch_target,
+                                &original_target(),
                                 "routing-failed",
                             )),
                             &req_info,
@@ -2817,7 +2867,12 @@ impl ProcessChainHttpServer {
                 }
                 debug!(
                     "process_chain_error server={} remote={} method={} host={} uri={} message={}",
-                    self.id, req_remote, req_method, req_host, req_uri, ret.value,
+                    self.id,
+                    req_remote,
+                    req_info.method,
+                    req_host,
+                    LoggableUrl(&original_uri),
+                    ret.value,
                 );
                 let mut response = http::Response::new(
                     Full::new(Bytes::from(ret.value.to_string()))
@@ -2881,18 +2936,18 @@ impl ProcessChainHttpServer {
                             let mut post_req = req_map.into_request().map_err(|e| {
                                 server_err!(ServerErrorCode::ProcessChainError, "{}", e)
                             })?;
-                            if let Some(principal) = verified_principal {
-                                post_req.extensions_mut().insert(VerifiedDispatchContext {
-                                    principal,
-                                    target: dispatch_target.clone(),
-                                    credentials: dispatch_credentials,
-                                    received_at_ms,
-                                    ingress: self.id.clone(),
-                                });
-                            }
-
                             if let Some(server_mgr) = self.server_mgr.upgrade() {
                                 if let Some(service) = server_mgr.get_http_server(server_id) {
+                                    Self::attach_request_sources(&mut post_req, &sources);
+                                    if let Some(principal) = verified_principal {
+                                        post_req.extensions_mut().insert(VerifiedDispatchContext {
+                                            principal,
+                                            target: original_target(),
+                                            credentials: dispatch_credentials,
+                                            received_at_ms,
+                                            ingress: self.id.clone(),
+                                        });
+                                    }
                                     let resp = service.serve_request(post_req, info.clone()).await;
                                     return self
                                         .apply_post_chain_result(
@@ -2907,7 +2962,7 @@ impl ProcessChainHttpServer {
                                     "server={} host={} uri={}: no http server {}",
                                     self.id,
                                     req_host,
-                                    req_uri,
+                                    LoggableUrl(&original_uri),
                                     server_id
                                 );
                             } else {
@@ -2916,7 +2971,7 @@ impl ProcessChainHttpServer {
                             let response = if dispatch {
                                 dispatch_rejected(
                                     StatusCode::BAD_GATEWAY,
-                                    &dispatch_target,
+                                    &original_target(),
                                     "routing-failed",
                                 )
                             } else {
@@ -2943,9 +2998,10 @@ impl ProcessChainHttpServer {
                                 ));
                             }
                             let target_url = list[1].as_str();
-                            let post_req = req_map.into_request().map_err(|e| {
+                            let mut post_req = req_map.into_request().map_err(|e| {
                                 server_err!(ServerErrorCode::ProcessChainError, "{}", e)
                             })?;
+                            Self::attach_request_sources(&mut post_req, &sources);
                             let resp = self
                                 .handle_forward_upstream(post_req, target_url, &info)
                                 .await;
@@ -2972,9 +3028,10 @@ impl ProcessChainHttpServer {
                                     e
                                 )
                             })?;
-                            let post_req = req_map.into_request().map_err(|e| {
+                            let mut post_req = req_map.into_request().map_err(|e| {
                                 server_err!(ServerErrorCode::ProcessChainError, "{}", e)
                             })?;
+                            Self::attach_request_sources(&mut post_req, &sources);
                             let resp = self
                                 .handle_forward_group_upstream(post_req, &plan, &info)
                                 .await;
@@ -3026,7 +3083,7 @@ impl ProcessChainHttpServer {
                             let resp = if dispatch {
                                 dispatch_rejected(
                                     status,
-                                    &dispatch_target,
+                                    &original_target(),
                                     message.unwrap_or("request-rejected"),
                                 )
                             } else {
@@ -3060,7 +3117,7 @@ impl ProcessChainHttpServer {
             http::Response::new(Full::new(Bytes::new()).map_err(|e| match e {}).boxed());
         *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         if dispatch {
-            response = dispatch_rejected(StatusCode::NOT_FOUND, &dispatch_target, "no-handler");
+            response = dispatch_rejected(StatusCode::NOT_FOUND, &original_target(), "no-handler");
         }
         self.apply_post_chain_result(Ok(response), &req_info, Some(&info), Some(&sources))
             .await
@@ -3356,10 +3413,37 @@ impl ServerFactory for ProcessChainHttpServerFactory {
 
 /// What the access log shows of a URL. A query can carry a capability (`bkt_` tokens,
 /// `/ndn/` hints, session tokens), so only its presence is kept.
-fn loggable_url(url: &str) -> String {
-    match url.split_once('?') {
-        Some((path, _)) => format!("{path}?<redacted>"),
-        None => url.to_string(),
+struct LoggableUrl<T>(T);
+
+impl<T: fmt::Display> fmt::Display for LoggableUrl<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Uri formats in pieces. Once we see '?', suppress every subsequent
+        // write, including a query delivered separately from the delimiter.
+        struct RedactQuery<'a> {
+            out: &'a mut dyn fmt::Write,
+            redacted: bool,
+        }
+
+        impl fmt::Write for RedactQuery<'_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if self.redacted {
+                    return Ok(());
+                }
+                if let Some((path, _)) = text.split_once('?') {
+                    self.redacted = true;
+                    self.out.write_str(path)?;
+                    self.out.write_str("?<redacted>")
+                } else {
+                    self.out.write_str(text)
+                }
+            }
+        }
+
+        let mut writer = RedactQuery {
+            out: f,
+            redacted: false,
+        };
+        write!(writer, "{}", self.0)
     }
 }
 

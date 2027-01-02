@@ -1,4 +1,5 @@
 use super::types::{ParserContextRef, ProcessChain, ProcessChainRef};
+use crate::block::LinkedVarPaths;
 use std::{
     any::Any,
     ops::Deref,
@@ -284,12 +285,13 @@ impl ProcessChainManager {
         context: &ParserContextRef,
     ) -> Result<ProcessChainLinkedManagerRef, String> {
         let libs = self.clone_chains()?;
+        let mut var_paths = LinkedVarPaths::default();
         let mut result = Vec::with_capacity(libs.len());
         for lib in libs {
             info!("Linking process chain library: {}", lib.id);
             let mut linked_chains = Vec::with_capacity(lib.chains.len());
             for mut chain in lib.chains {
-                chain.link(context).await?;
+                chain.link_with_paths(context, &mut var_paths)?;
 
                 linked_chains.push(Arc::new(chain));
             }
@@ -299,8 +301,10 @@ impl ProcessChainManager {
             result.push(Arc::new(Box::new(linked_lib) as Box<dyn ProcessChainLib>));
         }
 
-        let manager = ProcessChainLinkedManager::new_with_libs(result);
-        Ok(Arc::new(manager))
+        Ok(Arc::new(ProcessChainLinkedManager {
+            libs: result,
+            var_paths,
+        }))
     }
 }
 
@@ -318,6 +322,7 @@ pub type ProcessChainManagerRef = Arc<ProcessChainManager>;
 #[derive(Default)]
 pub struct ProcessChainLinkedManager {
     libs: Vec<ProcessChainLibRef>,
+    pub(crate) var_paths: LinkedVarPaths,
 }
 
 impl ProcessChainLinkedManager {
@@ -327,7 +332,10 @@ impl ProcessChainLinkedManager {
 
     /// Create a new linked manager with the given libraries, the libraries must be linked first
     pub fn new_with_libs(libs: Vec<ProcessChainLibRef>) -> Self {
-        Self { libs }
+        Self {
+            libs,
+            ..Self::default()
+        }
     }
 
     /// Add a new library to the linked manager, the library must be linked first

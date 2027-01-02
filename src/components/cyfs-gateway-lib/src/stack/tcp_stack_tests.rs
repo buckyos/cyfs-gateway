@@ -1307,3 +1307,45 @@ async fn test_factory() {
     let ret = tcp_factory.create(Arc::new(config), stack_context).await;
     assert!(ret.is_ok());
 }
+
+#[tokio::test]
+async fn rebuilt_tcp_hook_does_not_change_an_existing_fork() {
+    let script = |value: &str| -> ProcessChainConfigs {
+        serde_yaml_ng::from_str(&format!(
+            "- id: main\n  priority: 1\n  blocks:\n    - id: run\n      block: return --from lib \"{value}\";\n"
+        )).unwrap()
+    };
+    let first = super::TcpConnectionHandler::create(
+        "forks".into(),
+        script("old"),
+        handler_env_with_process_chains(),
+        None,
+        None,
+        vec!["127.0.0.1/32".into()],
+        std::time::Duration::from_secs(9),
+    )
+    .await
+    .unwrap();
+    let pending = first.executor.fork();
+    let second = first
+        .rebuild_with_hook_point(script("new"), None)
+        .await
+        .unwrap();
+    assert_eq!(second.stream_idle_timeout, first.stream_idle_timeout);
+    assert_eq!(second.trusted_upstreams.len(), 1);
+    assert_eq!(
+        second
+            .executor
+            .fork()
+            .execute_lib()
+            .await
+            .unwrap()
+            .value_ref()
+            .as_str(),
+        Some("new")
+    );
+    assert_eq!(
+        pending.execute_lib().await.unwrap().value_ref().as_str(),
+        Some("old")
+    );
+}

@@ -22,7 +22,7 @@ use cyfs_acme::{
     AcmeCertManager, AcmeCertManagerRef, AcmeHostMember, AcmeIdentityConfig, AcmeItem,
     CertManagerConfig, ChallengeType,
 };
-use cyfs_process_chain::CollectionValue;
+use cyfs_process_chain::{CollectionValue, JsRuntimeStats, JsRuntimeStatsSnapshot};
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use kRPC::RPCSessionToken;
@@ -615,14 +615,16 @@ async fn build_self_cert_mgr_from_config(
 async fn build_js_externals_from_raw_config(
     base_dir: &Path,
     raw_config: &Value,
-) -> Result<JsExternalsManagerRef> {
+) -> Result<(JsExternalsManagerRef, Option<JsRuntimeStats>)> {
+    let stats =
+        crate::config_loader::js_runtime_stats_enabled(raw_config)?.then(JsRuntimeStats::default);
     let manager = Arc::new(JsExternalsManager::new());
     let js_externals = raw_config
         .get("js_externals")
         .and_then(|value| value.as_object());
 
     let Some(js_externals) = js_externals else {
-        return Ok(manager);
+        return Ok((manager, stats));
     };
 
     for (name, source_path) in js_externals {
@@ -641,12 +643,12 @@ async fn build_js_externals_from_raw_config(
         })?;
 
         manager
-            .add_js_external(name, source)
+            .add_js_external_with_stats(name, source, stats.as_ref())
             .await
             .map_err(|e| anyhow!("register js external {} failed: {}", name, e))?;
     }
 
-    Ok(manager)
+    Ok((manager, stats))
 }
 
 async fn build_global_process_chains_from_config(
@@ -842,7 +844,7 @@ impl GatewayFactory {
             get_gateway_main_config_dir()
         };
 
-        let js_externals =
+        let (js_externals, js_runtime_stats) =
             build_js_externals_from_raw_config(base_dir.as_path(), &config.raw_config).await?;
 
         let chain_cmds = get_buckyos_system_etc_dir()
@@ -946,6 +948,7 @@ impl GatewayFactory {
             stat_manager,
             traffic_stat_factory,
             external_cmds,
+            js_runtime_stats: Mutex::new(js_runtime_stats),
             control_handler,
             control_token_manager: token_manager,
             timer_manager,
@@ -1034,6 +1037,7 @@ pub struct Gateway {
     stat_manager: StatManagerRef,
     traffic_stat_factory: Option<GatewayTrafficStatFactoryRef>,
     external_cmds: JsPkgManagerRef,
+    js_runtime_stats: Mutex<Option<JsRuntimeStats>>,
     control_handler: Arc<dyn GatewayControlCmdHandler>,
     control_token_manager: Arc<LocalTokenManager<LocalTokenKeyStore>>,
     timer_manager: TimerManager,
@@ -2962,7 +2966,7 @@ impl Gateway {
             get_gateway_main_config_dir()
         };
 
-        let js_externals =
+        let (js_externals, js_runtime_stats) =
             build_js_externals_from_raw_config(base_dir.as_path(), &config.raw_config).await?;
 
         let global_process_chains =
@@ -3207,7 +3211,15 @@ impl Gateway {
             self.composition
                 .start_runtime_services(&config, &self.stack_manager, &cert_manager);
         *self.config.lock().unwrap() = config;
+        // Publish only the committed generation. Old connections may still
+        // finish calls against their own counters after a reload.
+        *self.js_runtime_stats.lock().unwrap() = js_runtime_stats;
         Ok(())
+    }
+
+    pub fn get_js_runtime_stats(&self) -> Option<JsRuntimeStatsSnapshot> {
+        let stats = self.js_runtime_stats.lock().unwrap().clone();
+        stats.map(|stats| stats.snapshot())
     }
 
     /// Every host a TLS stack or ACME is configured with.
@@ -3337,6 +3349,7 @@ impl GatewayCmdHandler {
                 | "get_init_config"
                 | "get_system_info"
                 | "get_cert_status"
+                | "get_js_runtime_stats"
                 | "restart_cert_order"
                 | "collection_list"
                 | "collection_get"
@@ -3742,6 +3755,10 @@ impl GatewayControlCmdHandler for GatewayCmdHandler {
             "get_init_config" => gateway
                 .get_init_config()
                 .map_err(|e| cmd_err!(ControlErrorCode::Failed, "{}", e)),
+            "get_js_runtime_stats" => {
+                let stats = gateway.get_js_runtime_stats();
+                Ok(json!({ "enabled": stats.is_some(), "stats": stats }))
+            }
             "get_cert_status" => serde_json::to_value(gateway.get_cert_status())
                 .map_err(into_cmd_err!(ControlErrorCode::SerializeFailed)),
             "restart_cert_order" => {

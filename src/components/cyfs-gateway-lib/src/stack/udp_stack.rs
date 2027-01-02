@@ -1,5 +1,5 @@
 use crate::forward::{ForwardFailureRegistry, ForwardPlan, NextUpstreamCondition};
-use crate::global_process_chains::{GlobalProcessChainsRef, create_process_chain_executor};
+use crate::global_process_chains::{GlobalProcessChainsRef, create_service_chain_executor};
 use crate::stack::get_limit_info;
 use crate::stack::limiter::Limiter;
 #[cfg(target_os = "linux")]
@@ -103,7 +103,7 @@ impl UdpDatagramHandler {
         env: Arc<UdpStackContext>,
         io_dump: Option<IoDumpStackConfig>,
     ) -> StackResult<Self> {
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             &hook_point,
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),

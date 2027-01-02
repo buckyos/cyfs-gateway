@@ -1,4 +1,5 @@
-use super::template::TemplateMatcher;
+use super::helper::ComparisonOperand;
+use super::template::{CaptureMode, TemplateArg, TemplateMatcher};
 use super::types::*;
 use crate::block::{CommandArg, CommandArgs};
 use crate::chain::{Context, ParserContext};
@@ -140,9 +141,9 @@ impl MatchCommandExecutor {
 impl CommandExecutor for MatchCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
         // First evaluate the value
-        let value = self.value.evaluate_string(context).await?;
+        let value = self.value.evaluate_str(context).await?;
 
-        if self.pattern.is_match(&value) {
+        if self.pattern.is_match(value.as_ref()) {
             Ok(CommandResult::success_with_value(CollectionValue::Bool(
                 true,
             )))
@@ -157,9 +158,9 @@ impl CommandExecutor for MatchCommandExecutor {
 // Match regex command, like: match-reg REQ_HEADER.host "^(.*)\.local$"
 // If capture is provided, it stores match results in a fresh List accessible by `name[i]`
 /*
-* match-reg some_input "^pattern$"
-* match-reg --capture name some_input "^pattern$"
-*/
+ * match-reg some_input "^pattern$"
+ * match-reg --capture name some_input "^pattern$"
+ */
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MatchCaptureTargets {
@@ -385,9 +386,15 @@ impl MatchRegexCommandExecutor {
 impl CommandExecutor for MatchRegexCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
         // First evaluate the value
-        let value = self.value.evaluate_string(context).await?;
+        let value = self.value.evaluate_str(context).await?;
 
-        // Match the value
+        if self.capture_targets.positional.is_none() && self.capture_targets.named.is_none() {
+            return Ok(if self.pattern.is_match(&value) {
+                CommandResult::success_with_value(CollectionValue::Bool(true))
+            } else {
+                CommandResult::error_with_value(CollectionValue::Bool(false))
+            });
+        }
         if let Some(caps) = self.pattern.captures(&value) {
             if let Some(name) = &self.capture_targets.positional {
                 let capture_list = Self::build_capture_list(&caps).await?;
@@ -667,12 +674,10 @@ fn parse_template_match_command(
 }
 
 pub struct TemplateMatchCommandExecutor {
-    command_name: String,
+    matcher: TemplateMatcher,
     capture_targets: MatchCaptureTargets,
     value: CommandArg,
-    pattern: CommandArg,
-    separator: char,
-    ignore_case: bool,
+    pattern: TemplateArg,
 }
 
 impl TemplateMatchCommandExecutor {
@@ -684,36 +689,36 @@ impl TemplateMatchCommandExecutor {
         separator: char,
         ignore_case: bool,
     ) -> Self {
+        let matcher = TemplateMatcher::new(command_name, separator, ignore_case);
         Self {
-            command_name,
-            capture_targets,
+            pattern: matcher.prepare_pattern(pattern),
             value,
-            pattern,
-            separator,
-            ignore_case,
+            capture_targets,
+            matcher,
         }
     }
 
     async fn build_capture_list(
         full_match: &str,
-        captures: &[String],
+        captures: &[&str],
     ) -> Result<CollectionValue, String> {
         let list = MemoryListCollection::new_ref();
         list.push(CollectionValue::String(full_match.to_owned()))
             .await?;
-        for capture in captures {
-            list.push(CollectionValue::String(capture.clone())).await?;
+        for &capture in captures {
+            list.push(CollectionValue::String(capture.to_owned()))
+                .await?;
         }
 
         Ok(CollectionValue::List(list))
     }
 
     async fn build_named_capture_map(
-        captures: &std::collections::HashMap<String, String>,
+        captures: &std::collections::HashMap<&str, &str>,
     ) -> Result<CollectionValue, String> {
         let map = MemoryMapCollection::new_ref();
-        for (name, value) in captures {
-            map.insert(name, CollectionValue::String(value.clone()))
+        for (&name, &value) in captures {
+            map.insert(name, CollectionValue::String(value.to_owned()))
                 .await?;
         }
 
@@ -724,18 +729,21 @@ impl TemplateMatchCommandExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for TemplateMatchCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let value = self.value.evaluate_string(context).await?;
-        let pattern = self.pattern.evaluate_string(context).await?;
-        let matcher = TemplateMatcher::new(&self.command_name, self.separator, self.ignore_case);
+        let value = self.value.evaluate_str(context).await?;
+        let pattern = self.pattern.evaluate(context).await?;
 
-        if let Some(result) = matcher.match_template(&value, &pattern)? {
+        let segments = self.matcher.segments(&pattern)?;
+        let mode = CaptureMode {
+            positional: self.capture_targets.positional.is_some(),
+            named: self.capture_targets.named.is_some(),
+        };
+        if let Some(result) = self.matcher.match_template(&value, &segments, mode) {
             if let Some(name) = &self.capture_targets.positional {
-                let capture_list =
-                    Self::build_capture_list(&value, result.positional_captures()).await?;
+                let capture_list = Self::build_capture_list(&value, &result.positional).await?;
                 context.env().set(name, capture_list, None).await?;
             }
             if let Some(name) = &self.capture_targets.named {
-                let capture_map = Self::build_named_capture_map(result.named_captures()).await?;
+                let capture_map = Self::build_named_capture_map(&result.named).await?;
                 context.env().set(name, capture_map, None).await?;
             }
 
@@ -845,14 +853,19 @@ impl CommandParser for EQCommandParser {
             error!("{}", msg);
             msg
         })?;
-        let value1 = args[value_index1].clone();
+        let value1 = ComparisonOperand::new(&args[value_index1]);
 
         let value_index2 = matches.index_of("value2").ok_or_else(|| {
             let msg = "Value2 argument is required for eq command".to_string();
             error!("{}", msg);
             msg
         })?;
-        let value2 = args[value_index2].clone();
+        let value2 = ComparisonOperand::new(&args[value_index2]);
+
+        if let (ComparisonOperand::Fixed(a), ComparisonOperand::Fixed(b)) = (&value1, &value2) {
+            let equal = EQCommandExecutor::compare_values(ignore_case, loose, a, b);
+            return Ok(constant_command(comparison_result(equal)));
+        }
 
         let cmd = EQCommandExecutor {
             ignore_case,
@@ -869,8 +882,17 @@ impl CommandParser for EQCommandParser {
 pub struct EQCommandExecutor {
     pub ignore_case: bool, // Whether to ignore case, default is false
     pub loose: bool,       // Whether to use loose comparison across scalar types
-    pub value1: CommandArg,
-    pub value2: CommandArg,
+    value1: ComparisonOperand,
+    value2: ComparisonOperand,
+}
+
+fn comparison_result(matched: bool) -> CommandResult {
+    let value = CollectionValue::Bool(matched);
+    if matched {
+        CommandResult::success_with_value(value)
+    } else {
+        CommandResult::error_with_value(value)
+    }
 }
 
 impl EQCommandExecutor {
@@ -955,44 +977,19 @@ impl EQCommandExecutor {
             Self::compare_strict_with_options(ignore_case, left, right)
         }
     }
-
-    fn compare_strict(&self, left: &CollectionValue, right: &CollectionValue) -> bool {
-        Self::compare_strict_with_options(self.ignore_case, left, right)
-    }
-
-    fn compare_loose(&self, left: &CollectionValue, right: &CollectionValue) -> bool {
-        Self::compare_loose_with_options(self.ignore_case, left, right)
-    }
 }
 
 #[async_trait::async_trait]
 impl CommandExecutor for EQCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        // Evaluate both values
         let value1 = self.value1.evaluate(context).await?;
         let value2 = self.value2.evaluate(context).await?;
-
-        let is_eq = if self.loose {
-            self.compare_loose(&value1, &value2)
-        } else {
-            self.compare_strict(&value1, &value2)
-        };
-
-        /*
-        info!(
-            "EQ command: comparing '{}' with '{}' (ignore_case: {})",
-            value1, value2, self.ignore_case
-        );
-        */
-        if is_eq {
-            Ok(CommandResult::success_with_value(CollectionValue::Bool(
-                true,
-            )))
-        } else {
-            Ok(CommandResult::error_with_value(CollectionValue::Bool(
-                false,
-            )))
-        }
+        Ok(comparison_result(Self::compare_values(
+            self.ignore_case,
+            self.loose,
+            &value1,
+            &value2,
+        )))
     }
 }
 
@@ -1083,14 +1080,19 @@ impl CommandParser for NECommandParser {
             error!("{}", msg);
             msg
         })?;
-        let value1 = args[value_index1].clone();
+        let value1 = ComparisonOperand::new(&args[value_index1]);
 
         let value_index2 = matches.index_of("value2").ok_or_else(|| {
             let msg = "Value2 argument is required for ne command".to_string();
             error!("{}", msg);
             msg
         })?;
-        let value2 = args[value_index2].clone();
+        let value2 = ComparisonOperand::new(&args[value_index2]);
+
+        if let (ComparisonOperand::Fixed(a), ComparisonOperand::Fixed(b)) = (&value1, &value2) {
+            let equal = EQCommandExecutor::compare_values(ignore_case, loose, a, b);
+            return Ok(constant_command(comparison_result(!equal)));
+        }
 
         let cmd = NECommandExecutor {
             ignore_case,
@@ -1106,8 +1108,8 @@ impl CommandParser for NECommandParser {
 pub struct NECommandExecutor {
     pub ignore_case: bool,
     pub loose: bool,
-    pub value1: CommandArg,
-    pub value2: CommandArg,
+    value1: ComparisonOperand,
+    value2: ComparisonOperand,
 }
 
 #[async_trait::async_trait]
@@ -1118,15 +1120,7 @@ impl CommandExecutor for NECommandExecutor {
 
         let eq = EQCommandExecutor::compare_values(self.ignore_case, self.loose, &value1, &value2);
 
-        if !eq {
-            Ok(CommandResult::success_with_value(CollectionValue::Bool(
-                true,
-            )))
-        } else {
-            Ok(CommandResult::error_with_value(CollectionValue::Bool(
-                false,
-            )))
-        }
+        Ok(comparison_result(!eq))
     }
 }
 
@@ -1225,7 +1219,7 @@ impl CommandParser for OneOfCommandParser {
             error!("{}", msg);
             msg
         })?;
-        let value = args[value_index].clone();
+        let value = ComparisonOperand::new(&args[value_index]);
 
         let candidates = matches
             .indices_of("candidates")
@@ -1234,8 +1228,20 @@ impl CommandParser for OneOfCommandParser {
                 error!("{}", msg);
                 msg
             })?
-            .map(|index| args[index].clone())
-            .collect();
+            .map(|index| ComparisonOperand::new(&args[index]))
+            .collect::<Vec<_>>();
+
+        if let ComparisonOperand::Fixed(lhs) = &value
+            && candidates
+                .iter()
+                .all(|arg| matches!(arg, ComparisonOperand::Fixed(_)))
+        {
+            let found = candidates.iter().any(|arg| {
+                matches!(arg, ComparisonOperand::Fixed(rhs)
+                    if EQCommandExecutor::compare_values(ignore_case, loose, lhs, rhs))
+            });
+            return Ok(constant_command(comparison_result(found)));
+        }
 
         let cmd = OneOfCommandExecutor {
             ignore_case,
@@ -1251,8 +1257,8 @@ impl CommandParser for OneOfCommandParser {
 pub struct OneOfCommandExecutor {
     pub ignore_case: bool,
     pub loose: bool,
-    pub value: CommandArg,
-    pub candidates: Vec<CommandArg>,
+    value: ComparisonOperand,
+    candidates: Vec<ComparisonOperand>,
 }
 
 #[async_trait::async_trait]
@@ -1268,15 +1274,11 @@ impl CommandExecutor for OneOfCommandExecutor {
                 &value,
                 &candidate_value,
             ) {
-                return Ok(CommandResult::success_with_value(CollectionValue::Bool(
-                    true,
-                )));
+                return Ok(comparison_result(true));
             }
         }
 
-        Ok(CommandResult::error_with_value(CollectionValue::Bool(
-            false,
-        )))
+        Ok(comparison_result(false))
     }
 }
 

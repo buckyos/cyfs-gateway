@@ -20,6 +20,28 @@ pub trait ExternalCommand: Send + Sync {
 
     fn check(&self, args: &CommandArgs) -> Result<(), String>;
 
+    /// Validate one call site at link time. Commands may return a specialized
+    /// instance for these exact source arguments, shared by all request forks.
+    /// Overrides must perform the same validation as `check` and keep any
+    /// command-wide mutable state shared. Arguments are still evaluated per call.
+    fn prepare(&self, args: &CommandArgs) -> Result<Option<ExternalCommandRef>, String> {
+        self.check(args)?;
+        Ok(None)
+    }
+
+    /// Optional fast path for calls with fixed scalar arguments. The block
+    /// interpreter calls this at execution time, after prepare. Some (including
+    /// an error) completes the call. None must leave all state untouched so
+    /// exec can run exactly once. Direct callers of exec retain the async API.
+    fn try_exec_ready(
+        &self,
+        _context: &Context,
+        _args: &[CollectionValue],
+        _origin_args: &CommandArgs,
+    ) -> Option<Result<CommandResult, String>> {
+        None
+    }
+
     async fn exec(
         &self,
         context: &Context,
@@ -32,8 +54,28 @@ pub type ExternalCommandRef = Arc<Box<dyn ExternalCommand>>;
 
 #[derive(Clone)]
 pub struct ExternalCommandFactory {
-    commands: Arc<Mutex<HashMap<String, ExternalCommandRef>>>,
+    // None reserves a name while the JS worker compiles it. Readers only
+    // see fully initialized commands. No registry lock spans an await.
+    commands: Arc<Mutex<HashMap<String, Option<ExternalCommandRef>>>>,
     js_command_executor: AsyncJavaScriptCommandExecutorRef,
+}
+
+struct PendingJsRegistration<'a> {
+    factory: &'a ExternalCommandFactory,
+    name: &'a str,
+}
+
+impl Drop for PendingJsRegistration<'_> {
+    fn drop(&mut self) {
+        let mut commands = self.factory.commands.lock().unwrap();
+        if matches!(commands.get(self.name), Some(None)) {
+            // A cancelled future may have left an unacknowledged Load in
+            // flight. Queue cleanup before allowing anyone to reuse the
+            // name. FIFO ordering also covers cancellation after the ack.
+            self.factory.js_command_executor.unload(self.name);
+            commands.remove(self.name);
+        }
+    }
 }
 
 impl ExternalCommandFactory {
@@ -41,16 +83,20 @@ impl ExternalCommandFactory {
         Self::default()
     }
 
-    pub fn register(&self, name: &str, command: ExternalCommandRef) -> Result<(), String> {
+    fn insert(&self, name: &str, command: Option<ExternalCommandRef>) -> Result<(), String> {
         let mut commands = self.commands.lock().unwrap();
         if commands.contains_key(name) {
-            let msg = format!("External command {} already exists, will be replaced", name);
+            let msg = format!("External command {} already exists", name);
             error!("{}", msg);
             return Err(msg);
         }
 
         commands.insert(name.to_string(), command);
+        Ok(())
+    }
 
+    pub fn register(&self, name: &str, command: ExternalCommandRef) -> Result<(), String> {
+        self.insert(name, Some(command))?;
         info!("Registered external command: {}", name);
         Ok(())
     }
@@ -60,9 +106,25 @@ impl ExternalCommandFactory {
         name: &str,
         source: String,
     ) -> Result<(), String> {
-        let cmd = self
+        self.register_js_external_command_with_stats(name, source, None)
+            .await
+    }
+
+    /// Attach a shared collector to this command only, at registration time.
+    pub async fn register_js_external_command_with_stats(
+        &self,
+        name: &str,
+        source: String,
+        stats: Option<&crate::JsRuntimeStats>,
+    ) -> Result<(), String> {
+        self.insert(name, None)?;
+        let _reservation = PendingJsRegistration {
+            factory: self,
+            name,
+        };
+        let mut cmd = self
             .js_command_executor
-            .load_command(name.to_owned(), source)
+            .load_command(name.to_owned(), source, None)
             .await
             .map_err(|e| {
                 let msg = format!(
@@ -73,17 +135,26 @@ impl ExternalCommandFactory {
                 msg
             })?;
 
-        self.register(name, Arc::new(Box::new(cmd) as Box<dyn ExternalCommand>))
+        let mut commands = self.commands.lock().unwrap();
+        let Some(slot @ None) = commands.get_mut(name) else {
+            return Err(format!("Registration of {name} was cancelled"));
+        };
+        cmd.attach_stats(stats);
+        *slot = Some(Arc::new(Box::new(cmd)));
+        Ok(())
     }
 
     pub fn get_command(&self, name: &str) -> Option<ExternalCommandRef> {
         let commands = self.commands.lock().unwrap();
-        commands.get(name).cloned()
+        commands.get(name).cloned().flatten()
     }
 
     pub fn get_command_list(&self) -> Vec<String> {
         let commands = self.commands.lock().unwrap();
-        commands.keys().cloned().collect()
+        commands
+            .iter()
+            .filter_map(|(name, cmd)| cmd.as_ref().map(|_| name.clone()))
+            .collect()
     }
 
     pub fn finalize(&self) {
@@ -215,10 +286,8 @@ impl CommandParser for ExternalCommandParser {
             None => CommandArgs::new_empty(),
         };
 
-        // Check the command arguments
-        command.check(&args)?;
-
-        let executor = ExternalCommandExecutor::new(cmd.to_owned(), command.clone(), args);
+        let command = command.prepare(&args)?.unwrap_or(command);
+        let executor = ExternalCommandExecutor::new(cmd.to_owned(), command, args);
         Ok(Arc::new(Box::new(executor)))
     }
 }
@@ -228,45 +297,98 @@ pub struct ExternalCommandExecutor {
     name: String,
     command: ExternalCommandRef,
     args: CommandArgs,
+    fixed_values: Option<Box<[CollectionValue]>>,
 }
 
 impl ExternalCommandExecutor {
     pub fn new(name: String, command: ExternalCommandRef, args: CommandArgs) -> Self {
+        let fixed_values = if args.is_literal() {
+            args.iter().map(CommandArg::literal_value).collect()
+        } else {
+            None
+        };
         Self {
             name,
             command,
             args,
+            fixed_values,
         }
+    }
+
+    fn finish(&self, result: Result<CommandResult, String>) -> Result<CommandResult, String> {
+        let ret = result.map_err(|e| {
+            let msg = format!("Failed to execute external command: {}", e);
+            error!("{}", msg);
+            msg
+        })?;
+        debug!(
+            "Executed external command: {}, args: {:?}, result: {:?}",
+            self.name, self.args, ret
+        );
+        Ok(ret)
     }
 }
 
 #[async_trait::async_trait]
 impl CommandExecutor for ExternalCommandExecutor {
+    fn dispatch<'a>(&'a self, context: &'a Context) -> CommandExecution<'a> {
+        if let Some(args) = self.fixed_values.as_deref()
+            && let Some(result) = self.command.try_exec_ready(context, args, &self.args)
+        {
+            return CommandExecution::Ready(self.finish(result));
+        }
+        CommandExecution::Async(self.exec(context))
+    }
+
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let args = CommandArg::evaluate_list(&self.args, context)
-            .await
-            .map_err(|e| {
-                let msg = format!("Failed to evaluate command arguments: {}", e);
-                error!("{}", msg);
-                msg
-            })?;
+        let evaluated;
+        let args = if let Some(fixed) = &self.fixed_values {
+            fixed.as_ref()
+        } else {
+            evaluated = CommandArg::evaluate_list(&self.args, context)
+                .await
+                .map_err(|e| {
+                    let msg = format!("Failed to evaluate command arguments: {}", e);
+                    error!("{}", msg);
+                    msg
+                })?;
+            &evaluated
+        };
 
-        // Execute the command with the provided arguments
-        let ret = self
-            .command
-            .exec(context, &args, &self.args)
-            .await
-            .map_err(|e| {
-                let msg = format!("Failed to execute external command: {}", e);
-                error!("{}", msg);
-                msg
-            })?;
+        self.finish(self.command.exec(context, args, &self.args).await)
+    }
+}
 
-        debug!(
-            "Executed external command: {}, args: {:?}, result: {:?}",
-            self.name, self.args, ret
-        );
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
 
-        Ok(ret)
+    #[tokio::test]
+    async fn abandoned_load_is_unpublished_and_the_name_is_reusable() -> Result<(), String> {
+        let factory = ExternalCommandFactory::new();
+        let name = "probe";
+        let source = "function probe(ctx) { return true; }";
+        // Simulate cancellation after the worker has loaded the command,
+        // but before the registering future processes its acknowledgement.
+        factory.insert(name, None)?;
+        let pending = PendingJsRegistration {
+            factory: &factory,
+            name,
+        };
+        let loaded = factory
+            .js_command_executor
+            .load_command(name.into(), source.into(), None)
+            .await?;
+        assert!(factory.get_command(name).is_none());
+        assert!(factory.get_command_list().is_empty());
+        drop(loaded);
+        drop(pending);
+        let stats = crate::JsRuntimeStats::default();
+        factory
+            .register_js_external_command_with_stats(name, source.into(), Some(&stats))
+            .await?;
+        assert_eq!(factory.get_command_list(), [name]);
+        assert_eq!(stats.snapshot().commands[name].calls, 0);
+        Ok(())
     }
 }

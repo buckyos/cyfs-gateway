@@ -25,8 +25,9 @@ use common::{
 };
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, BenchmarkId, Criterion, criterion_group, criterion_main};
-use cyfs_process_chain::HookPointEnv;
-use cyfs_process_chain::ProcessChainLibExecutor;
+use cyfs_process_chain::{
+    CoercionPolicy, ExecutionPolicy, HookPointEnv, MissingVarPolicy, ProcessChainLibExecutor,
+};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
@@ -55,6 +56,8 @@ fn bench_fork_exec(
     exec: &ProcessChainLibExecutor,
     context: &str,
 ) {
+    let result = rt.block_on(exec.fork().execute_lib()).expect(context);
+    common::check_result(case, scale, result);
     group.bench_function(BenchmarkId::new(case, scale), |b| {
         b.to_async(rt).iter(|| async {
             let result = exec.fork().execute_lib().await.expect(context);
@@ -139,6 +142,11 @@ fn bench_execute_empty_return_api(c: &mut Criterion) {
             "bench-execute-api-empty-return",
         ))
         .expect("build linked fixture");
+
+    let result = rt
+        .block_on(fixture.linked.execute_lib(common::EMPTY_RETURN_LIB_ID))
+        .expect("check empty_return via public api");
+    common::check_result(EMPTY_RETURN_CASE, SCALE_SMALL, result);
 
     let mut group = hot_group(c, "phase1/execute_api_hot");
     group.bench_function(BenchmarkId::new(EMPTY_RETURN_CASE, SCALE_SMALL), |b| {
@@ -565,6 +573,355 @@ fn bench_js_execute_phase3(c: &mut Criterion) {
     group.finish();
 }
 
+// The same linked executor handles every sample. Inputs live in the parent
+// environment so static/dynamic pairs differ only in the argument under test.
+fn bench_command_arguments(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut group = c.benchmark_group("command_args");
+    let helper = r#"<process_chain id="helper" priority="200">
+        <block id="worker"><![CDATA[return --from chain "handled";]]></block>
+    </process_chain>"#;
+    let pipeline = r#"
+        match-host $HOST "{service}-{env}.example.com" || return --from lib "miss";
+        local path=$PATH;
+        rewrite-path $path "/api/{node}/{plane}/**" "/v2/{plane}/{node}/**" || return --from lib "miss";
+        return --from lib $(append $path "|" $(exec --chain helper));"#;
+    let repeated = r#"match-path $PATH "/api/{node}/{plane}/**" || return --from lib "miss"; "#
+        .repeat(8)
+        + r#"return --from lib "hit";"#;
+    let mut expr = String::from("$HOST");
+    for _ in 0..8 {
+        expr = format!(r#"$(append "x" {expr})"#);
+    }
+    let nested = format!("return --from lib {expr};");
+    let many_lines = "eq 1 1;\n".repeat(8) + r#"return --from lib "hit";"#;
+    for (case, script, expected) in [
+        ("return_only", r#"return --from lib "hit";"#, "hit"),
+        (
+            "flat_read",
+            r#"return --from lib $HOST;"#,
+            "api-prod.Example.com",
+        ),
+        ("root_missing", "return --from lib $ABSENT;", ""),
+        (
+            "root_route",
+            r#"match-host $HOST "{service}-{env}.example.com" || reject; match-path $PATH "/api/{node}/{plane}/**" || reject; return --from lib $HOST;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "path_read",
+            r#"return --from lib $REQ.host;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "path_deep",
+            "return --from lib $REQ.meta.host;",
+            "api-prod.Example.com",
+        ),
+        ("path_missing", "return --from lib $REQ.meta.absent;", ""),
+        ("path_index", "return --from lib $REQ.items.01;", "second"),
+        (
+            "path_subscript",
+            "return --from lib $REQ[$FIELD];",
+            "api-prod.Example.com",
+        ),
+        (
+            "coalesce",
+            r#"return --from lib ${REQ?.absent ?? $HOST};"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "write_read",
+            r#"local h=$HOST; return --from lib $h;"#,
+            "api-prod.Example.com",
+        ),
+        (
+            "grouped",
+            r#"!(eq "a" "b") && return --from lib "hit";"#,
+            "hit",
+        ),
+        ("nested", nested.as_str(), "xxxxxxxxapi-prod.Example.com"),
+        ("many_lines", many_lines.as_str(), "hit"),
+        (
+            "path_hit",
+            r#"match-path $PATH "/api/{node}/{plane}/**" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "path_miss",
+            r#"match-path $PATH "/other/{node}/{plane}/**" || return --from lib "miss";"#,
+            "miss",
+        ),
+        (
+            "path_dynamic",
+            r#"match-path $PATH $PATTERN && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "path_capture",
+            r#"match-path --capture cap --capture-named named $PATH "/api/{node}/{plane}/**" && return --from lib $(append $cap[1] "|" $named.plane);"#,
+            "node1|admin",
+        ),
+        (
+            "host_hit",
+            r#"match-host $HOST "{service}-{env}.example.com" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "host_dynamic",
+            r#"match-host $HOST $HOST_PATTERN && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "rewrite_path",
+            r#"local path=$PATH; rewrite-path $path "/api/{node}/{plane}/**" "/v2/{plane}/{node}/**" && return --from lib $path;"#,
+            "/v2/admin/node1/dir/file",
+        ),
+        (
+            "rewrite_dynamic",
+            r#"local path=$PATH; rewrite-path $path $PATTERN $OUTPUT && return --from lib $path;"#,
+            "/v2/admin/node1/dir/file",
+        ),
+        (
+            "rewrite_host",
+            r#"local host=$HOST; rewrite-host $host "{service}-{env}.example.com" "{service}.{env}.internal" && return --from lib $host;"#,
+            "api.prod.internal",
+        ),
+        (
+            "exec",
+            r#"return --from lib $(exec --chain helper);"#,
+            "handled",
+        ),
+        (
+            "exec_dynamic",
+            r#"return --from lib $(exec --chain $CHAIN);"#,
+            "handled",
+        ),
+        (
+            "invoke",
+            r#"return --from lib $(invoke --chain helper);"#,
+            "handled",
+        ),
+        ("goto", r#"goto --chain helper --from lib;"#, "handled"),
+        ("pipeline", pipeline, "/v2/admin/node1/dir/file|handled"),
+        (
+            "predicates",
+            r#"starts-with $PATH "/api/" && ends-with $HOST ".com" && eq $HOST "api-prod.Example.com" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "append",
+            r#"return --from lib $(append "url:" $HOST ":" $PATH);"#,
+            "url:api-prod.Example.com:/api/node1/admin/dir/file",
+        ),
+        (
+            "literal_match",
+            r#"match-path "/api/node1/admin/dir/file" "/api/{node}/{plane}/**" && return --from lib "hit";"#,
+            "hit",
+        ),
+        (
+            "named_only",
+            r#"match-path --capture-named named $PATH "/api/{node}/{plane}/**" && return --from lib $named.plane;"#,
+            "admin",
+        ),
+        (
+            "positional_only",
+            r#"match-path --capture cap $PATH "/api/{node}/{plane}/**" && return --from lib $cap[1];"#,
+            "node1",
+        ),
+        (
+            "regex_test",
+            r#"match-reg "api-prod.Example.com" "^(?P<name>[a-z]+)-([a-z]+)" && return --from lib "hit";"#,
+            "hit",
+        ),
+        ("eight_matches", repeated.as_str(), "hit"),
+        (
+            "replace_ignore_case",
+            r#"local host=$HOST; replace -i $host ".example.com" ".internal" && return --from lib $host;"#,
+            "api-prod.internal",
+        ),
+        (
+            "replace_dynamic",
+            r#"local host=$HOST; replace -i $host $SUFFIX ".internal" && return --from lib $host;"#,
+            "api-prod.internal",
+        ),
+        (
+            "replace_miss",
+            r#"local host=$HOST; replace -i $host ".example.org" ".internal" || return --from lib $host;"#,
+            "api-prod.Example.com",
+        ),
+    ] {
+        let xml = common::build_root_xml("", script, helper);
+        let fixture = rt
+            .block_on(common::build_link_fixture(case, "routes", &xml))
+            .unwrap();
+        let env = &fixture.hook_point_env;
+        for (key, value) in [
+            ("PATH", "/api/node1/admin/dir/file"),
+            ("PATTERN", "/api/{node}/{plane}/**"),
+            ("OUTPUT", "/v2/{plane}/{node}/**"),
+            ("HOST", "api-prod.Example.com"),
+            ("HOST_PATTERN", "{service}-{env}.example.com"),
+            ("CHAIN", "helper"),
+            ("SUFFIX", ".example.com"),
+        ] {
+            rt.block_on(env.hook_point_env().create(
+                key,
+                cyfs_process_chain::CollectionValue::String(value.into()),
+            ))
+            .unwrap();
+        }
+        if matches!(
+            case,
+            "path_read"
+                | "path_deep"
+                | "path_missing"
+                | "path_index"
+                | "path_subscript"
+                | "coalesce"
+        ) {
+            use cyfs_process_chain::{CollectionValue, MemoryListCollection, MemoryMapCollection};
+            rt.block_on(async {
+                let req = MemoryMapCollection::new_ref();
+                let meta = MemoryMapCollection::new_ref();
+                let items = MemoryListCollection::new_ref();
+                let host = CollectionValue::String("api-prod.Example.com".into());
+                meta.insert("host", host.clone()).await.unwrap();
+                for name in ["first", "second"] {
+                    items
+                        .push(CollectionValue::String(name.into()))
+                        .await
+                        .unwrap();
+                }
+                req.insert("host", host).await.unwrap();
+                req.insert("meta", CollectionValue::Map(meta))
+                    .await
+                    .unwrap();
+                req.insert("items", CollectionValue::List(items))
+                    .await
+                    .unwrap();
+                env.hook_point_env()
+                    .create("FIELD", CollectionValue::String("host".into()))
+                    .await
+                    .unwrap();
+                env.hook_point_env()
+                    .create("REQ", CollectionValue::Map(req))
+                    .await
+                    .unwrap();
+            });
+        }
+        let link = || async { env.link_hook_point(&fixture.hook_point).await.unwrap() };
+        let linked = rt.block_on(link());
+        let exec = linked.prepare_exec_lib(fixture.lib_id).unwrap();
+        let result = rt.block_on(exec.fork().execute_lib()).unwrap();
+        assert!(
+            result
+                .as_control()
+                .is_some_and(|cmd| cmd.is_return_from_lib()),
+            "{case}: {result:?}"
+        );
+        assert_eq!(result.value_ref().as_str(), Some(expected), "{case}");
+        if case == "return_only" {
+            // Isolate the cost of the scope and argument from command dispatch.
+            let ctx = exec.context();
+            let arg = cyfs_process_chain::CommandArg::Var("HOST".into());
+            assert_eq!(
+                rt.block_on(arg.evaluate_string(ctx)).unwrap(),
+                "api-prod.Example.com"
+            );
+            let strict = exec.fork();
+            let policy = ExecutionPolicy {
+                missing_var: MissingVarPolicy::Strict,
+                coercion: CoercionPolicy::Strict,
+            };
+            strict.context().env().set_policy(policy);
+            assert_eq!(strict.fork().context().env().policy(), policy);
+            group.bench_function("policy_read", |b| {
+                b.iter(|| criterion::black_box(ctx.env()).policy())
+            });
+            group.bench_function("policy_unchanged", |b| {
+                b.iter(|| {
+                    strict
+                        .context()
+                        .env()
+                        .set_policy(criterion::black_box(policy))
+                })
+            });
+            group.bench_function("fork_strict", |b| {
+                b.iter(|| criterion::black_box(strict.fork()))
+            });
+            group.bench_function("fork", |b| b.iter(|| criterion::black_box(exec.fork())));
+            group.bench_function("fork_block", |b| {
+                b.iter(|| criterion::black_box(ctx.fork_block()))
+            });
+            group.bench_function("fork_chain", |b| {
+                b.iter(|| criterion::black_box(ctx.fork_chain()))
+            });
+            let keys: Vec<_> = (0..18).map(|i| format!("field{i}")).collect();
+            for (count, reserved) in [(1, false), (11, false), (18, false), (11, true)] {
+                let suffix = if reserved { "_reserved" } else { "" };
+                group.bench_function(format!("env_create_{count}{suffix}"), |b| {
+                    b.to_async(&rt).iter(|| async {
+                        let env = cyfs_process_chain::Env::new(
+                            cyfs_process_chain::EnvLevel::Global,
+                            None,
+                        );
+                        if reserved {
+                            env.init_local_with_capacity(count);
+                        }
+                        for key in &keys[..count] {
+                            assert!(
+                                env.create(key, cyfs_process_chain::CollectionValue::Null)
+                                    .await
+                                    .unwrap()
+                            );
+                        }
+                        criterion::black_box(env)
+                    })
+                });
+            }
+            let duplicate =
+                cyfs_process_chain::Env::new(cyfs_process_chain::EnvLevel::Global, None);
+            assert!(
+                rt.block_on(duplicate.create("held", cyfs_process_chain::CollectionValue::Null))
+                    .unwrap()
+            );
+            group.bench_function("env_create_duplicate", |b| {
+                b.to_async(&rt).iter(|| async {
+                    assert!(
+                        !duplicate
+                            .create("held", cyfs_process_chain::CollectionValue::Null)
+                            .await
+                            .unwrap()
+                    );
+                })
+            });
+            group.bench_function("env_read", |b| {
+                b.to_async(&rt).iter(|| async {
+                    criterion::black_box(ctx.chain_env().get("HOST").await.unwrap().unwrap())
+                })
+            });
+            group.bench_function("arg_read", |b| {
+                b.to_async(&rt).iter(|| async {
+                    criterion::black_box(arg.evaluate_string(ctx).await.unwrap())
+                })
+            });
+        }
+        if matches!(case, "pipeline" | "replace_ignore_case") {
+            group.bench_function(format!("link_{case}"), |b| b.to_async(&rt).iter(link));
+        }
+        group.bench_function(case, |b| {
+            b.to_async(&rt).iter(|| async {
+                black_box_result(exec.fork().execute_lib().await.unwrap());
+            });
+        });
+    }
+    group.finish();
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
     disable_logging();
     bench_parse_empty_return(c);
@@ -576,6 +933,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     bench_execute_phase3_structured_values(c);
     bench_js_register_only(c);
     bench_js_execute_phase3(c);
+    bench_command_arguments(c);
 }
 
 criterion_group!(process_chain_runtime, criterion_benchmark);

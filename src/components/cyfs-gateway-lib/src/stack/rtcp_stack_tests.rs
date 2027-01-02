@@ -5374,3 +5374,45 @@ fn test_validate_keep_tunnels_rejects_invalid_url() {
     let result = validate_keep_tunnels(&["peer with spaces".to_string()]);
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn rebuilt_rtcp_hooks_are_independent_of_in_flight_streams() {
+    let context = build_stack_context(
+        Arc::new(ServerManager::new()),
+        TunnelManager::new(),
+        Arc::new(DefaultLimiterManager::new()),
+        StatManager::new(),
+        Some(Arc::new(GlobalProcessChains::new())),
+    );
+    let script = |value: &str| -> ProcessChainConfigs {
+        serde_yaml_ng::from_str(&format!(
+            "- id: main\n  priority: 1\n  blocks:\n    - id: run\n      block: return --from lib \"{value}\";\n"
+        )).unwrap()
+    };
+    let first = RtcpConnectionHandler::create(
+        script("old"),
+        None,
+        context.clone(),
+        None,
+        None,
+        stream_idle_timeout_from_secs(None),
+        connect_timeout_from_secs(None),
+    )
+    .await
+    .unwrap();
+    let pending = first.executor.fork();
+    let second = first
+        .rebuild_with_hook_point(script("new"), Some(script("tunnel")), context, None)
+        .await
+        .unwrap();
+    assert!(first.on_new_tunnel_executor.is_none());
+    let tunnel = second.on_new_tunnel_executor.as_ref().unwrap();
+    for (fork, expected) in [
+        (second.executor.fork(), "new"),
+        (tunnel.fork(), "tunnel"),
+        (pending, "old"),
+    ] {
+        let result = fork.execute_lib().await.unwrap();
+        assert_eq!(result.value_ref().as_str(), Some(expected));
+    }
+}

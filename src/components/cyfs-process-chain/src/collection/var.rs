@@ -31,19 +31,45 @@ pub struct VariableVisitorItem {
 
 pub struct VariableVisitorWrapperForMapCollection {
     collection: MapCollectionRef,
-    vars: HashMap<String, VariableVisitorItem>,
+    vars: Option<HashMap<String, VariableVisitorItem>>,
+    defaults: &'static [(&'static str, &'static str, bool)],
 }
 
 impl VariableVisitorWrapperForMapCollection {
     pub fn new(collection: MapCollectionRef) -> Self {
         Self {
             collection,
-            vars: HashMap::new(),
+            vars: None,
+            defaults: &[],
         }
     }
 
+    // A short constant table needs no owned keys or buckets. Explicit
+    // registrations still take precedence, as with repeated add_variable.
+    pub(crate) fn with_defaults(
+        collection: MapCollectionRef,
+        defaults: &'static [(&'static str, &'static str, bool)],
+    ) -> Self {
+        Self {
+            defaults,
+            ..Self::new(collection)
+        }
+    }
+
+    fn lookup(&self, id: &str) -> Result<(&str, bool), String> {
+        if let Some(item) = self.vars.as_ref().and_then(|vars| vars.get(id)) {
+            return Ok((&item.key, item.read_only));
+        }
+        if let Some(&(_, key, read_only)) = self.defaults.iter().rev().find(|entry| entry.0 == id) {
+            return Ok((key, read_only));
+        }
+        let msg = format!("Variable '{}' not registered", id);
+        warn!("{}", msg);
+        Err(msg)
+    }
+
     pub fn add_variable(&mut self, id: &str, key: &str, read_only: bool) {
-        self.vars.insert(
+        self.vars.get_or_insert_with(HashMap::new).insert(
             id.to_string(),
             VariableVisitorItem {
                 id: id.to_string(),
@@ -57,21 +83,12 @@ impl VariableVisitorWrapperForMapCollection {
 #[async_trait::async_trait]
 impl VariableVisitor for VariableVisitorWrapperForMapCollection {
     async fn get(&self, id: &str) -> Result<CollectionValue, String> {
-        if let Some(item) = self.vars.get(id) {
-            match self.collection.get(&item.key).await? {
-                Some(value) => Ok(value),
-                None => {
-                    let msg = format!("Variable '{}' not found in visitor collection", id);
-                    warn!("{}", msg);
-                    Err(msg)
-                }
-            }
-        } else {
-            // FIXME: Should not reach here if the variable is registered?
-            let msg = format!("Variable '{}' not registered", id);
+        let (key, _) = self.lookup(id)?;
+        self.collection.get(key).await?.ok_or_else(|| {
+            let msg = format!("Variable '{}' not found in visitor collection", id);
             warn!("{}", msg);
-            Err(msg)
-        }
+            msg
+        })
     }
 
     async fn set(
@@ -79,19 +96,50 @@ impl VariableVisitor for VariableVisitorWrapperForMapCollection {
         id: &str,
         value: CollectionValue,
     ) -> Result<Option<CollectionValue>, String> {
-        if let Some(item) = self.vars.get(id) {
-            if item.read_only {
-                let msg = format!("Cannot set read-only variable '{}'", id);
-                warn!("{}", msg);
-                return Err(msg);
-            }
-
-            self.collection.insert(&item.key, value).await
-        } else {
-            // FIXME: Should not reach here if the variable is registered?
-            let msg = format!("Variable '{}' not registered", id);
+        let (key, read_only) = self.lookup(id)?;
+        if read_only {
+            let msg = format!("Cannot set read-only variable '{}'", id);
             warn!("{}", msg);
-            Err(msg)
+            return Err(msg);
         }
+        self.collection.insert(key, value).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryMapCollection;
+
+    #[tokio::test]
+    async fn dynamic_aliases_override_defaults_without_changing_other_visitors()
+    -> Result<(), String> {
+        const DEFAULTS: &[(&str, &str, bool)] = &[("alias", "original", true)];
+        let map = MemoryMapCollection::new_ref();
+        map.insert("original", CollectionValue::String("old".into()))
+            .await?;
+        let mut visitor =
+            VariableVisitorWrapperForMapCollection::with_defaults(map.clone(), DEFAULTS);
+        let other = VariableVisitorWrapperForMapCollection::with_defaults(map.clone(), DEFAULTS);
+        visitor.add_variable("alias", "replaced", false);
+        visitor
+            .set("alias", CollectionValue::String("new".into()))
+            .await?;
+        assert_eq!(map.get("replaced").await?.unwrap().as_str(), Some("new"));
+        assert_eq!(visitor.get("alias").await?.as_str(), Some("new"));
+        assert_eq!(other.get("alias").await?.as_str(), Some("old"));
+        assert_eq!(
+            other
+                .set("alias", CollectionValue::String("bad".into()))
+                .await
+                .unwrap_err(),
+            "Cannot set read-only variable 'alias'"
+        );
+        let dynamic = VariableVisitorWrapperForMapCollection::new(map);
+        assert_eq!(
+            dynamic.get("alias").await.unwrap_err(),
+            "Variable 'alias' not registered"
+        );
+        Ok(())
     }
 }

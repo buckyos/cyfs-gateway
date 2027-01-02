@@ -15,6 +15,22 @@ use std::error::Error;
 use std::ops::Deref;
 use std::sync::Mutex;
 
+// Preserve the distinction between a thrown JS exception and a bridge
+// error (for example an invalid result shape) without parsing error text.
+pub(super) struct JsExecError {
+    pub message: String,
+    pub exception: bool,
+}
+
+impl From<String> for JsExecError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            exception: false,
+        }
+    }
+}
+
 pub struct JavaScriptExecutor {
     context: Mutex<JsContext>,
 }
@@ -217,12 +233,12 @@ impl JavaScriptFunctionCaller {
         Ok(Some(result_str.to_std_string_escaped()))
     }
 
-    pub fn exec_call(
+    pub(super) fn exec_call(
         &self,
         context: &mut JsContext,
         env_manager: EnvManager,
         args: Vec<CollectionValue>,
-    ) -> Result<CommandResult, String> {
+    ) -> Result<CommandResult, JsExecError> {
         assert!(
             !args.is_empty(),
             "JavaScript function must have at least one argument"
@@ -231,8 +247,11 @@ impl JavaScriptFunctionCaller {
         // Convert args to JsValue
         let mut js_args: Vec<_> = Vec::with_capacity(args.len());
 
-        // First put context include env_manager
-        let context_wrapper = ContextWrapper::new(env_manager);
+        // Covers argument conversion, user code and getters on structured
+        // results. The worker may handle a different fork on its next call.
+        let _call = super::scope::CallGuard::enter(env_manager.get_global());
+
+        let context_wrapper = ContextWrapper::new(&env_manager);
         let js_context: JsObject = context_wrapper.into_js_object(context).map_err(|e| {
             let msg = format!("Failed to convert ContextWrapper to JsObject: {:?}", e);
             error!("{}", msg);
@@ -261,7 +280,10 @@ impl JavaScriptFunctionCaller {
             .map_err(|e| {
                 let msg = format!("Failed to call function {}: {:?}", self.name, e);
                 error!("{}", msg);
-                msg
+                JsExecError {
+                    message: msg,
+                    exception: true,
+                }
             })?;
 
         /*
@@ -305,7 +327,10 @@ impl JavaScriptFunctionCaller {
             .map_err(|e| {
                 let msg = format!("Failed to get 'state' from return object: {:?}", e);
                 error!("{}", msg);
-                msg
+                JsExecError {
+                    message: msg,
+                    exception: true,
+                }
             })?
             .as_boolean()
             .ok_or_else(|| {
@@ -319,13 +344,17 @@ impl JavaScriptFunctionCaller {
             .map_err(|e| {
                 let msg = format!("Failed to get 'result' from return object: {:?}", e);
                 error!("{}", msg);
+                JsExecError {
+                    message: msg,
+                    exception: true,
+                }
+            })?;
+        let value = CollectionWrapperHelper::js_value_to_collection_value(&value, context)
+            .map_err(|e| {
+                let msg = format!("Failed to convert result to CollectionValue: {:?}", e);
+                error!("{}", msg);
                 msg
             })?;
-        let value = CollectionWrapperHelper::js_value_to_collection_value(&value).map_err(|e| {
-            let msg = format!("Failed to convert result to CollectionValue: {:?}", e);
-            error!("{}", msg);
-            msg
-        })?;
 
         let ret = match state {
             true => CommandResult::success_with_value(value),

@@ -118,6 +118,16 @@ impl StreamRequestMap {
 
 #[async_trait::async_trait]
 impl MapCollection for StreamRequestMap {
+    fn is_request_scoped(&self) -> bool {
+        true
+    }
+
+    async fn collect_nested_handles(&self, out: &mut Vec<CollectionValue>) {
+        if let Some(ext) = &self.request.read().await.ext {
+            out.push(CollectionValue::Map(ext.clone()));
+        }
+    }
+
     async fn len(&self) -> Result<usize, String> {
         Ok(STREAM_REQUEST_LEN)
     }
@@ -736,12 +746,52 @@ impl MapCollection for StreamRequestMap {
     }
 }
 
+/// Build an executor whose output can be inspected via the returned hook environment.
 pub async fn create_process_chain_executor(
     chains: &Vec<ProcessChainConfig>,
     global_process_chains: Option<GlobalProcessChainsRef>,
     global_collection_manager: Option<GlobalCollectionManagerRef>,
     external_commands: Option<Vec<(String, ExternalCommandRef)>>,
     js_externals: Option<JsExternalsManagerRef>,
+) -> ConfigResult<(ProcessChainLibExecutor, HookPointEnv)> {
+    create_chain_executor_with_pipe(
+        chains,
+        global_process_chains,
+        global_collection_manager,
+        external_commands,
+        js_externals,
+        None,
+    )
+    .await
+}
+
+/// Long-lived services do not consume script output. Forks share the linked pipe,
+/// so use a sink instead of retaining every echo until the service is dropped.
+pub async fn create_service_chain_executor(
+    chains: &Vec<ProcessChainConfig>,
+    global_process_chains: Option<GlobalProcessChainsRef>,
+    global_collection_manager: Option<GlobalCollectionManagerRef>,
+    external_commands: Option<Vec<(String, ExternalCommandRef)>>,
+    js_externals: Option<JsExternalsManagerRef>,
+) -> ConfigResult<(ProcessChainLibExecutor, HookPointEnv)> {
+    create_chain_executor_with_pipe(
+        chains,
+        global_process_chains,
+        global_collection_manager,
+        external_commands,
+        js_externals,
+        Some(CommandPipe::default()),
+    )
+    .await
+}
+
+async fn create_chain_executor_with_pipe(
+    chains: &Vec<ProcessChainConfig>,
+    global_process_chains: Option<GlobalProcessChainsRef>,
+    global_collection_manager: Option<GlobalCollectionManagerRef>,
+    external_commands: Option<Vec<(String, ExternalCommandRef)>>,
+    js_externals: Option<JsExternalsManagerRef>,
+    pipe: Option<CommandPipe>,
 ) -> ConfigResult<(ProcessChainLibExecutor, HookPointEnv)> {
     let hook_point = HookPoint::new("cyfs_server_hook_point");
     let process_chain_lib = ProcessChainListLib::new_empty("main", 0);
@@ -790,7 +840,13 @@ pub async fn create_process_chain_executor(
     }
 
     let executor = hook_point_env
-        .link_hook_point(&hook_point)
+        .link_hook_point_opts(
+            &hook_point,
+            LinkHookPointOptions {
+                pipe,
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|e| config_err!(ConfigErrorCode::ProcessChainError, "{}", e))?;
     Ok((
@@ -847,6 +903,39 @@ pub async fn execute_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_service_forks_do_not_accumulate_debug_output() {
+        let chains = vec![ProcessChainConfig {
+            id: "main".into(),
+            priority: 1,
+            blocks: vec![crate::BlockConfig {
+                id: "entry".into(),
+                priority: 1,
+                block: r#"echo "denied"; return --from lib "done";"#.into(),
+            }],
+        }];
+        let (debug, debug_env) = create_process_chain_executor(&chains, None, None, None, None)
+            .await
+            .unwrap();
+        let (service, service_env) = create_service_chain_executor(&chains, None, None, None, None)
+            .await
+            .unwrap();
+
+        for _ in 0..64 {
+            for executor in [&debug, &service] {
+                let result = executor.fork().execute_lib().await.unwrap();
+                assert!(result.as_control().unwrap().is_return_from_lib());
+                assert_eq!(result.value(), "done");
+            }
+        }
+        assert_eq!(
+            debug_env.pipe().stdout.clone_string(),
+            "denied\n".repeat(64)
+        );
+        assert!(service_env.pipe().stdout.clone_buffer().is_empty());
+        assert!(service_env.pipe().stderr.clone_buffer().is_empty());
+    }
 
     #[tokio::test]
     async fn test_stream_request_map_source_layer_keys() {

@@ -1,8 +1,7 @@
 use super::types::*;
 use crate::block::CommandArgs;
-use crate::chain::{Context, ParserContext};
+use crate::chain::ParserContext;
 use clap::Command;
-use std::sync::Arc;
 
 // some action commands, DROP/ACCEPT/REJECT
 pub struct ActionCommandParser {
@@ -67,34 +66,11 @@ impl CommandParser for ActionCommandParser {
                 msg
             })?;
 
-        let cmd = ActionCommandExecutor {
-            action: self.action.clone(),
-        };
-
-        Ok(Arc::new(Box::new(cmd)))
-    }
-}
-
-// Drop & Pass command
-pub struct ActionCommandExecutor {
-    action: CommandAction,
-}
-
-impl ActionCommandExecutor {
-    pub fn new(action: CommandAction) -> Self {
-        ActionCommandExecutor { action }
-    }
-}
-
-#[async_trait::async_trait]
-impl CommandExecutor for ActionCommandExecutor {
-    async fn exec(&self, _context: &Context) -> Result<CommandResult, String> {
-        let ret = match self.action {
+        let result = match self.action {
             CommandAction::Drop => CommandResult::drop(),
             CommandAction::Accept => CommandResult::accept(),
             CommandAction::Reject => CommandResult::reject(),
         };
-
-        Ok(ret)
+        Ok(constant_command(result))
     }
 }

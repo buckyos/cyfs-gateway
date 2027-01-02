@@ -2,8 +2,9 @@ use super::exec::{
     ExecScope, InvokeArgSpec, InvokeCommandExecutor, parse_exec_scope_and_target, parse_invoke_args,
 };
 use super::types::*;
-use crate::block::{BlockExecuter, CommandArg, CommandArgs, Expression};
+use crate::block::{BlockExecuter, CommandArg, CommandArgs, Expression, LinkedRootVar};
 use crate::chain::{Context, ParserContext};
+use crate::collection::CollectionValue;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -295,9 +296,7 @@ impl CommandParser for GotoCommandParser {
 }
 
 pub struct GotoCommandExecutor {
-    scope: ExecScope,
-    target: CommandArg,
-    args: Vec<InvokeArgSpec>,
+    invoke: InvokeCommandExecutor,
     ok_from_level: CommandControlLevel,
     err_from_level: CommandControlLevel,
 }
@@ -311,9 +310,7 @@ impl GotoCommandExecutor {
         err_from_level: CommandControlLevel,
     ) -> Self {
         Self {
-            scope,
-            target,
-            args,
+            invoke: InvokeCommandExecutor::new(scope, target, args),
             ok_from_level,
             err_from_level,
         }
@@ -323,8 +320,7 @@ impl GotoCommandExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for GotoCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let invoke = InvokeCommandExecutor::new(self.scope, self.target.clone(), self.args.clone());
-        let invoke_ret = invoke.exec(context).await?;
+        let invoke_ret = self.invoke.exec(context).await?;
 
         if invoke_ret.is_success() {
             return Ok(CommandResult::return_with_value(
@@ -415,6 +411,61 @@ EXAMPLES:
     }
 }
 
+// A missing control argument returns the empty string. List/map literals,
+// variables and substitutions still need a fresh evaluation per invocation.
+fn control_command(
+    arg: Option<&CommandArg>,
+    make: impl Fn(CollectionValue) -> CommandResult + Send + Sync + 'static,
+) -> CommandExecutorRef {
+    let Some(arg) = arg else {
+        return constant_command(make(CollectionValue::String(String::new())));
+    };
+    if let Some(value) = arg.literal_value() {
+        return constant_command(make(value));
+    }
+    if let Some(root) = LinkedRootVar::prepare(arg) {
+        return Arc::new(Box::new(RootControl { root, make }));
+    }
+    Arc::new(Box::new(DynamicControl {
+        arg: arg.clone(),
+        make,
+    }))
+}
+
+// A separate executor keeps the generic argument evaluator's future out of
+// simple returns while retaining Env::get's normal asynchronous semantics.
+struct RootControl<F> {
+    root: LinkedRootVar,
+    make: F,
+}
+
+#[async_trait::async_trait]
+impl<F> CommandExecutor for RootControl<F>
+where
+    F: Fn(CollectionValue) -> CommandResult + Send + Sync,
+{
+    async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
+        let missing = context.env().missing_var_policy();
+        let value = self.root.lookup(context).await?;
+        Ok((self.make)(self.root.resolve(value, missing)?))
+    }
+}
+
+struct DynamicControl<F> {
+    arg: CommandArg,
+    make: F,
+}
+
+#[async_trait::async_trait]
+impl<F> CommandExecutor for DynamicControl<F>
+where
+    F: Fn(CollectionValue) -> CommandResult + Send + Sync,
+{
+    async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
+        Ok((self.make)(self.arg.evaluate(context).await?))
+    }
+}
+
 impl CommandParser for ReturnCommandParser {
     fn group(&self) -> CommandGroup {
         CommandGroup::Control
@@ -452,40 +503,11 @@ impl CommandParser for ReturnCommandParser {
         })?;
 
         // Get the optional return value
-        let value = matches.index_of("value").map(|index| args[index].clone());
+        let value = matches.index_of("value").map(|index| &args[index]);
 
-        let cmd = ReturnCommandExecutor::new(from_level, value);
-        Ok(Arc::new(Box::new(cmd)))
-    }
-}
-
-// Return command executer
-pub struct ReturnCommandExecutor {
-    from_level: CommandControlLevel,
-    value: Option<CommandArg>,
-}
-
-impl ReturnCommandExecutor {
-    pub fn new(from_level: CommandControlLevel, value: Option<CommandArg>) -> Self {
-        Self { from_level, value }
-    }
-}
-
-#[async_trait::async_trait]
-impl CommandExecutor for ReturnCommandExecutor {
-    async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let value = match &self.value {
-            Some(val) => Some(val.evaluate(context).await?),
-            None => None,
-        };
-
-        let ret = if let Some(value) = value {
-            CommandResult::return_with_value(self.from_level, value)
-        } else {
-            CommandResult::_return(self.from_level)
-        };
-
-        Ok(ret)
+        Ok(control_command(value, move |v| {
+            CommandResult::return_with_value(from_level, v)
+        }))
     }
 }
 
@@ -593,40 +615,11 @@ impl CommandParser for ErrorCommandParser {
         })?;
 
         // Get the optional error value
-        let value = matches.index_of("value").map(|index| args[index].clone());
+        let value = matches.index_of("value").map(|index| &args[index]);
 
-        let cmd = ErrorCommandExecutor::new(from_level, value);
-        Ok(Arc::new(Box::new(cmd)))
-    }
-}
-
-// Error command executer
-pub struct ErrorCommandExecutor {
-    from_level: CommandControlLevel,
-    value: Option<CommandArg>,
-}
-
-impl ErrorCommandExecutor {
-    pub fn new(from_level: CommandControlLevel, value: Option<CommandArg>) -> Self {
-        Self { from_level, value }
-    }
-}
-
-#[async_trait::async_trait]
-impl CommandExecutor for ErrorCommandExecutor {
-    async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let value = match &self.value {
-            Some(val) => Some(val.evaluate(context).await?),
-            None => None,
-        };
-
-        let ret = if let Some(value) = value {
-            CommandResult::return_error_with_value(self.from_level, value)
-        } else {
-            CommandResult::return_error(self.from_level)
-        };
-
-        Ok(ret)
+        Ok(control_command(value, move |v| {
+            CommandResult::return_error_with_value(from_level, v)
+        }))
     }
 }
 
@@ -692,39 +685,9 @@ impl CommandParser for ExitCommandParser {
             })?;
 
         // Get the optional exit value
-        let value = matches.index_of("value").map(|index| args[index].clone());
+        let value = matches.index_of("value").map(|index| &args[index]);
 
-        let cmd = ExitCommandExecutor::new(value);
-        Ok(Arc::new(Box::new(cmd)))
-    }
-}
-
-// Exit command executer
-pub struct ExitCommandExecutor {
-    value: Option<CommandArg>,
-}
-
-impl ExitCommandExecutor {
-    pub fn new(value: Option<CommandArg>) -> Self {
-        Self { value }
-    }
-}
-
-#[async_trait::async_trait]
-impl CommandExecutor for ExitCommandExecutor {
-    async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let value = match &self.value {
-            Some(val) => Some(val.evaluate(context).await?),
-            None => None,
-        };
-
-        let ret = if let Some(value) = value {
-            CommandResult::exit_chain_with_value(value)
-        } else {
-            CommandResult::exit_chain()
-        };
-
-        Ok(ret)
+        Ok(control_command(value, CommandResult::exit_chain_with_value))
     }
 }
 
@@ -790,38 +753,8 @@ impl CommandParser for BreakCommandParser {
             })?;
 
         // Get the optional break value
-        let value = matches.index_of("value").map(|index| args[index].clone());
+        let value = matches.index_of("value").map(|index| &args[index]);
 
-        let cmd = BreakCommandExecutor::new(value);
-        Ok(Arc::new(Box::new(cmd)))
-    }
-}
-
-// Break command executer
-pub struct BreakCommandExecutor {
-    value: Option<CommandArg>,
-}
-
-impl BreakCommandExecutor {
-    pub fn new(value: Option<CommandArg>) -> Self {
-        Self { value }
-    }
-}
-
-#[async_trait::async_trait]
-impl CommandExecutor for BreakCommandExecutor {
-    async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let value = match &self.value {
-            Some(val) => Some(val.evaluate(context).await?),
-            None => None,
-        };
-
-        let ret = if let Some(value) = value {
-            CommandResult::break_with_value(value)
-        } else {
-            CommandResult::_break()
-        };
-
-        Ok(ret)
+        Ok(control_command(value, CommandResult::break_with_value))
     }
 }

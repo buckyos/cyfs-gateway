@@ -47,16 +47,20 @@ pub(crate) fn replay_header(name: &str) -> bool {
 }
 
 pub(crate) fn dispatch_target<B>(req: &Request<B>) -> Result<String, String> {
-    let host = req
-        .headers()
-        .get("host")
+    dispatch_target_from_parts(req.headers().get(http::header::HOST), req.uri())
+}
+
+pub(crate) fn dispatch_target_from_parts(
+    host: Option<&http::HeaderValue>,
+    uri: &http::Uri,
+) -> Result<String, String> {
+    let host = host
         .and_then(|v| v.to_str().ok())
-        .or_else(|| req.uri().authority().map(|a| a.as_str()))
+        .or_else(|| uri.authority().map(|a| a.as_str()))
         .ok_or("missing dispatch host")?;
-    let target =
-        normalize_cyfs_dispatch_target(host, req.uri().path()).map_err(|e| e.to_string())?;
-    if let Some(authority) = req.uri().authority() {
-        if normalize_cyfs_dispatch_target(authority.as_str(), req.uri().path())
+    let target = normalize_cyfs_dispatch_target(host, uri.path()).map_err(|e| e.to_string())?;
+    if let Some(authority) = uri.authority() {
+        if normalize_cyfs_dispatch_target(authority.as_str(), uri.path())
             .map_err(|e| e.to_string())?
             != target
         {

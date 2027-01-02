@@ -55,6 +55,11 @@ impl MemoryListCollection {
 
 #[async_trait::async_trait]
 impl ListCollection for MemoryListCollection {
+    async fn collect_nested_handles(&self, out: &mut Vec<CollectionValue>) {
+        let data = self.data.read().await;
+        out.extend(data.iter().filter(|v| v.is_map() || v.is_list()).cloned());
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let data = self.data.read().await;
         Ok(data.len())
@@ -312,6 +317,43 @@ impl MemoryMapCollection {
         &self.data
     }
 
+    // Env stores this concrete map. Keep the traversal guard and atomic
+    // entry check shared with the trait path, without boxing each create.
+    pub(crate) async fn insert_new_value(
+        &self,
+        key: &str,
+        value: CollectionValue,
+    ) -> Result<bool, String> {
+        if self.is_during_traversal() {
+            let msg = format!("Cannot insert new key '{}' during traversal", key);
+            warn!("{}", msg);
+            return Err(msg);
+        }
+
+        let mut data = self.data.write().await;
+        match data.entry(key.to_string()) {
+            indexmap::map::Entry::Occupied(_) => {
+                let msg = format!("Key '{}' already exists in the collection", key);
+                warn!("{}", msg);
+                Ok(false)
+            }
+            indexmap::map::Entry::Vacant(entry) => {
+                entry.insert(value);
+                Ok(true)
+            }
+        }
+    }
+
+    // A scope has a concrete memory map and does not need an async_trait
+    // box for this read. Release the guard before invoking any visitor.
+    pub(crate) async fn get_value(&self, key: &str) -> Result<Option<CollectionValue>, String> {
+        let mut value = self.data.read().await.get(key).cloned();
+        while let Some(CollectionValue::Visitor(visitor)) = value {
+            value = Some(visitor.get(key).await?);
+        }
+        Ok(value)
+    }
+
     pub fn is_during_traversal(&self) -> bool {
         self.transverse_counter.load(Ordering::SeqCst) > 0
     }
@@ -340,30 +382,18 @@ impl MapCollectionCursor for MemoryMapCollectionCursor {
 
 #[async_trait::async_trait]
 impl MapCollection for MemoryMapCollection {
+    async fn collect_nested_handles(&self, out: &mut Vec<CollectionValue>) {
+        let data = self.data.read().await;
+        out.extend(data.values().filter(|v| v.is_map() || v.is_list()).cloned());
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let data = self.data.read().await;
         Ok(data.len())
     }
 
     async fn insert_new(&self, key: &str, value: CollectionValue) -> Result<bool, String> {
-        if self.is_during_traversal() {
-            let msg = format!("Cannot insert new key '{}' during traversal", key);
-            warn!("{}", msg);
-            return Err(msg);
-        }
-
-        let mut data = self.data.write().await;
-        match data.entry(key.to_string()) {
-            indexmap::map::Entry::Occupied(_) => {
-                let msg = format!("Key '{}' already exists in the collection", key);
-                warn!("{}", msg);
-                Ok(false)
-            }
-            indexmap::map::Entry::Vacant(entry) => {
-                entry.insert(value);
-                Ok(true)
-            }
-        }
+        self.insert_new_value(key, value).await
     }
 
     async fn insert(
@@ -402,35 +432,7 @@ impl MapCollection for MemoryMapCollection {
     }
 
     async fn get(&self, key: &str) -> Result<Option<CollectionValue>, String> {
-        let mut visitor;
-        {
-            let data = self.data.read().await;
-            if let Some(value) = data.get(key) {
-                if let CollectionValue::Visitor(v) = value {
-                    visitor = Some(v.clone());
-                } else {
-                    return Ok(Some(value.clone()));
-                }
-            } else {
-                return Ok(None);
-            }
-        }
-
-        loop {
-            let current = visitor.unwrap();
-            let ret = current.get(key).await?;
-
-            match ret {
-                CollectionValue::Visitor(v) => {
-                    // If the value is a visitor, we need to call get again
-                    visitor = Some(v);
-                }
-                _ => {
-                    // If it's not a visitor, we can return the value
-                    return Ok(Some(ret));
-                }
-            }
-        }
+        self.get_value(key).await
     }
 
     async fn contains_key(&self, key: &str) -> Result<bool, String> {

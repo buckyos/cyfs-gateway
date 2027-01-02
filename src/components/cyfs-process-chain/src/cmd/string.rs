@@ -1,6 +1,7 @@
-use super::template::TemplateMatcher;
+use super::helper::PreparedString;
+use super::template::{TemplateArg, TemplateMatcher};
 use super::types::*;
-use crate::block::{CommandArg, CommandArgEvaluator, CommandArgs};
+use crate::block::{CommandArg, CommandArgs};
 use crate::chain::{Context, ParserContext};
 use crate::collection::{CollectionValue, MemoryListCollection, NumberValue};
 use clap::{Arg, ArgAction, Command};
@@ -366,7 +367,7 @@ impl RewriteRegexCommand {
 impl CommandExecutor for RewriteRegexCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         let key_value = self.key.evaluate_string(context).await?;
-        let template = self.template.evaluate_string(context).await?;
+        let template = self.template.evaluate_str(context).await?;
 
         if let Some(captures) = self.regex.captures(&key_value) {
             // Replace template variables like $1, $2, etc. with captured groups
@@ -655,12 +656,10 @@ fn parse_template_rewrite_command(
 }
 
 pub struct TemplateRewriteCommand {
-    command_name: String,
+    matcher: TemplateMatcher,
     key: CommandArg,
-    pattern: CommandArg,
-    template: CommandArg,
-    separator: char,
-    ignore_case: bool,
+    pattern: TemplateArg,
+    template: TemplateArg,
 }
 
 impl TemplateRewriteCommand {
@@ -672,13 +671,12 @@ impl TemplateRewriteCommand {
         separator: char,
         ignore_case: bool,
     ) -> Self {
+        let matcher = TemplateMatcher::new(command_name, separator, ignore_case);
         Self {
-            command_name,
+            pattern: matcher.prepare_pattern(pattern),
+            template: matcher.prepare_replacement(template),
             key,
-            pattern,
-            template,
-            separator,
-            ignore_case,
+            matcher,
         }
     }
 }
@@ -687,11 +685,10 @@ impl TemplateRewriteCommand {
 impl CommandExecutor for TemplateRewriteCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         let key_value = self.key.evaluate_string(context).await?;
-        let pattern = self.pattern.evaluate_string(context).await?;
-        let template = self.template.evaluate_string(context).await?;
-        let matcher = TemplateMatcher::new(&self.command_name, self.separator, self.ignore_case);
+        let pattern = self.pattern.evaluate(context).await?;
+        let template = self.template.evaluate(context).await?;
 
-        if let Some(rewritten) = matcher.rewrite(&key_value, &pattern, &template)? {
+        if let Some(rewritten) = self.matcher.rewrite(&key_value, &pattern, &template)? {
             context
                 .env()
                 .set(
@@ -703,7 +700,7 @@ impl CommandExecutor for TemplateRewriteCommand {
             info!(
                 "Rewritten value for {} via {}: {} -> {}",
                 self.key.as_str(),
-                self.command_name,
+                self.matcher.command_name(),
                 key_value,
                 rewritten
             );
@@ -712,7 +709,9 @@ impl CommandExecutor for TemplateRewriteCommand {
         } else {
             info!(
                 "{} pattern '{}' did not match '{}'",
-                self.command_name, pattern, key_value
+                self.matcher.command_name(),
+                pattern.text,
+                key_value
             );
             Ok(CommandResult::error())
         }
@@ -835,7 +834,7 @@ impl CommandParser for StringReplaceCommandParser {
 pub struct StringReplaceCommand {
     ignore_case: bool,
     key: CommandArg,
-    match_text: CommandArg,
+    match_text: PreparedString<Regex>,
     new_text: CommandArg,
 }
 
@@ -849,19 +848,18 @@ impl StringReplaceCommand {
         Self {
             ignore_case,
             key,
-            match_text,
+            match_text: if ignore_case {
+                PreparedString::new(match_text, Self::compile_literal)
+            } else {
+                PreparedString::Runtime(match_text)
+            },
             new_text,
         }
     }
 
-    fn replace_case_insensitive(text: &str, match_text: &str, new_text: &str) -> String {
-        let pattern = format!(r"(?i){}", regex::escape(match_text));
-        let re = Regex::new(&pattern).unwrap();
-        re.replace_all(text, new_text).into_owned()
-    }
-
-    fn replace_case_sensitive(text: &str, match_text: &str, new_text: &str) -> String {
-        text.replace(match_text, new_text)
+    fn compile_literal(text: &str) -> Result<Regex, String> {
+        Regex::new(&format!(r"(?i){}", regex::escape(text)))
+            .map_err(|err| format!("Failed to compile replace pattern: {}", err))
     }
 }
 
@@ -870,22 +868,24 @@ impl CommandExecutor for StringReplaceCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         // Evaluate the key, match_text, and new_text arguments
         let key_value = self.key.evaluate_string(context).await?;
-        let match_text = self.match_text.evaluate_string(context).await?;
-        let new_text = self.new_text.evaluate_string(context).await?;
+        let needle = self.match_text.evaluate(context).await?;
+        let new_text = self.new_text.evaluate_str(context).await?;
+        let match_text = needle.text.as_ref();
 
         let rewritten = if self.ignore_case {
+            // Keep the original Unicode lowercase test. Regex case folding
+            // alone does not always give the same success status.
             if key_value
                 .to_lowercase()
                 .contains(&match_text.to_lowercase())
             {
-                let rewritten = Self::replace_case_insensitive(&key_value, &match_text, &new_text);
-                Some(rewritten)
+                let re = needle.parse_or_borrow(Self::compile_literal)?;
+                Some(re.replace_all(&key_value, new_text.as_ref()).into_owned())
             } else {
                 None
             }
-        } else if key_value.contains(&match_text) {
-            let rewritten = Self::replace_case_sensitive(&key_value, &match_text, &new_text);
-            Some(rewritten)
+        } else if key_value.contains(match_text) {
+            Some(key_value.replace(match_text, &new_text))
         } else {
             None
         };
@@ -995,41 +995,61 @@ impl CommandParser for StringAppendCommandParser {
 }
 
 pub struct StringAppendCommand {
+    prefix: String,
+    literal_bytes: usize,
     params: Vec<CommandArg>,
 }
 
 impl StringAppendCommand {
     pub fn new(params: Vec<CommandArg>) -> Self {
-        Self { params }
+        // Defer allocating the output until we know the first dynamic length.
+        // A fully literal append only needs a copy of the prepared prefix.
+        let mut prefix = String::new();
+        let mut params = params.into_iter().peekable();
+        while let Some(text) = params.peek().and_then(CommandArg::literal_text) {
+            prefix.push_str(text);
+            params.next();
+        }
+        let params: Vec<_> = params.collect();
+        let literal_bytes = prefix.len()
+            + params
+                .iter()
+                .filter_map(CommandArg::literal_text)
+                .map(str::len)
+                .sum::<usize>();
+        Self {
+            prefix,
+            literal_bytes,
+            params,
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl CommandExecutor for StringAppendCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
-        /*
-        if let Some(var) = &self.var {
-            // If a variable is specified, set it in the environment
-            context
-                .env()
-                .set(var, CollectionValue::String(self.result.clone()), None)
-                .await?;
-            info!("Set variable {} to {}", var, self.result);
+        let Some((first, rest)) = self.params.split_first() else {
+            return Ok(CommandResult::success_with_string(self.prefix.clone()));
+        };
+        let mut result = {
+            let value = first.evaluate(context).await?;
+            let text = value.treat_as_str();
+            let mut result = String::with_capacity(self.literal_bytes + text.len());
+            result.push_str(&self.prefix);
+            result.push_str(text);
+            result
+        };
+        for arg in rest {
+            if let Some(text) = arg.literal_text() {
+                result.push_str(text);
+            } else {
+                // append deliberately uses treat_as_str, including for typed
+                // values. Preserve its placeholders and evaluation order.
+                let value = arg.evaluate(context).await?;
+                result.push_str(value.treat_as_str());
+            }
         }
-        */
-
-        let args = CommandArgEvaluator::evaluate_list(&self.params, context).await?;
-
-        // TODO: for none string args, we should convert them to string or return an error? now we just treat them as strings
-        // Concatenate all arguments into a single string
-        let result = args
-            .iter()
-            .map(|arg| arg.treat_as_str())
-            .collect::<Vec<&str>>()
-            .join("");
-
-        // Return the result as a command result
-        Ok(super::CommandResult::success_with_string(&result))
+        Ok(CommandResult::success_with_string(result))
     }
 }
 
@@ -1172,8 +1192,8 @@ impl StringSliceCommand {
 impl CommandExecutor for StringSliceCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         // Evaluate the string and range arguments
-        let string_value = self.string.evaluate_string(context).await?;
-        let range_value = self.range.evaluate_string(context).await?;
+        let string_value = self.string.evaluate_str(context).await?;
+        let range_value = self.range.evaluate_str(context).await?;
 
         // Parse the range
         let (start, end) = StringSliceCommandParser::parse_range(&range_value)?;
@@ -1387,8 +1407,8 @@ impl StringSplitCommand {
 #[async_trait::async_trait]
 impl CommandExecutor for StringSplitCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
-        let value = self.value.evaluate_string(context).await?;
-        let delimiter = self.delimiter.evaluate_string(context).await?;
+        let value = self.value.evaluate_str(context).await?;
+        let delimiter = self.delimiter.evaluate_str(context).await?;
         let segments = Self::split_segments(&value, &delimiter, self.skip_empty)?;
 
         if let Some(name) = &self.capture {
@@ -1495,7 +1515,7 @@ impl StringLengthCommand {
 impl CommandExecutor for StringLengthCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         // Evaluate the string argument
-        let string_value = self.string.evaluate_string(context).await?;
+        let string_value = self.string.evaluate_str(context).await?;
 
         // Calculate the length
         let length = string_value.len();
@@ -1629,15 +1649,15 @@ impl StringStartsWithCommand {
 impl CommandExecutor for StringStartsWithCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         // Evaluate the string and prefix arguments
-        let string_value = self.string.evaluate_string(context).await?;
-        let prefix = self.prefix.evaluate_string(context).await?;
+        let string_value = self.string.evaluate_str(context).await?;
+        let prefix = self.prefix.evaluate_str(context).await?;
 
         let starts_with = if self.ignore_case {
             string_value
                 .to_lowercase()
                 .starts_with(&prefix.to_lowercase())
         } else {
-            string_value.starts_with(&prefix)
+            string_value.starts_with(prefix.as_ref())
         };
 
         // This command is frequently used in routing rules; logging every false
@@ -1798,13 +1818,13 @@ impl StringStripPrefixCommand {
 #[async_trait::async_trait]
 impl CommandExecutor for StringStripPrefixCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
-        let value = self.value.evaluate_string(context).await?;
-        let prefix = self.prefix.evaluate_string(context).await?;
+        let value = self.value.evaluate_str(context).await?;
+        let prefix = self.prefix.evaluate_str(context).await?;
 
         let tail = if self.ignore_case {
             StringStripPrefixCommandParser::strip_prefix_ignore_case(&value, &prefix)
         } else {
-            value.strip_prefix(prefix.as_str())
+            value.strip_prefix(prefix.as_ref())
         };
 
         if let Some(tail) = tail {
@@ -1956,13 +1976,13 @@ impl StringStripSuffixCommand {
 #[async_trait::async_trait]
 impl CommandExecutor for StringStripSuffixCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
-        let value = self.value.evaluate_string(context).await?;
-        let suffix = self.suffix.evaluate_string(context).await?;
+        let value = self.value.evaluate_str(context).await?;
+        let suffix = self.suffix.evaluate_str(context).await?;
 
         let head = if self.ignore_case {
             StringStripSuffixCommandParser::strip_suffix_ignore_case(&value, &suffix)
         } else {
-            value.strip_suffix(suffix.as_str())
+            value.strip_suffix(suffix.as_ref())
         };
 
         if let Some(head) = head {
@@ -2101,15 +2121,15 @@ impl StringEndsWithCommand {
 impl CommandExecutor for StringEndsWithCommand {
     async fn exec(&self, context: &Context) -> Result<super::CommandResult, String> {
         // Evaluate the string and suffix arguments
-        let string_value = self.string.evaluate_string(context).await?;
-        let suffix = self.suffix.evaluate_string(context).await?;
+        let string_value = self.string.evaluate_str(context).await?;
+        let suffix = self.suffix.evaluate_str(context).await?;
 
         let ends_with = if self.ignore_case {
             string_value
                 .to_lowercase()
                 .ends_with(&suffix.to_lowercase())
         } else {
-            string_value.ends_with(&suffix)
+            string_value.ends_with(suffix.as_ref())
         };
 
         if ends_with {

@@ -1,3 +1,4 @@
+use super::helper::{EvaluatedString, PreparedString};
 use super::types::*;
 use crate::ProcessChainExecutor;
 use crate::block::{CommandArg, CommandArgs};
@@ -6,6 +7,7 @@ use crate::chain::{
 };
 use crate::{CollectionValue, EnvLevel, MapCollection, MapCollectionRef, MemoryMapCollection};
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -108,6 +110,7 @@ pub(crate) fn normalize_exec_result(
     Ok(ret)
 }
 
+#[derive(Clone)]
 pub(crate) struct ExecTarget {
     lib: Option<String>,
     chain: Option<String>,
@@ -125,6 +128,26 @@ impl ExecTarget {
 
     pub fn block(&self) -> &str {
         self.block.as_deref().unwrap()
+    }
+
+    // Only split the identifier here. Library, chain and block lookup depends
+    // on the invocation context and must still run on every call.
+    fn prepare(scope: ExecScope, target: CommandArg) -> PreparedString<Self> {
+        PreparedString::new(target, |id| Self::parse(scope, id))
+    }
+
+    fn resolve<'a>(
+        command: &str,
+        scope: ExecScope,
+        id: &'a EvaluatedString<'_, Self>,
+    ) -> Result<Cow<'a, Self>, String> {
+        id.parse_or_borrow(|text| Self::parse(scope, text))
+            .map_err(|e| {
+                error!("{}", e);
+                let msg = format!("Failed to parse {} target '{}': {}", command, id.text, e);
+                error!("{}", msg);
+                msg
+            })
     }
 
     pub(crate) fn parse(scope: ExecScope, target: &str) -> Result<Self, String> {
@@ -154,7 +177,6 @@ impl ExecTarget {
                         "Invalid block ID format '{}' expected 'lib:chain:block', 'chain:block' or 'block'",
                         target
                     );
-                    error!("{}", msg);
                     Err(msg)
                 }
             }
@@ -176,7 +198,6 @@ impl ExecTarget {
                         "Invalid chain ID format '{}' expected 'lib:chain' or 'chain'",
                         target
                     );
-                    error!("{}", msg);
                     Err(msg)
                 }
             }
@@ -189,7 +210,6 @@ impl ExecTarget {
                     })
                 } else {
                     let msg = format!("Invalid lib ID format '{}', expected 'lib'", target);
-                    error!("{}", msg);
                     Err(msg)
                 }
             }
@@ -327,18 +347,21 @@ impl CommandParser for ExecCommandParser {
 // exec command executer
 struct ExecCommandExecutor {
     scope: ExecScope,
-    target: CommandArg,
+    target: PreparedString<ExecTarget>,
 }
 
 impl ExecCommandExecutor {
     pub fn new(scope: ExecScope, target: CommandArg) -> Self {
-        Self { scope, target }
+        Self {
+            scope,
+            target: ExecTarget::prepare(scope, target),
+        }
     }
 
     async fn execute_block(
         context: &Context,
         target_id: &str,
-        target: ExecTarget,
+        target: &ExecTarget,
     ) -> Result<CommandResult, String> {
         let ret = context.search_block(
             target.lib.as_deref(),
@@ -392,7 +415,7 @@ impl ExecCommandExecutor {
     async fn execute_chain(
         context: &Context,
         target_id: &str,
-        target: ExecTarget,
+        target: &ExecTarget,
     ) -> Result<CommandResult, String> {
         let ret = context.search_chain(target.lib.as_deref(), target.chain())?;
 
@@ -422,7 +445,7 @@ impl ExecCommandExecutor {
     async fn execute_lib(
         context: &Context,
         target_id: &str,
-        target: ExecTarget,
+        target: &ExecTarget,
     ) -> Result<CommandResult, String> {
         let ret = context.search_lib(target.lib())?;
         if ret.is_none() {
@@ -443,21 +466,17 @@ impl ExecCommandExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for ExecCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let target_id = self.target.evaluate_string(context).await?;
-
-        let target = ExecTarget::parse(self.scope, &target_id).map_err(|e| {
-            let msg = format!("Failed to parse exec target '{}': {}", target_id, e);
-            error!("{}", msg);
-            msg
-        })?;
+        let id = self.target.evaluate(context).await?;
+        let target = ExecTarget::resolve("exec", self.scope, &id)?;
+        let target_id = id.text.as_ref();
 
         let cmd_ret = match self.scope {
-            ExecScope::Block => Self::execute_block(context, &target_id, target).await,
-            ExecScope::Chain => Self::execute_chain(context, &target_id, target).await,
-            ExecScope::Lib => Self::execute_lib(context, &target_id, target).await,
+            ExecScope::Block => Self::execute_block(context, target_id, &target).await,
+            ExecScope::Chain => Self::execute_chain(context, target_id, &target).await,
+            ExecScope::Lib => Self::execute_lib(context, target_id, &target).await,
         }?;
 
-        normalize_exec_result("exec", &target_id, cmd_ret)
+        normalize_exec_result("exec", target_id, cmd_ret)
     }
 }
 
@@ -682,7 +701,7 @@ impl CommandParser for InvokeCommandParser {
 
 pub(crate) struct InvokeCommandExecutor {
     scope: ExecScope,
-    target: CommandArg,
+    target: PreparedString<ExecTarget>,
     args: Vec<InvokeArgSpec>,
 }
 
@@ -690,7 +709,7 @@ impl InvokeCommandExecutor {
     pub(crate) fn new(scope: ExecScope, target: CommandArg, args: Vec<InvokeArgSpec>) -> Self {
         Self {
             scope,
-            target,
+            target: ExecTarget::prepare(scope, target),
             args,
         }
     }
@@ -716,7 +735,7 @@ impl InvokeCommandExecutor {
     async fn execute_block(
         context: &Context,
         target_id: &str,
-        target: ExecTarget,
+        target: &ExecTarget,
         args: MapCollectionRef,
     ) -> Result<CommandResult, String> {
         let ret = context.search_block(
@@ -770,7 +789,7 @@ impl InvokeCommandExecutor {
     async fn execute_chain(
         context: &Context,
         target_id: &str,
-        target: ExecTarget,
+        target: &ExecTarget,
         args: MapCollectionRef,
     ) -> Result<CommandResult, String> {
         let ret = context.search_chain(target.lib.as_deref(), target.chain())?;
@@ -802,7 +821,7 @@ impl InvokeCommandExecutor {
     async fn execute_lib(
         context: &Context,
         target_id: &str,
-        target: ExecTarget,
+        target: &ExecTarget,
         args: MapCollectionRef,
     ) -> Result<CommandResult, String> {
         let ret = context.search_lib(target.lib())?;
@@ -826,20 +845,17 @@ impl InvokeCommandExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for InvokeCommandExecutor {
     async fn exec(&self, context: &Context) -> Result<CommandResult, String> {
-        let target_id = self.target.evaluate_string(context).await?;
-        let target = ExecTarget::parse(self.scope, &target_id).map_err(|e| {
-            let msg = format!("Failed to parse invoke target '{}': {}", target_id, e);
-            error!("{}", msg);
-            msg
-        })?;
+        let id = self.target.evaluate(context).await?;
+        let target = ExecTarget::resolve("invoke", self.scope, &id)?;
+        let target_id = id.text.as_ref();
 
         let args_map = self.build_args_map(context).await?;
         let cmd_ret = match self.scope {
-            ExecScope::Block => Self::execute_block(context, &target_id, target, args_map).await,
-            ExecScope::Chain => Self::execute_chain(context, &target_id, target, args_map).await,
-            ExecScope::Lib => Self::execute_lib(context, &target_id, target, args_map).await,
+            ExecScope::Block => Self::execute_block(context, target_id, &target, args_map).await,
+            ExecScope::Chain => Self::execute_chain(context, target_id, &target, args_map).await,
+            ExecScope::Lib => Self::execute_lib(context, target_id, &target, args_map).await,
         }?;
 
-        normalize_exec_result("invoke", &target_id, cmd_ret)
+        normalize_exec_result("invoke", target_id, cmd_ret)
     }
 }

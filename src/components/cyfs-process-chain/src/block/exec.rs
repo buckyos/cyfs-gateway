@@ -3,7 +3,7 @@ use super::types::{
     Line, MatchResultBranch, MatchResultControlBranch, MatchResultStatement, Operator, Statement,
 };
 use crate::chain::{Context, EnvLevel, ProcessChainError, ProcessChainErrorCode};
-use crate::cmd::{CommandControl, CommandResult};
+use crate::cmd::{CommandControl, CommandExecution, CommandResult};
 use crate::collection::{
     CollectionValue, ListCollectionTraverseCallBack, MapCollectionTraverseCallBack,
     MemorySetCollection, MultiMapCollectionKeyTraverseCallBack,
@@ -210,6 +210,16 @@ impl BlockExecuter {
         block: &Block,
         context: &Context,
     ) -> Result<CommandResult, String> {
+        Self::run_block(&self.block_id, block, context).await
+    }
+
+    // Linked callers already have a block ID. Borrow it for logging instead
+    // of cloning it to construct a short-lived executor for every block.
+    pub(crate) async fn run_block(
+        block_id: &str,
+        block: &Block,
+        context: &Context,
+    ) -> Result<CommandResult, String> {
         log!(
             context.env().get_log_level(),
             "Executing block: {} lines {}",
@@ -217,15 +227,14 @@ impl BlockExecuter {
             block.lines.len()
         );
 
-        let mut current_line = 0;
-        let mut result = CommandResult::success();
-        while current_line < block.lines.len() {
-            let line = &block.lines[current_line];
+        // Only a control result or the last result escapes a sequence. Avoid
+        // carrying the previous command's value across the next await.
+        for (current_line, line) in block.lines.iter().enumerate() {
             let line_no = current_line + 1;
             log!(
                 context.env().get_log_level(),
                 "Executing line {}:{}: {:?}",
-                self.block_id,
+                block_id,
                 current_line,
                 line
             );
@@ -261,15 +270,15 @@ impl BlockExecuter {
                 return Ok(line_result);
             }
 
-            result = line_result;
-            // Continue to the next line
-
-            current_line += 1;
+            if line_no == block.lines.len() {
+                return Ok(line_result);
+            }
         }
 
-        Ok(result)
+        Ok(CommandResult::success())
     }
 
+    #[cold]
     fn wrap_runtime_error(
         context: &Context,
         code: ProcessChainErrorCode,
@@ -291,24 +300,20 @@ impl BlockExecuter {
     }
 
     // Execute a single line with multiple statements
-    #[async_recursion::async_recursion]
     async fn execute_line(
         line: &Line,
         line_no: usize,
         context: &Context,
     ) -> Result<CommandResult, String> {
-        // We execute each statement in the line sequentially, and got the result of the last statement
-        let mut result = CommandResult::success();
-        for statement in line.statements.iter() {
-            result =
+        for (index, statement) in line.statements.iter().enumerate() {
+            let result =
                 Self::execute_statement(statement, line_no, line.source.as_str(), context).await?;
-            if result.is_control() {
-                // If the result is an action (exit/goto/return), we return it immediately
+            if result.is_control() || index + 1 == line.statements.len() {
                 return Ok(result);
             }
         }
 
-        Ok(result)
+        Ok(CommandResult::success())
     }
 
     // Execute a single statement
@@ -318,22 +323,42 @@ impl BlockExecuter {
         source: &str,
         context: &Context,
     ) -> Result<CommandResult, String> {
+        // Only structured statements can recurse into another line. Boxing
+        // those branches also keeps their large state out of simple lines.
         if let Some(if_statement) = statement.if_statement.as_ref() {
-            return Self::execute_if_statement(if_statement, line_no, source, context).await;
+            return Box::pin(Self::execute_if_statement(
+                if_statement,
+                line_no,
+                source,
+                context,
+            ))
+            .await;
         }
         if let Some(case_statement) = statement.case_statement.as_ref() {
-            return Self::execute_case_statement(case_statement, line_no, source, context).await;
+            return Box::pin(Self::execute_case_statement(
+                case_statement,
+                line_no,
+                source,
+                context,
+            ))
+            .await;
         }
         if let Some(for_statement) = statement.for_statement.as_ref() {
-            return Self::execute_for_statement(for_statement, line_no, source, context).await;
+            return Box::pin(Self::execute_for_statement(
+                for_statement,
+                line_no,
+                source,
+                context,
+            ))
+            .await;
         }
         if let Some(match_result_statement) = statement.match_result_statement.as_ref() {
-            return Self::execute_match_result_statement(
+            return Box::pin(Self::execute_match_result_statement(
                 match_result_statement,
                 line_no,
                 source,
                 context,
-            )
+            ))
             .await;
         }
 
@@ -349,7 +374,6 @@ impl BlockExecuter {
     }
 
     // Execute a single expression
-    #[async_recursion::async_recursion]
     pub(crate) async fn execute_expression(
         expr: &Expression,
         context: &Context,
@@ -357,33 +381,52 @@ impl BlockExecuter {
         Self::execute_expression_with_location(expr, context, None, None).await
     }
 
-    #[async_recursion::async_recursion]
     async fn execute_expression_with_location(
         expr: &Expression,
         context: &Context,
         line_no: Option<usize>,
-        source: Option<String>,
+        source: Option<&str>,
     ) -> Result<CommandResult, String> {
         match expr {
             Expression::Command(cmd) => {
-                let result = Self::execute_command(cmd, context, line_no, source.clone())
-                    .await
-                    .map_err(|e| {
-                        Self::wrap_runtime_error(
-                            context,
-                            ProcessChainErrorCode::RuntimeCommandExecute,
-                            "Failed to execute command expression",
-                            line_no,
-                            source.as_deref(),
-                            Some(&format!("{:?}", cmd.command)),
-                            e,
-                        )
-                    })?;
-                Ok(result)
+                trace!("Executing command: {:?}", cmd);
+                let exec = cmd.executor.as_ref().ok_or_else(|| {
+                    let msg = format!("Command not linked: {:?}", cmd);
+                    error!("{}", msg);
+                    Self::command_error(
+                        cmd,
+                        context,
+                        line_no,
+                        source,
+                        ProcessChainErrorCode::RuntimeCommandNotLinked,
+                        "Command not linked",
+                        msg,
+                    )
+                })?;
+
+                let result = match exec.dispatch(context) {
+                    CommandExecution::Ready(result) => result,
+                    CommandExecution::Async(future) => future.await,
+                };
+                let ret = result.map_err(|e| {
+                    Self::command_error(
+                        cmd,
+                        context,
+                        line_no,
+                        source,
+                        ProcessChainErrorCode::RuntimeCommandExecute,
+                        "Command execution failed",
+                        e,
+                    )
+                })?;
+                trace!("Command executed: {:?}, result: {:?}", cmd, ret);
+                Ok(ret)
             }
             Expression::Group(exprs) => {
-                Self::execute_expression_chain(exprs, context, line_no, source.as_deref(), true, "")
-                    .await
+                Box::pin(Self::execute_expression_chain(
+                    exprs, context, line_no, source, true, "",
+                ))
+                .await
             }
         }
     }
@@ -396,30 +439,23 @@ impl BlockExecuter {
         allow_control: bool,
         control_error_message: &str,
     ) -> Result<CommandResult, String> {
-        let mut result = CommandResult::success();
-
-        for (prefix_op, expr, post_op) in expressions {
+        for (index, (prefix_op, expr, post_op)) in expressions.iter().enumerate() {
             debug!("Executing expression: {:?}", expr);
-            result = Self::execute_expression_with_location(
-                expr,
-                context,
-                line_no,
-                source.map(|s| s.to_string()),
-            )
-            .await
-            .map_err(|e| {
-                Self::wrap_runtime_error(
-                    context,
-                    ProcessChainErrorCode::RuntimeExpressionExecute,
-                    "Failed to execute expression",
-                    line_no,
-                    source,
-                    None,
-                    e,
-                )
-            })?;
+            let result = Self::execute_expression_with_location(expr, context, line_no, source)
+                .await
+                .map_err(|e| {
+                    Self::wrap_runtime_error(
+                        context,
+                        ProcessChainErrorCode::RuntimeExpressionExecute,
+                        "Failed to execute expression",
+                        line_no,
+                        source,
+                        None,
+                        e,
+                    )
+                })?;
 
-            result = match prefix_op {
+            let result = match prefix_op {
                 Some(Operator::Not) => result.try_not().map_err(|e| {
                     Self::wrap_runtime_error(
                         context,
@@ -458,11 +494,12 @@ impl BlockExecuter {
             match *post_op {
                 Some(Operator::And) if !result.is_success() => return Ok(result),
                 Some(Operator::Or) if result.is_success() => return Ok(result),
+                _ if index + 1 == expressions.len() => return Ok(result),
                 _ => continue,
             }
         }
 
-        Ok(result)
+        Ok(CommandResult::success())
     }
 
     async fn execute_nested_lines(
@@ -723,7 +760,7 @@ impl BlockExecuter {
             match_result_statement.command.as_ref(),
             context,
             Some(line_no),
-            Some(source.to_string()),
+            Some(source),
         )
         .await?;
 
@@ -997,41 +1034,36 @@ impl BlockExecuter {
         }
     }
 
-    async fn execute_command(
+    // Preserve both diagnostic layers without an extra async frame on every
+    // command. Formatting walks nested commands, so only do it on failure.
+    #[cold]
+    fn command_error(
         cmd: &CommandItem,
         context: &Context,
         line_no: Option<usize>,
-        source: Option<String>,
-    ) -> Result<CommandResult, String> {
-        trace!("Executing command: {:?}", cmd);
-        let command_text = format!("{:?}", cmd.command);
-        let exec = cmd.executor.as_ref().ok_or_else(|| {
-            let msg = format!("Command not linked: {:?}", cmd);
-            error!("{}", msg);
-            Self::wrap_runtime_error(
-                context,
-                ProcessChainErrorCode::RuntimeCommandNotLinked,
-                "Command not linked",
-                line_no,
-                source.as_deref(),
-                Some(&command_text),
-                msg,
-            )
-        })?;
-
-        let ret = exec.exec(context).await.map_err(|e| {
-            Self::wrap_runtime_error(
-                context,
-                ProcessChainErrorCode::RuntimeCommandExecute,
-                "Command execution failed",
-                line_no,
-                source.as_deref(),
-                Some(&command_text),
-                e,
-            )
-        })?;
-        trace!("Command executed: {:?}, result: {:?}", cmd, ret);
-
-        Ok(ret)
+        source: Option<&str>,
+        code: ProcessChainErrorCode,
+        message: &str,
+        cause: String,
+    ) -> String {
+        let command = format!("{:?}", cmd.command);
+        let cause = Self::wrap_runtime_error(
+            context,
+            code,
+            message,
+            line_no,
+            source,
+            Some(&command),
+            cause,
+        );
+        Self::wrap_runtime_error(
+            context,
+            ProcessChainErrorCode::RuntimeCommandExecute,
+            "Failed to execute command expression",
+            line_no,
+            source,
+            Some(&command),
+            cause,
+        )
     }
 }

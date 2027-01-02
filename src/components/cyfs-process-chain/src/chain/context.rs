@@ -16,14 +16,27 @@ pub struct SearchResult {
     pub same_chain: bool, // Whether the found block is in the same chain as the current pointer
 }
 
+// These handles have the same lifetime and never change across requests,
+// chains or blocks. A single Arc keeps both alive without touching the
+// manager's refcount or the three stream refcounts on each fork.
+pub(crate) struct ContextResources {
+    pub(crate) manager: ProcessChainLinkedManagerRef,
+    pub(crate) pipe: CommandPipe,
+}
+
+impl ContextResources {
+    pub(crate) fn shared(manager: ProcessChainLinkedManagerRef, pipe: CommandPipe) -> Arc<Self> {
+        Arc::new(Self { manager, pipe })
+    }
+}
+
 // The context in which the block are executed
 #[derive(Clone)]
 pub struct Context {
     current_pointer: ExecPointer, // The current execution pointer
-    process_chain_manager: ProcessChainLinkedManagerRef,
+    pub(super) resources: Arc<ContextResources>,
     env: EnvManager,
     goto_counter: GotoCounterRef, // Counter for goto command executions
-    pipe: CommandPipe,            // Pipe for command execution
 }
 
 impl Context {
@@ -33,15 +46,26 @@ impl Context {
         goto_counter: GotoCounterRef,
         pipe: CommandPipe,
     ) -> Self {
+        Self::with_resources(
+            ContextResources::shared(process_chain_manager, pipe),
+            global_env,
+            goto_counter,
+        )
+    }
+
+    pub(super) fn with_resources(
+        resources: Arc<ContextResources>,
+        global_env: EnvRef,
+        goto_counter: GotoCounterRef,
+    ) -> Self {
         let chain_env = Arc::new(Env::new(EnvLevel::Chain, Some(global_env.clone())));
         let env_manager = EnvManager::new(global_env, chain_env);
 
         Self {
             current_pointer: ExecPointer::new(), // Initialize with a new execution pointer
-            process_chain_manager,
+            resources,
             env: env_manager,
             goto_counter,
-            pipe,
         }
     }
 
@@ -50,7 +74,7 @@ impl Context {
     }
 
     pub fn process_chain_manager(&self) -> &ProcessChainLinkedManagerRef {
-        &self.process_chain_manager
+        &self.resources.manager
     }
 
     pub fn search_lib(&self, lib_id: &str) -> Result<Option<SearchResult>, String> {
@@ -68,7 +92,7 @@ impl Context {
         }
 
         // Otherwise, check the process chain manager for the lib
-        let ret = self.process_chain_manager.get_lib(lib_id);
+        let ret = self.process_chain_manager().get_lib(lib_id);
         match ret {
             Some(lib) => {
                 let ret = SearchResult {
@@ -126,7 +150,7 @@ impl Context {
             }
         }
 
-        let ret = self.process_chain_manager.get_chain(lib_id, chain_id)?;
+        let ret = self.process_chain_manager().get_chain(lib_id, chain_id)?;
         match ret {
             Some((lib, chain)) => Ok(Some(SearchResult {
                 lib: Some(lib),
@@ -231,7 +255,7 @@ impl Context {
 
         // Get the block from the process chain manager
         let ret = self
-            .process_chain_manager
+            .process_chain_manager()
             .get_block(lib_id, chain_id, block_id)?;
         match ret {
             Some((lib, chain)) => Ok(Some(SearchResult {
@@ -273,7 +297,7 @@ impl Context {
     }
 
     pub fn pipe(&self) -> &CommandPipe {
-        &self.pipe
+        &self.resources.pipe
     }
 
     pub fn fork_block(&self) -> Self {
@@ -284,10 +308,9 @@ impl Context {
         env.set_policy(self.env.policy());
         Self {
             current_pointer: self.current_pointer.clone(),
-            process_chain_manager: self.process_chain_manager.clone(),
+            resources: self.resources.clone(),
             env,
             goto_counter: self.goto_counter.clone(), // Use the same goto counter for the block context
-            pipe: self.pipe.clone(),
         }
     }
 
@@ -299,10 +322,9 @@ impl Context {
 
         Self {
             current_pointer: self.current_pointer.clone(),
-            process_chain_manager: self.process_chain_manager.clone(),
+            resources: self.resources.clone(),
             env,
             goto_counter: self.goto_counter.clone(), // Use the same goto counter for the chain context
-            pipe: self.pipe.clone(),
         }
     }
 }
@@ -347,6 +369,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_and_nested_forks_share_custom_io_after_parent_drop() -> Result<(), String> {
+        use crate::chain::ProcessChainLibExecutor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ctx = build_context().await?;
+        let manager = ctx.process_chain_manager().clone();
+        let (input, mut writer) = tokio::io::duplex(16);
+        let (output, mut reader) = tokio::io::duplex(16);
+        let (errors, mut error_reader) = tokio::io::duplex(16);
+        let pipe = CommandPipe::new(Box::new(input), Box::new(output), Box::new(errors));
+        let template =
+            ProcessChainLibExecutor::new(manager.get_lib("test_lib").unwrap(), manager, None, pipe);
+        let request = template.fork();
+        let block = request.context().fork_chain().fork_block();
+        let other = template.fork();
+        for ctx in [request.context(), &block, other.context()] {
+            assert!(Arc::ptr_eq(&ctx.resources, &template.context().resources));
+            let pipe = ctx.pipe();
+            assert!(Arc::ptr_eq(&pipe.stdin, &template.pipe().stdin));
+            assert!(Arc::ptr_eq(&pipe.stdout, &template.pipe().stdout));
+            assert!(Arc::ptr_eq(&pipe.stderr, &template.pipe().stderr));
+        }
+        drop(template);
+        drop(request);
+        writer.write_all(b"ab").await.unwrap();
+        assert_eq!(
+            block.pipe().stdin.lock().await.read_u8().await.unwrap(),
+            b'a'
+        );
+        assert_eq!(
+            other.pipe().stdin.lock().await.read_u8().await.unwrap(),
+            b'b'
+        );
+        block.pipe().stdout.lock().await.write_u8(1).await.unwrap();
+        other.pipe().stderr.lock().await.write_u8(2).await.unwrap();
+        drop(block);
+        drop(other);
+        assert_eq!(reader.read_u8().await.unwrap(), 1);
+        assert_eq!(error_reader.read_u8().await.unwrap(), 2);
+        assert!(writer.write_u8(3).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn search_without_current_pointer_uses_global_resolution() {
         let context = build_context().await.expect("context should build");
 
@@ -382,5 +448,44 @@ mod tests {
             .search_block(None, None, "entry")
             .expect("block lookup should not fail");
         assert!(block.is_none());
+    }
+
+    #[tokio::test]
+    async fn cloned_managers_share_scope_but_forks_get_fresh_tracking() -> Result<(), String> {
+        use crate::{CollectionValue, MissingVarPolicy};
+
+        let ctx = build_context().await?;
+        let clone = ctx.clone();
+        let value = |s: &str| CollectionValue::String(s.to_owned());
+        ctx.env().set_missing_var_policy(MissingVarPolicy::Strict);
+        ctx.global_env().create("key", value("global")).await?;
+        ctx.chain_env().create("key", value("chain")).await?;
+        clone
+            .env()
+            .create("key", value("block"), EnvLevel::Block)
+            .await?;
+        assert!(Arc::ptr_eq(ctx.env().get_block(), clone.env().get_block()));
+        let block = ctx.fork_block();
+        let chain = ctx.fork_chain();
+        for (context, expected) in [
+            (&ctx, "block"),
+            (&clone, "block"),
+            (&block, "chain"),
+            (&chain, "global"),
+        ] {
+            assert_eq!(
+                context.env().get("key", None).await?.unwrap().as_str(),
+                Some(expected)
+            );
+            assert_eq!(context.env().missing_var_policy(), MissingVarPolicy::Strict);
+        }
+        block
+            .env()
+            .set_missing_var_policy(MissingVarPolicy::Lenient);
+        assert_eq!(ctx.env().missing_var_policy(), MissingVarPolicy::Strict);
+        assert_eq!(ctx.env().var_level_entry("key"), Some(EnvLevel::Block));
+        assert_eq!(block.env().var_level_entry("key"), None);
+        assert_eq!(chain.env().var_level_entry("key"), None);
+        Ok(())
     }
 }

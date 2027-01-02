@@ -109,3 +109,164 @@ async fn test_env() {
         }
     }
 }
+
+// This provider owns "hidden" even when it has no value. A parent lookup
+// must stop there and must propagate provider errors unchanged.
+pub(super) struct ShadowingProvider;
+
+#[async_trait::async_trait]
+impl EnvExternal for ShadowingProvider {
+    async fn contains(&self, key: &str) -> Result<bool, String> {
+        Ok(matches!(key, "hidden" | "broken"))
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<CollectionValue>, String> {
+        match key {
+            "hidden" => Ok(None),
+            _ => Err("provider failed".into()),
+        }
+    }
+
+    async fn set(&self, _: &str, _: CollectionValue) -> Result<Option<CollectionValue>, String> {
+        unreachable!()
+    }
+
+    async fn remove(&self, _: &str) -> Result<Option<CollectionValue>, String> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn empty_scopes_obey_provider_shadowing_and_parent_order() -> Result<(), String> {
+    let parent = Arc::new(Env::new(EnvLevel::Global, None));
+    for key in ["hidden", "broken", "visible"] {
+        assert!(
+            parent
+                .create(key, CollectionValue::String("parent".into()))
+                .await?
+        );
+    }
+    let chain = parent.create_child_env(EnvLevel::Chain);
+    let mut child = chain.clone();
+    for _ in 0..16 {
+        child = child.create_child_env(EnvLevel::Block);
+    }
+    assert!(!child.contains("visible").await?);
+    assert!(child.remove("visible").await?.is_none());
+    child.flush().await?;
+    assert_eq!(
+        child.get("visible").await?.unwrap().as_str(),
+        Some("parent")
+    );
+
+    chain
+        .env_external_manager()
+        .add_external("mask", Arc::new(Box::new(ShadowingProvider)))
+        .await?;
+    assert!(child.get("hidden").await?.is_none());
+    assert_eq!(child.get("broken").await.unwrap_err(), "provider failed");
+    assert!(chain.create("hidden", CollectionValue::Null).await?);
+    assert!(child.get("hidden").await?.unwrap().is_null());
+    assert!(chain.remove("hidden").await?.unwrap().is_null());
+    assert!(child.get("hidden").await?.is_none());
+    chain.env_external_manager().remove_external("mask").await?;
+    assert_eq!(child.get("hidden").await?.unwrap().as_str(), Some("parent"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_writes_share_one_store() {
+    let env = Arc::new(Env::new(EnvLevel::Block, None));
+    let start = Arc::new(tokio::sync::Barrier::new(16));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let env = env.clone();
+        let start = start.clone();
+        tasks.spawn(async move {
+            start.wait().await;
+            let won = env
+                .create("shared", CollectionValue::String(i.to_string()))
+                .await
+                .unwrap();
+            assert!(
+                env.create(&format!("key{i}"), CollectionValue::Null)
+                    .await
+                    .unwrap()
+            );
+            (won, i)
+        });
+    }
+    let mut winners = Vec::new();
+    while let Some(task) = tasks.join_next().await {
+        let (won, i) = task.unwrap();
+        if won {
+            winners.push(i.to_string());
+        }
+        assert!(env.contains(&format!("key{i}")).await.unwrap());
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(
+        env.get("shared").await.unwrap().unwrap().as_str(),
+        Some(winners[0].as_str())
+    );
+}
+
+struct ReentrantVisitor(std::sync::Weak<Env>);
+
+#[async_trait::async_trait]
+impl VariableVisitor for ReentrantVisitor {
+    async fn get(&self, _: &str) -> Result<CollectionValue, String> {
+        let env = self.0.upgrade().unwrap();
+        env.set("touched", CollectionValue::Bool(true)).await?;
+        Ok(CollectionValue::String("resolved".into()))
+    }
+
+    async fn set(
+        &self,
+        _: &str,
+        value: CollectionValue,
+    ) -> Result<Option<CollectionValue>, String> {
+        let env = self.0.upgrade().unwrap();
+        env.set("touched", value).await
+    }
+}
+
+#[tokio::test]
+async fn visitors_can_reenter_the_same_scope_without_holding_a_map_lock() {
+    let env = Arc::new(Env::new(EnvLevel::Block, None));
+    let visitor = ReentrantVisitor(Arc::downgrade(&env));
+    env.create(
+        "alias",
+        CollectionValue::Visitor(Arc::new(Box::new(visitor))),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        assert_eq!(
+            env.get("alias").await.unwrap().unwrap().as_str(),
+            Some("resolved")
+        );
+        assert_eq!(
+            env.set("alias", CollectionValue::Bool(false))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            env.get("touched").await.unwrap().unwrap().as_bool(),
+            Some(false)
+        );
+        assert!(
+            env.remove("alias")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_visitor()
+                .is_some()
+        );
+    })
+    .await
+    .expect("visitor blocked on its own environment");
+}

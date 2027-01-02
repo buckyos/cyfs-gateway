@@ -7,7 +7,7 @@ use std::os::windows::io::{FromRawSocket, IntoRawSocket};
 
 use crate::forward::ForwardPlan;
 use crate::global_process_chains::{
-    GlobalProcessChainsRef, create_process_chain_executor, execute_chain,
+    GlobalProcessChainsRef, create_service_chain_executor, execute_chain,
 };
 use crate::stack::limiter::Limiter;
 use crate::stack::tls_cert_resolver::{
@@ -153,7 +153,7 @@ impl QuicConnectionHandler {
         stream_idle_timeout: std::time::Duration,
         connect_timeout: std::time::Duration,
     ) -> StackResult<Self> {
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             &hook_point,
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),

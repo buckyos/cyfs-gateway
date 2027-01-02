@@ -5,9 +5,8 @@ use crate::{
 use as_any::AsAny;
 use buckyos_kit::AsyncStream;
 use cyfs_process_chain::{
-    CollectionValue, EnvRef, HTTP_REQUEST_HEADER_VARS, MapCollection,
-    MapCollectionTraverseCallBackRef, TraverseGuard, VariableVisitor,
-    VariableVisitorWrapperForMapCollection,
+    CollectionValue, EnvRef, MapCollection, MapCollectionTraverseCallBackRef, TraverseGuard,
+    VariableVisitor, register_http_request_header_vars,
 };
 use http::uri::{Parts, PathAndQuery};
 use http::{HeaderName, Method, Uri};
@@ -301,21 +300,24 @@ pub struct HttpRequestHeaderMap {
 
 impl HttpRequestHeaderMap {
     pub fn new(request: http::Request<BoxBody<Bytes, ServerError>>) -> Self {
-        Self {
-            request: Arc::new(RwLock::new(request)),
-            transverse_counter: Arc::new(AtomicU32::new(0)), // Initialize counter to 0
-            sources: Arc::new(RequestSourceInfo::default()),
-        }
+        Self::new_with_sources(request, RequestSourceInfo::default())
     }
 
     pub fn new_with_sources(
         request: http::Request<BoxBody<Bytes, ServerError>>,
         sources: RequestSourceInfo,
     ) -> Self {
+        Self::new_with_shared_sources(request, Arc::new(sources))
+    }
+
+    pub(crate) fn new_with_shared_sources(
+        request: http::Request<BoxBody<Bytes, ServerError>>,
+        sources: Arc<RequestSourceInfo>,
+    ) -> Self {
         Self {
             request: Arc::new(RwLock::new(request)),
             transverse_counter: Arc::new(AtomicU32::new(0)),
-            sources: Arc::new(sources),
+            sources,
         }
     }
 
@@ -339,17 +341,7 @@ impl HttpRequestHeaderMap {
 
     pub async fn register_visitors(&self, env: &EnvRef) -> Result<(), String> {
         let coll = Arc::new(Box::new(self.clone()) as Box<dyn MapCollection>);
-        let mut wrapper = VariableVisitorWrapperForMapCollection::new(coll.clone());
-
-        for item in HTTP_REQUEST_HEADER_VARS {
-            wrapper.add_variable(item.0, item.1, item.2);
-        }
-
-        let visitor = Arc::new(Box::new(wrapper) as Box<dyn VariableVisitor>);
-        for (id, _, _) in HTTP_REQUEST_HEADER_VARS {
-            env.create(*id, CollectionValue::Visitor(visitor.clone()))
-                .await?;
-        }
+        register_http_request_header_vars(env, coll.clone()).await?;
 
         // Url visitor
         let url_visitor = HttpRequestUrlVisitor::new(self.request.clone(), false);
@@ -365,6 +357,10 @@ impl HttpRequestHeaderMap {
 
 #[async_trait::async_trait]
 impl MapCollection for HttpRequestHeaderMap {
+    fn is_request_scoped(&self) -> bool {
+        true
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let request = self.request.read().await;
         Ok(request.headers().len())
@@ -752,6 +748,10 @@ impl HttpResponseHeaderMap {
 
 #[async_trait::async_trait]
 impl MapCollection for HttpResponseHeaderMap {
+    fn is_request_scoped(&self) -> bool {
+        true
+    }
+
     async fn len(&self) -> Result<usize, String> {
         let response = self.response.read().await;
         Ok(response.headers().len())
@@ -1224,6 +1224,82 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn request_aliases_follow_the_live_request_until_environment_drop() -> Result<(), String>
+    {
+        use cyfs_process_chain::{Env, EnvLevel};
+
+        let map = HttpRequestHeaderMap::new(test_request(&[
+            ("host", "one.example"),
+            ("content-length", "0"),
+            ("content-type", "text/plain"),
+            ("user-agent", "test-client"),
+        ]));
+        let env = Arc::new(Env::new(EnvLevel::Global, None));
+        map.register_visitors(&env).await?;
+        for (id, expected) in [
+            ("REQ_host", "one.example"),
+            ("REQ_method", "GET"),
+            ("REQ_content_length", "0"),
+            ("REQ_content_type", "text/plain"),
+            ("REQ_user_agent", "test-client"),
+        ] {
+            assert_eq!(env.get(id).await?.unwrap().as_str(), Some(expected));
+            assert_eq!(
+                env.set(id, CollectionValue::String("bad".into()))
+                    .await
+                    .unwrap_err(),
+                format!("Cannot set read-only variable '{id}'")
+            );
+        }
+        let Some(CollectionValue::Map(req)) = env.get("REQ").await? else {
+            panic!("missing REQ map");
+        };
+        req.insert("host", CollectionValue::String("two.example".into()))
+            .await?;
+        assert_eq!(
+            env.get("REQ_host").await?.unwrap().as_str(),
+            Some("two.example")
+        );
+        let old = env
+            .set("REQ_url", CollectionValue::String("/new?q=1".into()))
+            .await?;
+        assert_eq!(old.unwrap().as_str(), Some("/test"));
+        assert_eq!(req.get("path").await?.unwrap().as_str(), Some("/new"));
+        assert_eq!(
+            env.get("REQ_url").await?.unwrap().as_str(),
+            Some("/new?q=1")
+        );
+        drop(req);
+        drop(env);
+        let req = map.into_request()?;
+        assert_eq!(req.headers()["host"], "two.example");
+        assert_eq!(req.uri(), "/new?q=1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_aliases_preserve_existing_variables_and_missing_errors() -> Result<(), String>
+    {
+        use cyfs_process_chain::{Env, EnvLevel};
+
+        let env = Arc::new(Env::new(EnvLevel::Global, None));
+        env.create("REQ_host", CollectionValue::String("preset".into()))
+            .await?;
+        let map = HttpRequestHeaderMap::new(test_request(&[]));
+        map.register_visitors(&env).await?;
+        assert_eq!(env.get("REQ_host").await?.unwrap().as_str(), Some("preset"));
+        for id in ["REQ_content_type", "REQ_content_length", "REQ_user_agent"] {
+            assert_eq!(
+                env.get(id).await.unwrap_err(),
+                format!("Variable '{id}' not found in visitor collection")
+            );
+        }
+        drop(env);
+        map.into_request()?;
+        Ok(())
+    }
+
     #[test]
     fn test_request_source_info_from_stream_info() {
         let info = StreamInfo::with_addrs(
@@ -1247,6 +1323,22 @@ mod tests {
         assert_eq!(sources.real_source_port, None);
         // Effective source follows the restored value.
         assert_eq!(sources.source_ip.as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn request_map_shares_sources_without_installing_a_service_extension() {
+        let sources = Arc::new(RequestSourceInfo::from_stream_info(&StreamInfo::new(
+            "192.0.2.4:7000".into(),
+        )));
+        let map = HttpRequestHeaderMap::new_with_shared_sources(test_request(&[]), sources.clone());
+        assert!(Arc::ptr_eq(&map.sources, &sources));
+        let req = map.into_request().unwrap();
+        assert!(
+            req.extensions()
+                .get::<HttpRequestProcessChainVars>()
+                .is_none()
+        );
+        assert_eq!(Arc::strong_count(&sources), 1);
     }
 
     #[tokio::test]

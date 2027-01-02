@@ -1,7 +1,7 @@
 use super::coll_wrapper::CollectionWrapperHelper;
 use super::exec::RuntimeHandleWrapper;
 use crate::EnvLevel;
-use crate::chain::EnvManager;
+use crate::chain::{EnvManager, WeakEnvManager};
 use boa_engine::prelude::*;
 use boa_engine::{
     Context as JsContext, JsResult, JsValue, NativeFunction, Trace,
@@ -13,11 +13,11 @@ use std::str::FromStr;
 
 #[derive(Clone, JsData, Finalize)]
 pub struct EnvManagerWrapper {
-    env_manager: EnvManager,
+    env_manager: WeakEnvManager,
 }
 
 impl EnvManagerWrapper {
-    pub fn new(env_manager: EnvManager) -> Self {
+    pub fn new(env_manager: WeakEnvManager) -> Self {
         Self { env_manager }
     }
 
@@ -34,7 +34,7 @@ impl EnvManagerWrapper {
         let prototype = context
             .get_global_class::<Self>()
             .ok_or_else(|| {
-                JsNativeError::error().with_message("SetCollectionWrapper prototype not found")
+                JsNativeError::error().with_message("EnvManagerWrapper prototype not found")
             })?
             .prototype();
 
@@ -43,22 +43,26 @@ impl EnvManagerWrapper {
         Ok(js_obj)
     }
 
-    pub fn create(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
+    fn resolve(this: &JsValue, level: Option<EnvLevel>) -> JsResult<EnvManager> {
+        let obj = this
+            .as_object()
+            .ok_or_else(|| JsNativeError::error().with_message("Expected this to be an object"))?;
+        let wrapper = obj.downcast_ref::<Self>().ok_or_else(|| {
+            JsNativeError::error().with_message("Failed to get EnvManagerWrapper from this")
         })?;
-        let this = obj.downcast_ref::<Self>();
-        let env_manager = match this {
-            Some(this) => this.env_manager.clone(),
-            None => {
-                let msg = "Failed to get EnvManagerWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
+        if !super::scope::is_current(wrapper.env_manager.owner()) {
+            return Err(JsNativeError::error()
+                .with_message("Process-chain environment expired")
+                .into());
+        }
+        wrapper.env_manager.upgrade(level).ok_or_else(|| {
+            JsNativeError::error()
+                .with_message("Process-chain environment expired")
+                .into()
+        })
+    }
 
+    pub fn create(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
         if args.len() < 2 {
             let msg = "EnvManagerWrapper.create requires at least 2 arguments".to_string();
             error!("{}", msg);
@@ -72,7 +76,11 @@ impl EnvManagerWrapper {
             .map(|s| s.to_std_string_escaped())
             .ok_or_else(|| JsNativeError::error().with_message("Expected a string key"))?;
 
-        let value = CollectionWrapperHelper::js_value_to_collection_value(&args[1])?;
+        let value = if EnvManager::is_simple_root_key(&key) {
+            CollectionWrapperHelper::js_value_to_collection_value(&args[1], context)?
+        } else {
+            CollectionWrapperHelper::persistent_value(&args[1], context)?
+        };
 
         let env_level = if args.len() > 2 {
             let level = args
@@ -93,6 +101,7 @@ impl EnvManagerWrapper {
             EnvLevel::default()
         };
 
+        let env_manager = Self::resolve(this, Some(env_level))?;
         let rt = context.get_data::<RuntimeHandleWrapper>().unwrap();
         match rt.block_on(env_manager.create(&key, value, env_level)) {
             Ok(ret) => Ok(JsValue::from(ret)),
@@ -102,20 +111,6 @@ impl EnvManagerWrapper {
 
     pub fn set(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
         info!("Calling EnvManagerWrapper.set");
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
-        })?;
-        let this = obj.downcast_ref::<Self>();
-        let env_manager = match this {
-            Some(this) => this.env_manager.clone(),
-            None => {
-                let msg = "Failed to get EnvManagerWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
 
         if args.len() < 2 {
             let msg = "EnvManagerWrapper.set requires at least 2 arguments".to_string();
@@ -130,7 +125,11 @@ impl EnvManagerWrapper {
             .map(|s| s.to_std_string_escaped())
             .ok_or_else(|| JsNativeError::error().with_message("Expected a string key"))?;
 
-        let value = CollectionWrapperHelper::js_value_to_collection_value(&args[1])?;
+        let value = if EnvManager::is_simple_root_key(&key) {
+            CollectionWrapperHelper::js_value_to_collection_value(&args[1], context)?
+        } else {
+            CollectionWrapperHelper::persistent_value(&args[1], context)?
+        };
 
         let env_level = if args.len() > 2 {
             let level = args
@@ -154,6 +153,7 @@ impl EnvManagerWrapper {
             None
         };
 
+        let env_manager = Self::resolve(this, env_level)?;
         let rt = context.get_data::<RuntimeHandleWrapper>().unwrap();
         match rt.block_on(env_manager.set(&key, value, env_level)) {
             Ok(Some(v)) => CollectionWrapperHelper::collection_value_to_js_value(v, context),
@@ -163,21 +163,6 @@ impl EnvManagerWrapper {
     }
 
     pub fn get(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
-        })?;
-        let this = obj.downcast_ref::<Self>();
-        let env_manager = match this {
-            Some(this) => this.env_manager.clone(),
-            None => {
-                let msg = "Failed to get EnvManagerWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
-
         if args.is_empty() {
             let msg = "EnvManagerWrapper.get requires at least 1 argument".to_string();
             error!("{}", msg);
@@ -219,6 +204,7 @@ impl EnvManagerWrapper {
             key, env_level
         );
 
+        let env_manager = Self::resolve(this, env_level)?;
         let runtime_handle = context.get_data::<RuntimeHandleWrapper>().unwrap();
         match runtime_handle.block_on(env_manager.get(&key, env_level)) {
             Ok(Some(v)) => CollectionWrapperHelper::collection_value_to_js_value(v, context),
@@ -228,21 +214,6 @@ impl EnvManagerWrapper {
     }
 
     pub fn remove(this: &JsValue, args: &[JsValue], context: &mut JsContext) -> JsResult<JsValue> {
-        let obj = this.as_object().ok_or_else(|| {
-            let msg = "Expected this to be an object".to_string();
-            error!("{}", msg);
-            JsNativeError::error().with_message(msg)
-        })?;
-        let this = obj.downcast_ref::<Self>();
-        let env_manager = match this {
-            Some(this) => this.env_manager.clone(),
-            None => {
-                let msg = "Failed to get EnvManagerWrapper from this".to_string();
-                error!("{}", msg);
-                return Err(JsNativeError::error().with_message(msg).into());
-            }
-        };
-
         if args.is_empty() {
             let msg = "EnvManagerWrapper.remove requires at least 1 argument".to_string();
             error!("{}", msg);
@@ -279,6 +250,7 @@ impl EnvManagerWrapper {
             None
         };
 
+        let env_manager = Self::resolve(this, env_level)?;
         let rt = context.get_data::<RuntimeHandleWrapper>().unwrap();
         match rt.block_on(env_manager.remove(&key, env_level)) {
             Ok(Some(v)) => CollectionWrapperHelper::collection_value_to_js_value(v, context),

@@ -115,6 +115,18 @@ async fn pre_process_request(
         let chain_env = exec.chain_env();
         req_map.register_visitors(chain_env).await.unwrap();
 
+        assert_eq!(
+            chain_env
+                .get("REQ_content_type")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            Some("text/html")
+        );
+        // The raw Hyper adapter lets its caller install REQ separately.
+        assert!(chain_env.get("REQ").await.unwrap().is_none());
+
         let req_collection = Arc::new(Box::new(req_map.clone()) as Box<dyn MapCollection>);
         chain_env
             .create("REQ", CollectionValue::Map(req_collection))

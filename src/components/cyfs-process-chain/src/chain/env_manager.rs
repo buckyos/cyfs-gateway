@@ -4,7 +4,8 @@ use super::env::{Env, EnvLevel, EnvRef};
 use super::external::EnvExternalRef;
 use crate::collection::*;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 enum PathCollection {
     Root(EnvRef),
@@ -204,18 +205,141 @@ impl Default for ExecutionPolicy {
     }
 }
 
+// Keep both fields in a single snapshot, including when another thread changes
+// only one field. The encoding is private and independent of enum discriminants.
+pub(crate) struct AtomicExecutionPolicy(AtomicU8);
+
+impl Default for AtomicExecutionPolicy {
+    fn default() -> Self {
+        Self(AtomicU8::new(Self::encode(ExecutionPolicy::default())))
+    }
+}
+
+impl AtomicExecutionPolicy {
+    const STRICT_MISSING: u8 = 0b100;
+    const COERCION_MASK: u8 = 0b011;
+
+    fn encode(policy: ExecutionPolicy) -> u8 {
+        let missing = match policy.missing_var {
+            MissingVarPolicy::Lenient => 0,
+            MissingVarPolicy::Strict => Self::STRICT_MISSING,
+        };
+        let coercion = match policy.coercion {
+            CoercionPolicy::Legacy => 0,
+            CoercionPolicy::Warn => 1,
+            CoercionPolicy::Strict => 2,
+        };
+        missing | coercion
+    }
+
+    fn decode(bits: u8) -> ExecutionPolicy {
+        ExecutionPolicy {
+            missing_var: if bits & Self::STRICT_MISSING != 0 {
+                MissingVarPolicy::Strict
+            } else {
+                MissingVarPolicy::Lenient
+            },
+            coercion: match bits & Self::COERCION_MASK {
+                0 => CoercionPolicy::Legacy,
+                1 => CoercionPolicy::Warn,
+                2 => CoercionPolicy::Strict,
+                _ => unreachable!("invalid coercion policy"),
+            },
+        }
+    }
+
+    pub(crate) fn load(&self) -> ExecutionPolicy {
+        Self::decode(self.0.load(Ordering::Acquire))
+    }
+
+    // Reapply the edit on contention. Return only the committed change so a
+    // retry never duplicates logging. Most forks already have the default.
+    pub(crate) fn update(
+        &self,
+        edit: impl Fn(&mut ExecutionPolicy),
+    ) -> Option<(ExecutionPolicy, ExecutionPolicy)> {
+        let mut bits = self.0.load(Ordering::Acquire);
+        loop {
+            let old = Self::decode(bits);
+            let mut new = old;
+            edit(&mut new);
+            let next = Self::encode(new);
+            if bits == next {
+                return None;
+            }
+            match self
+                .0
+                .compare_exchange_weak(bits, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some((old, new)),
+                Err(actual) => bits = actual,
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EnvManager {
     global: EnvRef,
     chain: EnvRef,
-    block: EnvRef,
+    scope: Arc<ScopeState>,
+}
 
-    // Tracking variables current level
-    var_level_tracker: Arc<RwLock<HashMap<String, EnvLevel>>>,
-    policy: Arc<RwLock<ExecutionPolicy>>,
+// A JS object can outlive the request (even just until the next GC).
+// Keep access to this exact fork while its Rust owner is alive.
+#[derive(Clone)]
+pub(crate) struct WeakEnvManager {
+    global: Weak<Env>,
+    chain: Weak<Env>,
+    scope: Weak<ScopeState>,
+}
+
+impl WeakEnvManager {
+    pub(crate) fn owner(&self) -> &Weak<Env> {
+        &self.global
+    }
+
+    pub(crate) fn upgrade(&self, level: Option<EnvLevel>) -> Option<EnvManager> {
+        let global = self.global.upgrade()?;
+        let chain = match self.chain.upgrade() {
+            Some(chain) => chain,
+            None if level == Some(EnvLevel::Global) => global.create_child_env(EnvLevel::Chain),
+            None => return None,
+        };
+        // A saved handle belongs to its original block. Once that block
+        // ends, implicit lookup starts at the surviving chain (and then
+        // global). Never bind to a later block or revive its local values.
+        let scope = match self.scope.upgrade() {
+            Some(scope) => scope,
+            None if level == Some(EnvLevel::Block) => return None,
+            None => Arc::new(ScopeState::default()),
+        };
+        Some(EnvManager {
+            global,
+            chain,
+            scope,
+        })
+    }
+}
+
+// Cloning an EnvManager shares all three fields, even before the first
+// access to a block variable. Forks get a fresh ScopeState.
+#[derive(Default)]
+struct ScopeState {
+    block: OnceLock<EnvRef>,
+    var_level_tracker: RwLock<HashMap<String, EnvLevel>>,
+    policy: AtomicExecutionPolicy,
 }
 
 impl EnvManager {
+    pub(crate) fn downgrade(&self) -> WeakEnvManager {
+        WeakEnvManager {
+            global: Arc::downgrade(&self.global),
+            chain: Arc::downgrade(&self.chain),
+            scope: Arc::downgrade(&self.scope),
+        }
+    }
+
     pub(crate) fn is_simple_root_key(key: &str) -> bool {
         !key.is_empty()
             && key
@@ -224,13 +348,12 @@ impl EnvManager {
     }
 
     pub fn get_log_level(&self) -> Level {
-        let global_level = self.global.log_level();
-        let chain_level = self.chain.log_level();
-        let block_level = self.block.log_level();
-
-        // Return the highest level among the three
-        // Level ordering: Trace < Debug < Info < Warn < Error
-        global_level.max(chain_level).max(block_level)
+        let level = self.global.log_level().max(self.chain.log_level());
+        // Looking up the log level must not create a block scope.
+        match self.scope.block.get() {
+            Some(block) => level.max(block.log_level()),
+            None => level,
+        }
     }
 
     pub fn new(global_env: EnvRef, chain_env: EnvRef) -> Self {
@@ -243,34 +366,30 @@ impl EnvManager {
             "Chain environment must be at chain level"
         );
 
-        let block = Arc::new(Env::new(EnvLevel::Block, Some(chain_env.clone())));
-        let var_level_tracker = Arc::new(RwLock::new(HashMap::new()));
-        let policy = Arc::new(RwLock::new(ExecutionPolicy::default()));
-
         Self {
             global: global_env,
             chain: chain_env,
-            block,
-            var_level_tracker,
-            policy,
+            scope: Arc::new(ScopeState::default()),
         }
     }
 
     pub fn policy(&self) -> ExecutionPolicy {
-        *self.policy.read().unwrap()
+        self.scope.policy.load()
     }
 
-    pub fn set_policy(&self, policy: ExecutionPolicy) {
-        let mut guard = self.policy.write().unwrap();
-        if *guard != policy {
+    fn update_policy(&self, edit: impl Fn(&mut ExecutionPolicy)) {
+        if let Some((old, new)) = self.scope.policy.update(edit) {
             log!(
                 self.get_log_level(),
                 "Execution policy changed from '{:?}' to '{:?}'",
-                *guard,
-                policy
+                old,
+                new
             );
-            *guard = policy;
         }
+    }
+
+    pub fn set_policy(&self, policy: ExecutionPolicy) {
+        self.update_policy(|current| *current = policy);
     }
 
     pub fn missing_var_policy(&self) -> MissingVarPolicy {
@@ -278,11 +397,7 @@ impl EnvManager {
     }
 
     pub fn set_missing_var_policy(&self, policy: MissingVarPolicy) {
-        let mut current = self.policy();
-        if current.missing_var != policy {
-            current.missing_var = policy;
-            self.set_policy(current);
-        }
+        self.update_policy(|current| current.missing_var = policy);
     }
 
     pub fn coercion_policy(&self) -> CoercionPolicy {
@@ -290,11 +405,7 @@ impl EnvManager {
     }
 
     pub fn set_coercion_policy(&self, policy: CoercionPolicy) {
-        let mut current = self.policy();
-        if current.coercion != policy {
-            current.coercion = policy;
-            self.set_policy(current);
-        }
+        self.update_policy(|current| current.coercion = policy);
     }
 
     pub fn create_chain_env(&self) -> EnvRef {
@@ -333,7 +444,7 @@ impl EnvManager {
         match level {
             EnvLevel::Global => &self.global,
             EnvLevel::Chain => &self.chain,
-            EnvLevel::Block => &self.block,
+            EnvLevel::Block => self.get_block(),
         }
     }
 
@@ -502,7 +613,7 @@ impl EnvManager {
     }
 
     fn get_var_level_for_root(&self, key: &str) -> EnvLevel {
-        let tracker = self.var_level_tracker.read().unwrap();
+        let tracker = self.scope.var_level_tracker.read().unwrap();
         tracker.get(key).cloned().unwrap_or_default()
     }
 
@@ -518,7 +629,7 @@ impl EnvManager {
     // Get the exact tracked level entry for a variable.
     // Returns None when there is no tracker entry (different from get_var_level defaulting).
     fn var_level_entry_for_root(&self, key: &str) -> Option<EnvLevel> {
-        let tracker = self.var_level_tracker.read().unwrap();
+        let tracker = self.scope.var_level_tracker.read().unwrap();
         tracker.get(key).cloned()
     }
 
@@ -534,7 +645,7 @@ impl EnvManager {
     // Restore tracked level entry precisely.
     // Some(level) => set entry, None => remove entry.
     fn restore_var_level_entry_for_root(&self, key: &str, level: Option<EnvLevel>) {
-        let mut tracker = self.var_level_tracker.write().unwrap();
+        let mut tracker = self.scope.var_level_tracker.write().unwrap();
         match level {
             Some(level) => {
                 let prev = tracker.insert(key.to_string(), level);
@@ -574,7 +685,7 @@ impl EnvManager {
 
     fn change_var_level_for_root(&self, key: &str, level: Option<EnvLevel>) {
         let level = level.unwrap_or_default();
-        let mut tracker = self.var_level_tracker.write().unwrap();
+        let mut tracker = self.scope.var_level_tracker.write().unwrap();
         match tracker.entry(key.to_string()) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 if entry.get() != &level {
@@ -668,7 +779,9 @@ impl EnvManager {
     }
 
     pub fn get_block(&self) -> &EnvRef {
-        &self.block
+        self.scope
+            .block
+            .get_or_init(|| self.chain.create_child_env(EnvLevel::Block))
     }
 
     pub async fn create(
@@ -876,14 +989,20 @@ impl EnvManager {
         coll.insert(key, value).await
     }
 
+    // The caller has classified the key, but its binding can change between
+    // calls (including after a local assignment in the current block).
+    pub(crate) fn simple_root_scope(&self, key: &str, level: Option<EnvLevel>) -> &Env {
+        debug_assert!(Self::is_simple_root_key(key));
+        self.get_env(self.resolve_level(key, level))
+    }
+
     pub async fn get(
         &self,
         key: &str,
         level: Option<EnvLevel>,
     ) -> Result<Option<CollectionValue>, String> {
         if Self::is_simple_root_key(key) {
-            let level = self.resolve_level(key, level);
-            return self.get_env(level).get(key).await;
+            return self.simple_root_scope(key, level).get(key).await;
         }
 
         let key_list = Self::parse_var(key);
@@ -962,6 +1081,38 @@ mod tests {
         CollectionValue, ListCollection, MapCollection, MemoryListCollection, MemoryMapCollection,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn policy_retry_preserves_the_intervening_update() {
+        use super::{AtomicExecutionPolicy, CoercionPolicy, ExecutionPolicy, MissingVarPolicy};
+        use std::cell::Cell;
+
+        let policy = AtomicExecutionPolicy::default();
+        let initial = ExecutionPolicy::default();
+        assert_eq!(policy.update(|p| *p = initial), None);
+        let intervening = ExecutionPolicy {
+            coercion: CoercionPolicy::Warn,
+            ..initial
+        };
+        let expected = ExecutionPolicy {
+            missing_var: MissingVarPolicy::Strict,
+            ..intervening
+        };
+        // Force a competing write between the load and the first CAS without
+        // depending on how the OS schedules the concurrent setter tests.
+        let first = Cell::new(true);
+        let change = policy.update(|p| {
+            if first.replace(false) {
+                assert_eq!(
+                    policy.update(|p| *p = intervening),
+                    Some((initial, intervening))
+                );
+            }
+            p.missing_var = MissingVarPolicy::Strict;
+        });
+        assert_eq!(change, Some((intervening, expected)));
+        assert_eq!(policy.load(), expected);
+    }
 
     #[test]
     fn test_parse_var_dynamic_segments() {

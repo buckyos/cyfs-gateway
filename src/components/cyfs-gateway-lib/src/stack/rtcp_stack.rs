@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::forward::ForwardPlan;
 use crate::global_process_chains::{
-    GlobalProcessChainsRef, create_process_chain_executor, execute_chain,
+    GlobalProcessChainsRef, create_service_chain_executor, execute_chain,
 };
 use crate::rtcp::{
     AsyncStreamWithDatagram, RTcpTunnelDatagramClient, validate_rtcp_hostname_form_did,
@@ -129,7 +129,7 @@ impl RtcpConnectionHandler {
         stream_idle_timeout: std::time::Duration,
         connect_timeout: std::time::Duration,
     ) -> StackResult<Self> {
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             &hook_point,
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),
@@ -140,7 +140,7 @@ impl RtcpConnectionHandler {
         .map_err(into_stack_err!(StackErrorCode::ProcessChainError))?;
         let on_new_tunnel_executor =
             if let Some(on_new_tunnel_hook_point) = on_new_tunnel_hook_point {
-                let (executor, _) = create_process_chain_executor(
+                let (executor, _) = create_service_chain_executor(
                     &on_new_tunnel_hook_point,
                     env.global_process_chains.clone(),
                     env.global_collection_manager.clone(),
@@ -172,7 +172,7 @@ impl RtcpConnectionHandler {
         env: Arc<RtcpStackContext>,
         io_dump: Option<IoDumpStackConfig>,
     ) -> StackResult<Self> {
-        let (executor, _) = create_process_chain_executor(
+        let (executor, _) = create_service_chain_executor(
             &hook_point,
             env.global_process_chains.clone(),
             env.global_collection_manager.clone(),
@@ -183,7 +183,7 @@ impl RtcpConnectionHandler {
         .map_err(into_stack_err!(StackErrorCode::ProcessChainError))?;
         let on_new_tunnel_executor =
             if let Some(on_new_tunnel_hook_point) = on_new_tunnel_hook_point {
-                let (executor, _) = create_process_chain_executor(
+                let (executor, _) = create_service_chain_executor(
                     &on_new_tunnel_hook_point,
                     env.global_process_chains.clone(),
                     env.global_collection_manager.clone(),

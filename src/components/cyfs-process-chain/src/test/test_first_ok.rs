@@ -52,6 +52,20 @@ async fn test_first_ok_returns_first_success_value() -> Result<(), String> {
     let script = r#"
 <root>
 <process_chain id="main">
+    <block id="entry">
+        <![CDATA[
+            global calls="";
+            local tail=$(first-ok
+              $(exec --block candidate1)
+              $(exec --block candidate2)
+              $(exec --block candidate3)
+            );
+
+            eq $tail "/api/v1" || return --from lib "bad_tail";
+            eq $calls "12" || return --from lib "bad_call_order";
+            return --from lib "ok";
+        ]]>
+    </block>
     <block id="candidate1">
         <![CDATA[
             global calls=$(append $calls "1");
@@ -68,20 +82,6 @@ async fn test_first_ok_returns_first_success_value() -> Result<(), String> {
         <![CDATA[
             global calls=$(append $calls "3");
             strip-prefix "/public/api/v1" "/api";
-        ]]>
-    </block>
-    <block id="entry">
-        <![CDATA[
-            global calls="";
-            local tail=$(first-ok
-              $(exec --block candidate1)
-              $(exec --block candidate2)
-              $(exec --block candidate3)
-            );
-
-            eq $tail "/api/v1" || return --from lib "bad_tail";
-            eq $calls "12" || return --from lib "bad_call_order";
-            return --from lib "ok";
         ]]>
     </block>
 </process_chain>
@@ -183,4 +183,55 @@ async fn test_first_ok_rejects_non_command_substitution_arguments() -> Result<()
     );
 
     Ok(())
+}
+
+#[tokio::test]
+async fn test_first_ok_skips_failing_nested_commands() -> Result<(), String> {
+    let script = r#"
+<root>
+<process_chain id="main">
+    <block id="entry">
+        <![CDATA[
+            local scalar="value";
+            return --from lib $(first-ok $(eq "hit" "hit") $(eq $scalar.invalid "miss"));
+        ]]>
+    </block>
+</process_chain>
+</root>
+"#;
+    let result = execute_lib(script, "first-ok-short-circuit").await?;
+    assert!(result.as_control().unwrap().is_return_from_lib());
+    assert!(matches!(result.value_ref(), CollectionValue::Bool(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_first_ok_nested_failure_preserves_command_and_source() {
+    let script = r#"
+<root>
+<process_chain id="main">
+    <block id="entry">
+        <![CDATA[
+            local scalar="value";
+            first-ok $(eq "hit" "miss") $(eq $scalar.invalid "miss");
+        ]]>
+    </block>
+</process_chain>
+</root>
+"#;
+    let err = execute_lib(script, "first-ok-command-error")
+        .await
+        .unwrap_err();
+    for fragment in [
+        "[PC-RUNTIME-0101] Failed to execute line",
+        "[PC-RUNTIME-0103] Failed to execute expression",
+        "[PC-RUNTIME-0104] Command execution failed",
+        "lib=test_first_ok_lib chain=main block=entry line=2",
+        r#"source=first-ok $(eq "hit" "miss") $(eq $scalar.invalid "miss");"#,
+        r#"command=Command { name: "first-ok""#,
+        r#"command=Command { name: "eq""#,
+        "Expected a map at 'scalar'",
+    ] {
+        assert!(err.contains(fragment), "missing {fragment:?} in {err}");
+    }
 }

@@ -1,10 +1,30 @@
 #[test]
 fn the_access_log_never_shows_a_query() {
-    use super::loggable_url;
-    assert_eq!(loggable_url("/ndn/cyfile:ab?hint=%7B%22token%22%3A%22bkt_secret%22%7D"), "/ndn/cyfile:ab?<redacted>");
-    assert_eq!(loggable_url("https://z.example/bucket/v1/a/b?token=bkt_secret&version=1"), "https://z.example/bucket/v1/a/b?<redacted>");
-    assert_eq!(loggable_url("/plain/path"), "/plain/path");
-    assert_eq!(loggable_url("-"), "-");
+    use super::LoggableUrl;
+
+    for input in [
+        "/ndn/cyfile:ab?hint=%7B%22token%22%3A%22bkt_secret%22%7D",
+        "https://z.example/bucket/v1/a/b?token=bkt_secret&version=1",
+        "/plain/path",
+        "/empty?",
+        "/more?secret?second",
+        "/encoded%3Fpart",
+        "example.com:443",
+        "*",
+    ] {
+        let expected = match input.split_once('?') {
+            Some((path, _)) => format!("{path}?<redacted>"),
+            None => input.to_owned(),
+        };
+        assert_eq!(LoggableUrl(input).to_string(), expected);
+        let uri = input.parse::<http::Uri>().unwrap();
+        assert_eq!(LoggableUrl(uri).to_string(), expected);
+    }
+    assert_eq!(LoggableUrl("-").to_string(), "-");
+    assert_eq!(
+        LoggableUrl(format_args!("{}?{}", "/path", "secret")).to_string(),
+        "/path?<redacted>"
+    );
 }
 
 use super::*;
@@ -1299,6 +1319,143 @@ async fn test_handle_http1_request_http1_server() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_process_chain_http_server_concurrent_pre_and_post_isolation() {
+    let manager = Arc::new(ServerManager::new());
+    let chains = |script: &str| -> ProcessChainConfigs {
+        serde_yaml_ng::from_str(&format!(
+            "- id: main\n  priority: 1\n  blocks:\n    - id: entry\n      block: |\n        {script}\n"
+        )).unwrap()
+    };
+    let install = async |generation: &str| {
+        let server = ProcessChainHttpServer::builder()
+            .id("concurrent")
+            .version("HTTP/1.1")
+            .hook_point(chains(&format!(
+                r#"return --from lib "redirect https://${{REQ_host}}/{generation}/${{REQ_target_port}}";"#
+            )))
+            .post_hook_point(chains(&format!(
+                r#"map-add RESP x-target "{generation}-${{REQ_target_port}}";"#
+            )))
+            .tunnel_manager(TunnelManager::new())
+            .server_mgr(Arc::downgrade(&manager))
+            .build()
+            .await
+            .unwrap();
+        manager.replace_server(Server::Http(Arc::new(server)));
+        manager.get_http_server("concurrent").unwrap()
+    };
+    // Requests that already hold the old server must keep both old hooks.
+    let old = install("old").await;
+    let current = install("new").await;
+    let retired = Arc::downgrade(&old);
+    let start = Arc::new(tokio::sync::Barrier::new(16));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let (server, generation) = if i % 2 == 0 {
+            (old.clone(), "old")
+        } else {
+            (current.clone(), "new")
+        };
+        let start = start.clone();
+        tasks.spawn(async move {
+            start.wait().await;
+            for j in 0..8 {
+                let port = (8000 + i * 8 + j).to_string();
+                let host = format!("request-{port}.example");
+                let req = source_vars_request(&[("host", &host)]);
+                let info = StreamInfo {
+                    src_addr: Some("127.0.0.1:1234".into()),
+                    dst_addr: Some(format!("127.0.0.1:{port}")),
+                    ..Default::default()
+                };
+                let resp = server.serve_request(req, info).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::FOUND);
+                assert_eq!(
+                    header_str(&resp, "location"),
+                    format!("https://{host}/{generation}/{port}")
+                );
+                assert_eq!(header_str(&resp, "x-target"), format!("{generation}-{port}"));
+            }
+        });
+    }
+    drop(old);
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    assert!(retired.upgrade().is_none());
+}
+
+#[test]
+fn test_stream_var_count_with_partial_sources() {
+    let count = ProcessChainHttpServer::stream_var_count;
+    assert_eq!(count(None, None), 0);
+    let info = StreamInfo {
+        conn_src_addr: Some("127.0.0.1:4000".into()),
+        source_hostname: Some("edge".into()),
+        ..Default::default()
+    };
+    let mut sources = RequestSourceInfo::from_stream_info(&info);
+    sources.set_real_source("203.0.113.7");
+    // A restored bare IP supplies two IPs without the two matching ports.
+    assert_eq!(count(None, Some(&sources)), 4);
+    assert_eq!(count(Some(&info), None), 1);
+    assert_eq!(count(Some(&info), Some(&sources)), 5);
+}
+
+#[tokio::test]
+async fn test_request_and_post_variables_with_full_and_empty_stream_info() {
+    let manager = Arc::new(ServerManager::new());
+    let chains = |script: &str| -> ProcessChainConfigs {
+        serde_yaml_ng::from_str(&format!(
+            "- id: main\n  priority: 1\n  blocks:\n    - id: entry\n      block: |\n        {script}\n"
+        )).unwrap()
+    };
+    let server = ProcessChainHttpServer::builder()
+        .id("stream-fields")
+        .version("HTTP/1.1")
+        .hook_point(chains(r#"return --from lib "redirect https://${REQ_host}/${REQ_remote_port}/${REQ_target_port}/${REQ_source_hostname}";"#))
+        .post_hook_point(chains(r#"map-add RESP x-sources "src-${REQ_conn_remote_port}-${REQ_real_remote_port}-${REQ_target_port}-${REQ_source_mac}-${REQ_source_hostname}-${REQ_source_online_secs}";"#))
+        .tunnel_manager(TunnelManager::new())
+        .server_mgr(Arc::downgrade(&manager))
+        .build()
+        .await
+        .unwrap();
+    let full = StreamInfo {
+        src_addr: Some("198.51.100.7:6001".into()),
+        conn_src_addr: Some("127.0.0.1:9000".into()),
+        real_src_addr: Some("198.51.100.7:6001".into()),
+        dst_addr: Some("[::1]:8080".into()),
+        source_mac: Some("ab:cd".into()),
+        source_hostname: Some("edge".into()),
+        source_online_secs: Some("123".into()),
+        ..Default::default()
+    };
+    let sources = RequestSourceInfo::from_stream_info(&full);
+    assert_eq!(
+        ProcessChainHttpServer::stream_var_count(Some(&full), Some(&sources)),
+        11
+    );
+    let malformed = StreamInfo {
+        dst_addr: Some("not-a-socket".into()),
+        ..Default::default()
+    };
+    for (info, path, header) in [
+        (full, "6001/8080/edge", "src-9000-6001-8080-ab:cd-edge-123"),
+        (StreamInfo::default(), "//", "src------"),
+        (malformed, "//", "src------"),
+    ] {
+        let request = source_vars_request(&[("host", "example.com")]);
+        let resp = server.serve_request(request, info).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            header_str(&resp, "location"),
+            format!("https://example.com/{path}")
+        );
+        assert_eq!(header_str(&resp, "x-sources"), header);
+    }
+}
+
 #[tokio::test]
 async fn test_post_hook_point_adds_header() {
     let mock_server_mgr = Arc::new(ServerManager::new());
@@ -2548,6 +2705,38 @@ fn simple_get_request(uri: &str) -> http::Request<BoxBody<Bytes, ServerError>> {
         .uri(uri)
         .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
         .unwrap()
+}
+
+#[test]
+fn upstream_sni_error_redacts_query_only() {
+    for (suffix, expected) in [("", ""), ("?nonce=secret&next=private", "?<redacted>")] {
+        let url = Url::parse(&format!("file:///callback{suffix}")).unwrap();
+        let err = ProcessChainHttpServer::upstream_sni_host(&url).unwrap_err();
+        assert_eq!(err.code(), ServerErrorCode::InvalidConfig);
+        assert!(err.msg().contains(&format!("file:///callback{expected}")));
+        assert!(!err.msg().contains("secret") && !err.msg().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn malformed_forward_target_redacts_the_joined_request_query() {
+    let server = build_forward_server(
+        "invalid_upstream",
+        "127.0.0.1:1".parse().unwrap(),
+        HttpServerTimeouts::default(),
+    )
+    .await;
+    let err = server
+        .handle_forward_upstream(
+            simple_get_request("/callback?nonce=secret&next=private"),
+            "http://[invalid",
+            &StreamInfo::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ServerErrorCode::InvalidConfig);
+    assert!(err.msg().contains("/callback?<redacted>"));
+    assert!(!err.msg().contains("secret") && !err.msg().contains("private"));
 }
 
 #[tokio::test]

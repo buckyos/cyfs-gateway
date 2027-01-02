@@ -1,5 +1,8 @@
 use boa_engine::prelude::*;
 use boa_engine::{Context as JsContext, JsResult, JsString, js_string};
+use globset::{GlobBuilder, GlobMatcher};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use trust_dns_resolver::Resolver;
 use trust_dns_resolver::config::*;
@@ -100,19 +103,49 @@ impl PACEnvFunctions {
 
         true
     }
+}
 
-    fn sh_exp_match(s: &str, sh_exp: &str) -> bool {
+// Each external command owns one Boa context. Keep only compiled patterns
+// here, never the input host, match result or any request-local JS value.
+#[derive(Default, JsData, Trace, Finalize)]
+struct ShellPatterns {
+    // GlobMatcher contains only Rust-owned data, no Boa GC references.
+    #[unsafe_ignore_trace]
+    entries: RefCell<VecDeque<GlobMatcher>>,
+}
+
+impl ShellPatterns {
+    const CAPACITY: usize = 16;
+    const MAX_PATTERN_BYTES: usize = 512;
+
+    fn matches(&self, s: &str, sh_exp: &str) -> bool {
         if s.is_empty() || sh_exp.is_empty() {
             return false;
         }
 
-        match globset::GlobBuilder::new(sh_exp)
-            .literal_separator(false)
-            .build()
+        let cacheable = sh_exp.len() <= Self::MAX_PATTERN_BYTES;
+        if cacheable
+            && let Some(pattern) = self
+                .entries
+                .borrow()
+                .iter()
+                .find(|p| p.glob().glob() == sh_exp)
         {
+            return pattern.is_match(s);
+        }
+
+        match GlobBuilder::new(sh_exp).literal_separator(false).build() {
             Ok(glob) => {
                 let pattern = glob.compile_matcher();
-                pattern.is_match(s)
+                let matched = pattern.is_match(s);
+                if cacheable {
+                    let mut entries = self.entries.borrow_mut();
+                    if entries.len() == Self::CAPACITY {
+                        entries.pop_front();
+                    }
+                    entries.push_back(pattern);
+                }
+                matched
             }
             Err(e) => {
                 warn!("Failed to compile shell expression '{}': {}", sh_exp, e);
@@ -126,6 +159,8 @@ pub struct PACEnvFunctionsWrapper {}
 
 impl PACEnvFunctionsWrapper {
     pub fn register_env(context: &mut Context) -> Result<(), String> {
+        context.insert_data(ShellPatterns::default());
+
         // Register the isPlainHostName function
         context
             .register_global_builtin_callable(
@@ -427,7 +462,7 @@ impl PACEnvFunctionsWrapper {
     pub fn sh_exp_match(
         _this: &JsValue,
         args: &[JsValue],
-        _ctx: &mut JsContext,
+        ctx: &mut JsContext,
     ) -> JsResult<JsValue> {
         // info!("Executing shExpMatch function {:?}", args);
         if args.len() < 2 {
@@ -450,7 +485,10 @@ impl PACEnvFunctionsWrapper {
                     .with_message("Expected a string argument for shell expression")
             })?;
 
-        let matches = PACEnvFunctions::sh_exp_match(&s, &sh_exp);
+        let matches = ctx
+            .get_data::<ShellPatterns>()
+            .expect("shExpMatch registered without a pattern cache")
+            .matches(&s, &sh_exp);
 
         Ok(JsValue::from(matches))
     }
@@ -460,6 +498,87 @@ impl PACEnvFunctionsWrapper {
 mod tests {
     use super::super::exec::*;
     use crate::CollectionValue;
+
+    use super::{PACEnvFunctionsWrapper, ShellPatterns};
+    use boa_engine::{Context, Source};
+
+    #[test]
+    fn shell_patterns_match_globset_and_bound_storage() {
+        let cache = ShellPatterns::default();
+        for pattern in [
+            "",
+            "[",
+            "*.example",
+            "a?b",
+            "a/[0-9]",
+            "{one,two}",
+            "路径/*",
+            r"a\*",
+        ] {
+            for value in [
+                "",
+                "x.example",
+                "X.EXAMPLE",
+                "a/b",
+                "a/3",
+                "one",
+                "路径/a/b",
+                "a*",
+            ] {
+                let expected = !value.is_empty()
+                    && !pattern.is_empty()
+                    && globset::GlobBuilder::new(pattern)
+                        .literal_separator(false)
+                        .build()
+                        .is_ok_and(|glob| glob.compile_matcher().is_match(value));
+                assert_eq!(cache.matches(value, pattern), expected, "{pattern} {value}");
+            }
+        }
+        let cache = ShellPatterns::default();
+        assert!(!cache.matches("x", "["));
+        assert!(!cache.matches("", "*"));
+        assert!(!cache.matches("x", ""));
+        let long = "a".repeat(ShellPatterns::MAX_PATTERN_BYTES + 1);
+        assert!(cache.matches(&long, &long));
+        assert!(cache.entries.borrow().is_empty());
+        for i in 0..=ShellPatterns::CAPACITY {
+            let pattern = format!("a{i}");
+            assert!(cache.matches(&pattern, &pattern));
+            assert!(!cache.matches("miss", &pattern));
+        }
+        let entries = cache.entries.borrow();
+        assert_eq!(entries.len(), ShellPatterns::CAPACITY);
+        assert_eq!(entries.front().unwrap().glob().glob(), "a1");
+    }
+
+    #[test]
+    fn shell_patterns_are_local_to_a_js_context() {
+        for _ in 0..2 {
+            let mut ctx = Context::default();
+            PACEnvFunctionsWrapper::register_env(&mut ctx).unwrap();
+            let count = |ctx: &Context| {
+                ctx.get_data::<ShellPatterns>()
+                    .unwrap()
+                    .entries
+                    .borrow()
+                    .len()
+            };
+            assert_eq!(count(&ctx), 0);
+            let result = ctx
+                .eval(Source::from_bytes(
+                    r#"
+                shExpMatch("node.example", "*.example") &&
+                !shExpMatch("node.other", "*.example") &&
+                !shExpMatch("node.example", "*.EXAMPLE")
+            "#,
+                ))
+                .unwrap();
+            assert_eq!(result.as_boolean(), Some(true));
+            assert_eq!(count(&ctx), 2);
+            assert!(ctx.eval(Source::from_bytes("shExpMatch(1, '*')")).is_err());
+            assert_eq!(count(&ctx), 2);
+        }
+    }
 
     const SRC: &str = r#"
     // Test for isPlainHostName

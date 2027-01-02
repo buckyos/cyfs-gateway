@@ -490,8 +490,56 @@ pub(crate) fn prepare_exec(fixture: &LinkedFixture) -> Result<ProcessChainLibExe
     fixture.linked.prepare_exec_lib(fixture.lib_id)
 }
 
+// Run once outside the timed loop. An early error return can otherwise look like a speedup.
+pub(crate) fn check_result(case: &str, scale: &str, result: CommandResult) {
+    let size = PHASE2_SCALES.iter().find(|s| s.label == scale).unwrap();
+    let last = size.structured_entries - 1;
+    let expected = match case {
+        EMPTY_RETURN_CASE
+        | FIRST_OK_FIRST_SUCCESS_CASE
+        | FIRST_OK_SUCCESS_CASE
+        | FIRST_OK_LAST_SUCCESS_CASE
+        | MATCH_RESULT_FLOW_CASE => "ok".to_owned(),
+        FIRST_OK_ALL_FAIL_CASE => "handled_error".to_owned(),
+        VAR_READ_FLAT_CASE => "gateway.example.comgateway.example.com".to_owned(),
+        VAR_READ_PATH_CASE => "https://gateway.example.com/service|/service".to_owned(),
+        LIST_PATH_READ_CASE => "alpha|second|gamma".to_owned(),
+        ROUTE_PREFIX_PIPELINE_CASE => format!(
+            "ood1|seg{:02}|seg{:02}",
+            size.path_segments / 2,
+            size.path_segments - 1
+        ),
+        HOST_CLASSIFY_PIPELINE_CASE => "api|[Number]".to_owned(),
+        URI_QUERY_PIPELINE_CASE => format!(
+            "/dashboard|alpha00|https://example.com/api/v1?{}",
+            build_query_string(size.query_pairs)
+        ),
+        MATCH_CAPTURE_PIPELINE_CASE => "ood1|admin".to_owned(),
+        CASE_WHEN_PIPELINE_CASE | IF_ELIF_PIPELINE_CASE => {
+            format!("route_{:02}", size.case_branches - 1)
+        }
+        LITERAL_AND_ACCESS_CASE => format!("service|tag{last:02}|v{last:02}|ood{last:02}"),
+        INVOKE_HELPER_RETURN_CASE => format!("svc-main|tag{last:02}|v{last:02}"),
+        CAPTURE_STATUS_VALUE_CASE => format!("seg{last:02}|success|[Bool]"),
+        MAP_REDUCE_EXTERNAL_VARS_CASE => format!("k{last:02}:v{last:02}:k{last:02}:v{last:02}"),
+        JS_EXECUTE_BOOL_CASE => "matched".to_owned(),
+        JS_EXECUTE_MAP_RESULT_CASE => format!("buckyos|v{last:02}"),
+        JS_EXECUTE_SET_RESULT_CASE => "ok:set".to_owned(),
+        _ => panic!("missing expected result for {case}"),
+    };
+    assert!(
+        result.as_control().is_some_and(|v| v.is_return_from_lib()),
+        "{case}/{scale}: {result:?}"
+    );
+    assert_eq!(
+        result.value_ref().as_str(),
+        Some(expected.as_str()),
+        "{case}/{scale}"
+    );
+}
+
 pub(crate) fn black_box_result(result: CommandResult) {
-    black_box(result.value());
+    black_box(result);
 }
 
 pub(crate) fn build_bench_data_dir(case_name: &str) -> Result<PathBuf, String> {
@@ -524,7 +572,7 @@ fn bench_data_dir(case_name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-async fn build_link_fixture(
+pub(crate) async fn build_link_fixture(
     case_name: &str,
     lib_id: &'static str,
     xml: &str,
@@ -685,6 +733,7 @@ fn build_first_ok_xml(candidate_count: usize, outcome: FirstOkOutcome) -> String
         )
     };
 
+    // The chain runs blocks in order. Entry must return from the lib before the helpers.
     build_process_chain_xml(&extra_blocks, &entry_body)
 }
 
@@ -913,17 +962,17 @@ fn build_process_chain_xml(extra_blocks: &str, entry_body: &str) -> String {
     build_root_xml(extra_blocks, entry_body, "")
 }
 
-fn build_root_xml(extra_blocks: &str, entry_body: &str, extra_chains: &str) -> String {
+pub(crate) fn build_root_xml(extra_blocks: &str, entry_body: &str, extra_chains: &str) -> String {
     format!(
         r#"
 <root>
     <process_chain id="main" priority="100">
-{extra_blocks}        <block id="entry">
+        <block id="entry">
             <![CDATA[
 {entry_body}
             ]]>
         </block>
-    </process_chain>
+{extra_blocks}    </process_chain>
 {extra_chains}
 </root>
 "#

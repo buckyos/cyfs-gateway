@@ -53,12 +53,18 @@ impl ProcessChain {
     }
 
     pub async fn link(&mut self, context: &ParserContextRef) -> Result<(), String> {
-        info!("Linking process chain: {}", self.id);
+        self.link_with_paths(context, &mut LinkedVarPaths::default())
+    }
 
+    pub(crate) fn link_with_paths(
+        &mut self,
+        context: &ParserContextRef,
+        paths: &mut LinkedVarPaths,
+    ) -> Result<(), String> {
+        info!("Linking process chain: {}", self.id);
         let linker = BlockCommandLinker::new(context.clone(), COMMAND_PARSER_FACTORY.clone());
-        // Link each block in the chain
         for block in &mut self.blocks {
-            linker.link(block).await?;
+            linker.link_with_paths(block, paths)?;
         }
 
         Ok(())
@@ -92,6 +98,11 @@ impl ParserContext {
         name: &str,
         command: ExternalCommandRef,
     ) -> Result<(), String> {
+        self.check_local_name(name)?;
+        self.external_commands.register(name, command)
+    }
+
+    pub(crate) fn check_local_name(&self, name: &str) -> Result<(), String> {
         // First check if the command already exists in global factory
         // Local commands should not override global commands to avoid confusion
         if EXTERNAL_COMMAND_FACTORY.get_command(name).is_some() {
@@ -100,7 +111,7 @@ impl ParserContext {
             return Err(msg);
         }
 
-        self.external_commands.register(name, command)
+        Ok(())
     }
 
     pub fn get_external_command(&self, name: &str) -> Option<ExternalCommandRef> {

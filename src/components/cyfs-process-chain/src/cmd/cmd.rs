@@ -417,10 +417,42 @@ impl CommandResult {
     }
 }
 
+/// A linked command either finishes immediately or returns the same boxed
+/// future as its async entry point. Choose once, before polling anything.
+pub enum CommandExecution<'a> {
+    Ready(Result<CommandResult, String>),
+    Async(futures::future::BoxFuture<'a, Result<CommandResult, String>>),
+}
+
 // CommandExecutor is the trait for executing a command
 #[async_trait::async_trait]
 pub trait CommandExecutor: Send + Sync {
+    /// The interpreter uses this entry point to avoid a second virtual call
+    /// for dynamic commands. Overrides must preserve the semantics of exec.
+    fn dispatch<'a>(&'a self, context: &'a Context) -> CommandExecution<'a> {
+        CommandExecution::Async(self.exec(context))
+    }
+
     async fn exec(&self, context: &Context) -> Result<CommandResult, String>;
 }
 
 pub type CommandExecutorRef = Arc<Box<dyn CommandExecutor>>;
+
+// Only use for context-free commands with immutable scalar results. Keep
+// the regular async entry point for callers outside the block interpreter.
+struct ConstantCommand(CommandResult);
+
+pub(super) fn constant_command(result: CommandResult) -> CommandExecutorRef {
+    Arc::new(Box::new(ConstantCommand(result)))
+}
+
+#[async_trait::async_trait]
+impl CommandExecutor for ConstantCommand {
+    fn dispatch<'a>(&'a self, _: &'a Context) -> CommandExecution<'a> {
+        CommandExecution::Ready(Ok(self.0.clone()))
+    }
+
+    async fn exec(&self, _: &Context) -> Result<CommandResult, String> {
+        Ok(self.0.clone())
+    }
+}

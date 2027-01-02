@@ -481,3 +481,476 @@ async fn test_js_external_console_assert_is_non_fatal() -> Result<(), String> {
 
     Ok(())
 }
+
+async fn js_scope_fixture(
+    script: &str,
+    source: &str,
+) -> Result<(HookPointEnv, ProcessChainLibExecutor), String> {
+    let hook = HookPoint::new("js-scope");
+    let xml = format!(
+        r#"<root><process_chain id="route"><block id="entry"><![CDATA[{script}]]></block></process_chain></root>"#
+    );
+    hook.load_process_chain_lib("js", 0, &xml).await?;
+    let env = HookPointEnv::new("js-scope", std::env::temp_dir());
+    env.register_js_external_command("probe", source.to_owned())
+        .await?;
+    let exec = env.link_hook_point(&hook).await?.prepare_exec_lib("js")?;
+    Ok((env, exec))
+}
+
+#[tokio::test]
+async fn js_scope_releases_after_success_and_throw() -> Result<(), String> {
+    let (_env, exec) = js_scope_fixture(
+        r#"call probe $token && return --from lib "ok";"#,
+        r#"function probe(ctx, token) {
+            if (ctx.env().get("token") !== token) return false;
+            if (token === "throw") throw new Error("expected failure");
+            return true;
+        }"#,
+    )
+    .await?;
+    for token in ["ok", "throw", "again"] {
+        let fork = exec.fork();
+        let weak = Arc::downgrade(fork.global_env());
+        fork.global_env()
+            .create("token", CollectionValue::String(token.into()))
+            .await?;
+        let result = fork.execute_lib().await;
+        if token == "throw" {
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("Failed to call function probe")
+            );
+        } else {
+            assert_eq!(result?.value(), "ok");
+        }
+        assert!(weak.upgrade().is_none(), "JS retained the finished fork");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_scope_preserves_live_context_and_owned_maps_but_expires_old_fork() -> Result<(), String>
+{
+    let (_env, exec) = js_scope_fixture(
+        r#"call probe "save" $data || reject; call probe "read" $data && return --from lib "ok";"#,
+        r#"let saved, savedEnv, savedMap, calls = 0;
+        function probe(ctx, action, data) {
+            if (action === "save") {
+                if (saved) {
+                    try { saved.env().get("token"); return false; } catch (_) {}
+                    try { savedEnv.get("token"); return false; } catch (_) {}
+                    if (savedMap.get("key") !== "value") return false;
+                }
+                saved = ctx;
+                savedEnv = ctx.env();
+                savedMap = data;
+                calls++;
+                data.insert("key", "value");
+                return true;
+            }
+            return saved.env().get("token") === String(calls) &&
+                   savedEnv.get("data").get("key") === "value";
+        }"#,
+    )
+    .await?;
+    for token in ["1", "2", "3"] {
+        let fork = exec.fork();
+        fork.global_env()
+            .create("token", CollectionValue::String(token.into()))
+            .await?;
+        let data: MapCollectionRef = Arc::new(Box::new(MemoryMapCollection::new()));
+        fork.global_env()
+            .create("data", CollectionValue::Map(data.clone()))
+            .await?;
+        assert_eq!(fork.execute_lib().await?.value(), "ok");
+        assert_eq!(data.get("key").await?.unwrap().try_as_str()?, "value");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_scope_linked_command_survives_registration_owner() -> Result<(), String> {
+    let (owner, exec) = js_scope_fixture(
+        r#"call probe && return --from lib "ok";"#,
+        "let n = 0; function probe(ctx) { return ++n <= 2; }",
+    )
+    .await?;
+    drop(owner);
+    for _ in 0..2 {
+        assert_eq!(exec.fork().execute_lib().await?.value(), "ok");
+    }
+    Ok(())
+}
+
+#[test]
+fn js_worker_leaves_tokio_blocking_pool_available() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (_owner, _exec) = js_scope_fixture("call probe;", "function probe(ctx) {return true;}")
+            .await
+            .unwrap();
+        // A permanent blocking join on the live JS worker would prevent this
+        // independent task from starting until the environment is dropped.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::task::spawn_blocking(|| ()),
+        )
+        .await
+        .expect("blocking pool occupied by JS executor")
+        .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn js_worker_explicit_finalize_stops_linked_commands() -> Result<(), String> {
+    let factory = ExternalCommandFactory::new();
+    factory
+        .register_js_external_command("probe", "function probe(ctx) {return true;}".into())
+        .await?;
+    let hook = HookPoint::new("js-stop");
+    hook.load_process_chain_lib("js", 0, r#"<root><process_chain id="route"><block id="entry">call probe;</block></process_chain></root>"#).await?;
+    let env = HookPointEnv::new("js-stop", std::env::temp_dir());
+    env.register_external_command("probe", factory.get_command("probe").unwrap())?;
+    let exec = env.link_hook_point(&hook).await?.prepare_exec_lib("js")?;
+    exec.fork().execute_lib().await?;
+    factory.finalize();
+    assert!(exec.fork().execute_lib().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_stats_only_track_selected_executions_and_distinguish_exceptions() -> Result<(), String>
+{
+    let env = HookPointEnv::new("js-stats", std::env::temp_dir());
+    let stats = JsRuntimeStats::default();
+    env.register_js_external_command("untracked", "function untracked() {return true;}".into())
+        .await?;
+    env.register_js_external_command_with_stats(
+        "unused",
+        "function unused() {}".into(),
+        Some(&stats),
+    )
+    .await?;
+    assert!(
+        env.register_js_external_command_with_stats("bad", "function {".into(), Some(&stats))
+            .await
+            .is_err()
+    );
+    env.register_js_external_command_with_stats(
+        "check_js",
+        r#"
+        function check_js(ctx, token) {
+            if (token === "throw") throw new Error("private-error");
+            if (token === "getter") return {get state() {throw new Error("private-getter");}};
+            if (token === "invalid") return 123;
+            return token !== "deny";
+        }"#
+        .into(),
+        Some(&stats),
+    )
+    .await?;
+    let hook = HookPoint::new("js-stats");
+    hook.load_process_chain_lib(
+        "js",
+        0,
+        r#"<root><process_chain id="route"><block id="entry"><![CDATA[
+        call untracked;
+        call check_js $token && return --from lib "ok";
+        return --from lib "denied";
+    ]]></block></process_chain></root>"#,
+    )
+    .await?;
+    let exec = env.link_hook_point(&hook).await?.prepare_exec_lib("js")?;
+    drop(env);
+    let before = stats.snapshot();
+    assert_eq!(before.commands.len(), 2);
+    assert_eq!(before.commands["check_js"].calls, 0);
+    for token in [
+        "private-input",
+        "deny",
+        "throw",
+        "getter",
+        "invalid",
+        "again",
+    ] {
+        let fork = exec.fork();
+        fork.global_env()
+            .create("token", CollectionValue::String(token.into()))
+            .await?;
+        let result = fork.execute_lib().await;
+        match token {
+            "deny" => assert_eq!(result?.value(), "denied"),
+            "throw" | "getter" | "invalid" => assert!(result.is_err()),
+            _ => assert_eq!(result?.value(), "ok"),
+        }
+    }
+    let after = stats.clone().snapshot();
+    assert_eq!(before.generation, after.generation);
+    assert_eq!(after.commands["unused"].calls, 0);
+    let calls = &after.commands["check_js"];
+    assert_eq!(
+        (calls.calls, calls.errors, calls.exceptions, calls.panics),
+        (6, 3, 2, 0)
+    );
+    assert!(calls.calls_per_second.is_finite() && calls.calls_per_second > 0.0);
+    assert_eq!(calls.queue_wait.buckets.iter().sum::<u64>(), 6);
+    assert_eq!(calls.execution.buckets.iter().sum::<u64>(), 6);
+    assert!(!serde_json::to_string(&after).unwrap().contains("private-"));
+    assert_eq!(stats.snapshot().commands["check_js"].calls, 6);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn js_stats_concurrent_forks_and_snapshots_are_isolated() -> Result<(), String> {
+    let stats = JsRuntimeStats::default();
+    let other = JsRuntimeStats::default();
+    let factory = ExternalCommandFactory::new();
+    let src = "function probe(ctx) { return true; }";
+    factory
+        .register_js_external_command_with_stats("probe", src.into(), Some(&stats))
+        .await?;
+    let env = HookPointEnv::new("js-stats", std::env::temp_dir());
+    env.register_external_command("probe", factory.get_command("probe").unwrap())?;
+    let hook = HookPoint::new("js-stats");
+    hook.load_process_chain_lib(
+        "js",
+        0,
+        r#"<root><process_chain id="route"><block id="entry"><![CDATA[
+        call probe && return --from lib "ok";
+    ]]></block></process_chain></root>"#,
+    )
+    .await?;
+    let exec = Arc::new(env.link_hook_point(&hook).await?.prepare_exec_lib("js")?);
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let exec = exec.clone();
+        let reader = stats.clone();
+        tasks.spawn(async move {
+            for _ in 0..64 {
+                let result = exec.fork().execute_lib().await.unwrap();
+                assert_eq!(result.value(), "ok");
+                let snap = reader.snapshot();
+                let command = &snap.commands["probe"];
+                for latency in [&command.execution, &command.queue_wait] {
+                    assert_eq!(latency.buckets.iter().sum::<u64>(), command.calls);
+                    assert!(latency.total_ns >= latency.max_ns);
+                }
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    let snap = stats.snapshot();
+    assert_eq!(snap.commands["probe"].calls, 512);
+    assert_eq!(snap.commands["probe"].errors, 0);
+    assert_ne!(snap.generation, other.snapshot().generation);
+    assert!(other.snapshot().commands.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_saved_environment_uses_its_own_scopes_across_blocks() -> Result<(), String> {
+    let hook = HookPoint::new("blocks");
+    hook.load_process_chain_lib(
+        "js",
+        0,
+        r#"
+        <root><process_chain id="route">
+            <block id="one"><![CDATA[
+                local scratch="first";
+                call probe "save" || reject;
+                call probe "same" || reject;
+            ]]></block>
+            <block id="two"><![CDATA[
+                local scratch="second";
+                local title="shadow";
+                call probe "next" || reject;
+                return --from lib $scratch;
+            ]]></block>
+        </process_chain></root>
+    "#,
+    )
+    .await?;
+    let env = HookPointEnv::new("blocks", std::env::temp_dir());
+    env.register_js_external_command(
+        "probe",
+        r#"
+        let saved, old;
+        function probe(ctx, phase) {
+            if (phase === "save") {
+                saved = ctx; old = ctx.env();
+                return old.create("counter", "one", "chain");
+            }
+            if (phase === "same") {
+                return old.get("scratch") === "first" &&
+                       old.get("scratch", "block") === "first";
+            }
+            if (old.get("title") !== "global" || old.get("counter") !== "one" ||
+                saved.env().get("title", "global") !== "global" ||
+                ctx.env().get("title") !== "shadow" || old.get("scratch") != null) return false;
+            for (const op of [
+                () => old.get("scratch", "block"),
+                () => old.set("scratch", "bad", "block"),
+                () => old.remove("scratch", "block"),
+                () => old.create("scratch", "bad", "block")
+            ]) {
+                try { op(); return false; }
+                catch (e) { if (!String(e).includes("expired")) throw e; }
+            }
+            old.set("title", "changed", "global");
+            old.set("counter", "two", "chain");
+            return ctx.env().get("counter") === "two" &&
+                   ctx.env().get("title") === "shadow" &&
+                   ctx.env().get("title", "global") === "changed";
+        }
+    "#
+        .into(),
+    )
+    .await?;
+    let template = env.link_hook_point(&hook).await?.prepare_exec_lib("js")?;
+    for _ in 0..3 {
+        let run = template.fork();
+        run.global_env()
+            .create("title", CollectionValue::String("global".into()))
+            .await?;
+        let weak = Arc::downgrade(run.global_env());
+        assert_eq!(run.execute_lib().await?.value(), "second");
+        assert!(weak.upgrade().is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_stream_view_releases_the_standalone_process_chain_request() -> Result<(), String> {
+    let (_owner, template) = js_scope_fixture(
+        r#"call probe $REQ && return --from lib "ok";"#,
+        r#"let saved;
+           function probe(ctx, req) {
+               if (saved) {
+                   try { saved.get("source_addr"); return false; }
+                   catch(e) { if (!String(e).includes("expired")) throw e; }
+               }
+               saved = req;
+               return req.get("source_addr") === "192.0.2.8:8000";
+           }"#,
+    )
+    .await?;
+    for _ in 0..2 {
+        let (io, _peer) = tokio::io::duplex(64);
+        let view = StreamRequestMap::new(StreamRequest::new(
+            Box::new(io),
+            "192.0.2.8:8000".parse().unwrap(),
+        ));
+        let fork = template.fork();
+        assert!(view.register(fork.global_env()).await?);
+        assert_eq!(fork.execute_lib().await?.value(), "ok");
+        drop(view.into_request()?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_failed_registration_is_invisible_to_both_collectors_and_keeps_original()
+-> Result<(), String> {
+    use super::external::AddCommand;
+    let factory = ExternalCommandFactory::new();
+    let env = HookPointEnv::new("duplicate", std::env::temp_dir());
+    let native: ExternalCommandRef = Arc::new(Box::new(AddCommand::new()));
+    factory.register("probe", native.clone())?;
+    env.register_external_command("probe", native.clone())?;
+    let stats = JsRuntimeStats::default();
+    let src = "function probe(ctx) { return true; }";
+    for error in [
+        factory
+            .register_js_external_command_with_stats("probe", src.into(), Some(&stats))
+            .await
+            .unwrap_err(),
+        env.register_js_external_command_with_stats("probe", src.into(), Some(&stats))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.contains("already exists"), "{error}");
+    }
+    assert!(stats.snapshot().commands.is_empty());
+    assert!(Arc::ptr_eq(&native, &factory.get_command("probe").unwrap()));
+    assert!(Arc::ptr_eq(
+        &native,
+        &env.get_external_command("probe").unwrap()
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_only_successful_registration_publishes_stats_even_after_retry() -> Result<(), String> {
+    let env = HookPointEnv::new("race", std::env::temp_dir());
+    let a = JsRuntimeStats::default();
+    let b = JsRuntimeStats::default();
+    assert!(
+        env.register_js_external_command_with_stats("probe", "function invalid(".into(), Some(&a))
+            .await
+            .is_err()
+    );
+    assert!(env.get_external_command("probe").is_none());
+    assert!(a.snapshot().commands.is_empty());
+    let source = "function probe(ctx) { return true; }";
+    let (one, two) = tokio::join!(
+        env.register_js_external_command_with_stats("probe", source.into(), Some(&a)),
+        env.register_js_external_command_with_stats("probe", source.into(), Some(&b)),
+    );
+    assert_ne!(one.is_ok(), two.is_ok());
+    let (winner, loser) = if one.is_ok() { (&a, &b) } else { (&b, &a) };
+    assert!(loser.snapshot().commands.is_empty());
+    assert_eq!(winner.snapshot().commands["probe"].calls, 0);
+    let hook = HookPoint::new("race");
+    hook.load_process_chain_lib(
+        "lib",
+        0,
+        r#"<root><process_chain id="main"><block id="b"><![CDATA[
+        call probe && return --from lib "ok";
+    ]]></block></process_chain></root>"#,
+    )
+    .await?;
+    assert_eq!(
+        env.link_hook_point(&hook)
+            .await?
+            .execute_lib("lib")
+            .await?
+            .value(),
+        "ok"
+    );
+    assert_eq!(winner.snapshot().commands["probe"].calls, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_rechecks_an_owned_map_if_the_host_adds_a_request_later() -> Result<(), String> {
+    let (_owner, template) = js_scope_fixture(
+        r#"call probe $data && return --from lib "ok";"#,
+        r#"let saved;
+           function probe(ctx, data) {
+               if (!saved) { saved = data; return true; }
+               try { saved.get("late"); return false; }
+               catch (e) { return String(e).includes("expired"); }
+           }"#,
+    )
+    .await?;
+    let original = MemoryMapCollection::new_ref();
+    for data in [original.clone(), MemoryMapCollection::new_ref()] {
+        let run = template.fork();
+        run.global_env()
+            .create("data", CollectionValue::Map(data))
+            .await?;
+        assert_eq!(run.execute_lib().await?.value(), "ok");
+        let req: MapCollectionRef =
+            Arc::new(Box::new(StreamRequestMap::new(StreamRequest::default())));
+        original.insert("late", CollectionValue::Map(req)).await?;
+    }
+    Ok(())
+}

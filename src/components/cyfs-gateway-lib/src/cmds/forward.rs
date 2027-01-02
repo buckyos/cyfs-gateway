@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -18,11 +20,46 @@ struct UpstreamNode {
     weight: u32,
 }
 
+struct PreparedForward {
+    matches: clap::ArgMatches,
+    inline: Option<(String, Vec<UpstreamNode>)>,
+}
+
+// Only a bare, valid, literal destination can bypass runtime selection. Keep
+// the original token for checking the actual argument (including its weight).
+enum ForwardCall {
+    Single { spec: String, decision: String },
+    General(PreparedForward),
+}
+
+impl PreparedForward {
+    fn accepts(&self, args: &[CollectionValue], origin: &CommandArgs) -> bool {
+        // Mirror build_parse_args. Maps and other non-strings use the source
+        // token. A lone positional URL is read by index, so its text can vary
+        // unless it could be an option. Reparse any other changed string.
+        args.len() == origin.len()
+            && args
+                .iter()
+                .zip(origin.iter())
+                .enumerate()
+                .all(|(i, (value, source))| {
+                    value.as_str().is_none_or(|text| {
+                        text == source.as_str()
+                            || (args.len() == 2
+                                && i == 1
+                                && self.inline.is_none()
+                                && self.matches.index_of("dest_urls") == Some(i)
+                                && !text.starts_with('-'))
+                    })
+                })
+    }
+}
+
 pub struct Forward {
-    name: String,
-    cmd: Command,
-    rr_counter: AtomicUsize,
-    selector: ForwardSelector,
+    cmd: Arc<Command>,
+    rr_counter: Arc<AtomicUsize>,
+    selector: Arc<ForwardSelector>,
+    prepared: Option<ForwardCall>,
 }
 
 impl Forward {
@@ -145,15 +182,15 @@ Examples:
                     .num_args(0..),
             );
         Self {
-            name: "forward".to_string(),
-            cmd,
-            rr_counter: AtomicUsize::new(0),
-            selector: ForwardSelector::new(),
+            cmd: Arc::new(cmd),
+            rr_counter: Arc::new(AtomicUsize::new(0)),
+            selector: Arc::new(ForwardSelector::new()),
+            prepared: None,
         }
     }
 
     pub fn name(&self) -> &str {
-        self.name.as_str()
+        self.cmd.get_name()
     }
 
     fn parse_upstream(spec: &str) -> Result<UpstreamNode, String> {
@@ -364,7 +401,11 @@ Examples:
         Ok(Some(map.clone()))
     }
 
-    fn weighted_round_robin(&self, upstreams: &[UpstreamNode]) -> Result<String, String> {
+    fn single_decision(url: &str) -> String {
+        [FORWARD_CMD, " \"", url, "\""].concat()
+    }
+
+    fn weighted_round_robin<'a>(&self, upstreams: &'a [UpstreamNode]) -> Result<&'a str, String> {
         let gcd = upstreams.iter().fold(0u32, |acc, node| {
             if acc == 0 {
                 node.weight
@@ -407,7 +448,7 @@ Examples:
 
             current_weights[selected_index] -= total_weight_isize;
             if step == target_step {
-                return Ok(upstreams[selected_index].url.clone());
+                return Ok(&upstreams[selected_index].url);
             }
         }
 
@@ -469,12 +510,12 @@ Examples:
         None
     }
 
-    async fn select_upstream(
+    async fn select_upstream<'a>(
         &self,
         context: &Context,
         algo: &str,
-        upstreams: &[UpstreamNode],
-    ) -> Result<String, String> {
+        upstreams: &'a [UpstreamNode],
+    ) -> Result<&'a str, String> {
         match algo {
             "round_robin" => self.weighted_round_robin(upstreams),
             "ip_hash" => {
@@ -498,7 +539,7 @@ Examples:
                 for node in upstreams {
                     let w = node.weight as usize;
                     if cursor < w {
-                        return Ok(node.url.clone());
+                        return Ok(&node.url);
                     }
                     cursor -= w;
                 }
@@ -807,18 +848,11 @@ Examples:
 
         Ok(plan)
     }
-}
 
-#[async_trait::async_trait]
-impl ExternalCommand for Forward {
-    fn help(&self, name: &str, help_type: CommandHelpType) -> String {
-        assert_eq!(self.cmd.get_name(), name);
-        command_help(help_type, &self.cmd)
-    }
-
-    fn check(&self, args: &CommandArgs) -> Result<(), String> {
+    fn checked_args(&self, args: &CommandArgs) -> Result<PreparedForward, String> {
         let matches = self
             .cmd
+            .as_ref()
             .clone()
             .try_get_matches_from(args.as_str_list())
             .map_err(|e| {
@@ -832,7 +866,14 @@ impl ExternalCommand for Forward {
             .map(|values| values.map(|s| s.to_string()).collect::<Vec<_>>())
             .unwrap_or_default();
 
-        let (_algo, upstream_specs) = Self::split_algo_and_upstreams(dest_urls)?;
+        // Only retain nodes when clap's positional indices point to the same
+        // literal strings that collect_inline_upstream_specs will read.
+        let literal_urls = matches.indices_of("dest_urls").into_iter().flatten()
+            .zip(&dest_urls)
+            .all(|(index, value)| {
+                matches!(args.get(index), Some(CommandArg::Literal(s) | CommandArg::StringLiteral(s)) if s == value)
+            });
+        let (algo, upstream_specs) = Self::split_algo_and_upstreams(dest_urls)?;
         let has_map = matches.index_of("upstream_map").is_some();
         let has_backup_map = matches.index_of("backup_map").is_some();
 
@@ -840,9 +881,15 @@ impl ExternalCommand for Forward {
             return Err("forward requires at least one upstream or --map".to_string());
         }
 
-        if upstream_specs.len() > 1 {
-            Self::parse_upstreams(upstream_specs)?;
-        }
+        let nodes = if upstream_specs.len() > 1 {
+            Some(Self::parse_upstreams(upstream_specs)?)
+        } else if literal_urls && !upstream_specs.is_empty() {
+            // Single URL errors have always been deferred until execution.
+            Self::parse_upstreams(upstream_specs).ok()
+        } else {
+            None
+        };
+        let inline = nodes.filter(|_| literal_urls).map(|nodes| (algo, nodes));
 
         if let Some(s) = matches.get_one::<String>("next_upstream") {
             NextUpstreamPolicy::parse_conditions(s)?;
@@ -873,7 +920,60 @@ impl ExternalCommand for Forward {
             }
         }
 
-        Ok(())
+        Ok(PreparedForward { matches, inline })
+    }
+}
+
+#[async_trait::async_trait]
+impl ExternalCommand for Forward {
+    fn help(&self, name: &str, help_type: CommandHelpType) -> String {
+        assert_eq!(self.cmd.get_name(), name);
+        command_help(help_type, &self.cmd)
+    }
+
+    fn check(&self, args: &CommandArgs) -> Result<(), String> {
+        self.checked_args(args).map(|_| ())
+    }
+
+    fn prepare(&self, args: &CommandArgs) -> Result<Option<ExternalCommandRef>, String> {
+        let checked = self.checked_args(args)?;
+        let prepared = if let [_, spec] = args.as_slice()
+            && let Some((_, nodes)) = &checked.inline
+            && let [node] = nodes.as_slice()
+        {
+            ForwardCall::Single {
+                spec: spec.as_str().to_owned(),
+                decision: Self::single_decision(&node.url),
+            }
+        } else {
+            ForwardCall::General(checked)
+        };
+        Ok(Some(Arc::new(Box::new(Self {
+            cmd: self.cmd.clone(),
+            rr_counter: self.rr_counter.clone(),
+            selector: self.selector.clone(),
+            prepared: Some(prepared),
+        }))))
+    }
+
+    fn try_exec_ready(
+        &self,
+        _context: &Context,
+        args: &[CollectionValue],
+        origin_args: &CommandArgs,
+    ) -> Option<Result<CommandResult, String>> {
+        let Some(ForwardCall::Single { spec, decision }) = &self.prepared else {
+            return None;
+        };
+        if origin_args.len() != 2
+            || !matches!(args, [_, CollectionValue::String(url)] if url == spec)
+        {
+            return None;
+        }
+        Some(Ok(CommandResult::return_with_string(
+            CommandControlLevel::Lib,
+            decision.clone(),
+        )))
     }
 
     async fn exec(
@@ -882,41 +982,66 @@ impl ExternalCommand for Forward {
         args: &[CollectionValue],
         origin_args: &CommandArgs,
     ) -> Result<CommandResult, String> {
-        let parse_args = Self::build_parse_args(args, origin_args)?;
-
-        let matches = self
-            .cmd
-            .clone()
-            .try_get_matches_from(&parse_args)
-            .map_err(|e| {
-                let msg = format!("Invalid forward command: {:?}, {}", args, e);
-                error!("{}", msg);
-                msg
-            })?;
-
-        let dest_urls = Self::collect_inline_upstream_specs(args, &matches)?;
-        let primary_map = Self::collect_map_arg(args, &matches, "upstream_map")?;
-        let backup_map = Self::collect_map_arg(args, &matches, "backup_map")?;
-        let server_map = Self::collect_map_arg(args, &matches, "server_map")?;
-
-        let (algo, inline_upstream_specs) = Self::split_algo_and_upstreams(dest_urls)?;
-        let inline_nodes = if inline_upstream_specs.is_empty() {
-            Vec::new()
-        } else {
-            Self::parse_upstreams(inline_upstream_specs)?
+        // Direct async callers must apply the same single-target guard.
+        if let Some(result) = self.try_exec_ready(context, args, origin_args) {
+            return result;
+        }
+        let runtime;
+        let (matches, inline) = match &self.prepared {
+            Some(ForwardCall::General(p)) if p.accepts(args, origin_args) => {
+                (&p.matches, p.inline.as_ref())
+            }
+            _ => {
+                let parse_args = Self::build_parse_args(args, origin_args)?;
+                runtime = self
+                    .cmd
+                    .as_ref()
+                    .clone()
+                    .try_get_matches_from(&parse_args)
+                    .map_err(|e| {
+                        let msg = format!("Invalid forward command: {:?}, {}", args, e);
+                        error!("{}", msg);
+                        msg
+                    })?;
+                (&runtime, None)
+            }
         };
 
-        let want_group = Self::group_options_present(&matches)
-            || matches!(algo.as_str(), "hash" | "consistent_hash" | "least_time");
+        let dest_urls = if inline.is_some() {
+            Vec::new()
+        } else {
+            Self::collect_inline_upstream_specs(args, matches)?
+        };
+        let primary_map = Self::collect_map_arg(args, matches, "upstream_map")?;
+        let backup_map = Self::collect_map_arg(args, matches, "backup_map")?;
+        let server_map = Self::collect_map_arg(args, matches, "server_map")?;
+
+        // Ordinary selection only reads prepared nodes. A group owns its plan,
+        // and mixing inline targets with a live map needs a private buffer.
+        let (algo, inline_nodes): (Cow<'_, str>, Cow<'_, [UpstreamNode]>) = match inline {
+            Some((algo, nodes)) => (Cow::Borrowed(algo), Cow::Borrowed(nodes)),
+            None => {
+                let (algo, specs) = Self::split_algo_and_upstreams(dest_urls)?;
+                let nodes = if specs.is_empty() {
+                    Vec::new()
+                } else {
+                    Self::parse_upstreams(specs)?
+                };
+                (Cow::Owned(algo), Cow::Owned(nodes))
+            }
+        };
+
+        let want_group = Self::group_options_present(matches)
+            || matches!(algo.as_ref(), "hash" | "consistent_hash" | "least_time");
         let force_group = matches.get_flag("force_group");
 
         if want_group {
             let plan = self
                 .build_group_plan(
                     context,
-                    &matches,
-                    algo.as_str(),
-                    inline_nodes,
+                    matches,
+                    &algo,
+                    inline_nodes.into_owned(),
                     primary_map,
                     backup_map,
                     server_map,
@@ -926,10 +1051,9 @@ impl ExternalCommand for Forward {
             // backward compatibility with executors that haven't been
             // upgraded yet, unless --force-group is set.
             if plan.is_single_url() && !force_group {
-                let url = plan.candidates[0].url.clone();
                 return Ok(CommandResult::return_with_string(
                     CommandControlLevel::Lib,
-                    format!(r#"{} "{}""#, FORWARD_CMD, url),
+                    Self::single_decision(&plan.candidates[0].url),
                 ));
             }
             let encoded = plan.encode()?;
@@ -942,7 +1066,12 @@ impl ExternalCommand for Forward {
         // Legacy single-URL selection path.
         let mut upstreams = inline_nodes;
         if let Some(map) = primary_map {
-            upstreams.extend(Self::parse_upstream_map(&map).await?);
+            let mapped = Self::parse_upstream_map(&map).await?;
+            if upstreams.is_empty() {
+                upstreams = Cow::Owned(mapped);
+            } else if !mapped.is_empty() {
+                upstreams.to_mut().extend(mapped);
+            }
         }
 
         if upstreams.is_empty() {
@@ -950,15 +1079,14 @@ impl ExternalCommand for Forward {
         }
 
         let selected = if upstreams.len() == 1 {
-            upstreams[0].url.clone()
+            upstreams[0].url.as_str()
         } else {
-            self.select_upstream(context, algo.as_str(), upstreams.as_slice())
-                .await?
+            self.select_upstream(context, &algo, &upstreams).await?
         };
 
         Ok(CommandResult::return_with_string(
             CommandControlLevel::Lib,
-            format!(r#"{} "{}""#, FORWARD_CMD, selected),
+            Self::single_decision(selected),
         ))
     }
 }
@@ -1029,6 +1157,245 @@ mod tests {
 
     const FIRST_UPSTREAM: &str = "tcp:///10.0.0.1:1000";
     const SECOND_UPSTREAM: &str = "tcp:///10.0.0.2:1000";
+
+    async fn link_forward(script: &str) -> ProcessChainLibExecutor {
+        let hook = HookPoint::new("forward");
+        let xml = format!(
+            r#"<root><process_chain id="main"><block id="entry"><![CDATA[{script}]]></block></process_chain></root>"#
+        );
+        hook.load_process_chain_lib("routes", 0, &xml)
+            .await
+            .unwrap();
+        let env = HookPointEnv::new("forward", std::env::temp_dir());
+        env.register_external_command("forward", Arc::new(Box::new(Forward::new())))
+            .unwrap();
+        env.link_hook_point(&hook)
+            .await
+            .unwrap()
+            .prepare_exec_lib("routes")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn prepared_single_rechecks_the_supplied_value() {
+        let exec = link_forward("return dummy;").await;
+        let args = CommandArgs::new(vec![
+            CommandArg::Literal("forward".into()),
+            CommandArg::StringLiteral(FIRST_UPSTREAM.into()),
+        ]);
+        let prepared = Forward::new().prepare(&args).unwrap().unwrap();
+        for url in [FIRST_UPSTREAM, SECOND_UPSTREAM, FIRST_UPSTREAM] {
+            let values = [
+                CollectionValue::String("forward".into()),
+                CollectionValue::String(url.into()),
+            ];
+            let ready = prepared.try_exec_ready(exec.context(), &values, &args);
+            assert_eq!(ready.is_some(), url == FIRST_UPSTREAM);
+            if let Some(result) = ready {
+                assert_eq!(result.unwrap().value(), format!(r#"forward "{url}""#));
+            }
+            let ret = prepared.exec(exec.context(), &values, &args).await.unwrap();
+            assert!(ret.as_control().unwrap().is_return_from_lib());
+            assert_eq!(ret.value(), format!(r#"forward "{url}""#));
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_single_forward_preserves_action_weight_and_original_url() {
+        let url = "http://EXAMPLE.test:8080/a%20b?q=1";
+        for script in [
+            format!(r#"forward "{url}";"#),
+            format!(r#"call forward "{url},weight=4";"#),
+            format!(r#"forward round_robin "{url}";"#),
+        ] {
+            let exec = link_forward(&script).await;
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..16 {
+                let fork = exec.fork();
+                tasks.spawn(async move {
+                    let result = fork.execute_lib().await.unwrap();
+                    assert!(result.as_control().unwrap().is_return_from_lib());
+                    assert_eq!(result.value(), format!(r#"forward "{url}""#));
+                });
+            }
+            while let Some(task) = tasks.join_next().await {
+                task.unwrap();
+            }
+        }
+        let script = format!(r#"forward round_robin --force-group "{url}";"#);
+        let result = link_forward(&script).await.execute_lib().await.unwrap();
+        let parts = shlex::split(result.value_ref().as_str().unwrap()).unwrap();
+        assert_eq!(parts[0], FORWARD_GROUP_CMD);
+        assert_eq!(
+            ForwardPlan::decode(&parts[1]).unwrap().candidates[0].url,
+            url
+        );
+    }
+
+    #[tokio::test]
+    async fn linked_forward_preserves_round_robin_across_forks_and_call_sites() {
+        let script = format!(
+            r#"
+            eq $site "a" && forward round_robin "{FIRST_UPSTREAM}" "{SECOND_UPSTREAM}";
+            call forward round_robin "{FIRST_UPSTREAM}" "{SECOND_UPSTREAM}";
+        "#
+        );
+        let exec = link_forward(&script).await;
+        for (site, url) in [
+            ("a", FIRST_UPSTREAM),
+            ("b", SECOND_UPSTREAM),
+            ("b", FIRST_UPSTREAM),
+        ] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("site", CollectionValue::String(site.into()))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await.unwrap();
+            assert!(result.as_control().unwrap().is_return_from_lib());
+            assert_eq!(result.value(), format!(r#"forward "{url}""#));
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_reads_live_maps_and_keeps_inline_nodes_first() {
+        for (script, targets, expected) in [
+            (
+                "forward round_robin --map $pool;".to_owned(),
+                [SECOND_UPSTREAM, FIRST_UPSTREAM, SECOND_UPSTREAM],
+                [SECOND_UPSTREAM, FIRST_UPSTREAM, SECOND_UPSTREAM],
+            ),
+            (
+                format!(r#"forward round_robin "{FIRST_UPSTREAM}" --map $pool;"#),
+                [SECOND_UPSTREAM; 3],
+                [FIRST_UPSTREAM, SECOND_UPSTREAM, FIRST_UPSTREAM],
+            ),
+        ] {
+            let exec = link_forward(&script).await;
+            for (target, url) in targets.into_iter().zip(expected) {
+                let fork = exec.fork();
+                let pool = MemoryMapCollection::new_ref();
+                pool.insert(target, CollectionValue::String("1".into()))
+                    .await
+                    .unwrap();
+                fork.global_env()
+                    .create("pool", CollectionValue::Map(pool))
+                    .await
+                    .unwrap();
+                let result = fork.execute_lib().await.unwrap();
+                assert!(result.as_control().unwrap().is_return_from_lib());
+                assert_eq!(result.value(), format!(r#"forward "{url}""#));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_rechecks_runtime_options_and_destinations() {
+        let exec = link_forward("forward $target;").await;
+        for value in [FIRST_UPSTREAM, "--bad-flag", SECOND_UPSTREAM] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("target", CollectionValue::String(value.into()))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await;
+            if value.starts_with('-') {
+                assert!(result.unwrap_err().contains("Invalid forward command"));
+            } else {
+                assert_eq!(result.unwrap().value(), format!(r#"forward "{value}""#));
+            }
+        }
+
+        let exec = link_forward("forward round_robin --map $pool;").await;
+        for url in [FIRST_UPSTREAM, SECOND_UPSTREAM] {
+            let fork = exec.fork();
+            let pool = MemoryMapCollection::new_ref();
+            pool.insert(url, CollectionValue::String("1".into()))
+                .await
+                .unwrap();
+            fork.global_env()
+                .create("pool", CollectionValue::Map(pool))
+                .await
+                .unwrap();
+            assert_eq!(
+                fork.execute_lib().await.unwrap().value(),
+                format!(r#"forward "{url}""#)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_group_keeps_request_hash_key_and_retry_policy() {
+        let script = format!(
+            r#"forward hash --hash-key $key --next-upstream "error,timeout" --tries 2 "{FIRST_UPSTREAM}" "{SECOND_UPSTREAM}";"#
+        );
+        let exec = link_forward(&script).await;
+        for key in ["alice", "bob"] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("key", CollectionValue::String(key.into()))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await.unwrap();
+            let parts = shlex::split(result.value_ref().as_str().unwrap()).unwrap();
+            assert_eq!(parts[0], FORWARD_GROUP_CMD);
+            let plan = ForwardPlan::decode(&parts[1]).unwrap();
+            assert_eq!(plan.hash_key_value.as_deref(), Some(key));
+            assert_eq!(plan.next_upstream.tries, 2);
+            assert_eq!(plan.candidates.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_static_group_selects_again_per_request() {
+        let script = format!(
+            r#"forward round_robin --force-group --tries 2 "{FIRST_UPSTREAM}" "{SECOND_UPSTREAM}";"#
+        );
+        let exec = link_forward(&script).await;
+        for url in [FIRST_UPSTREAM, SECOND_UPSTREAM, FIRST_UPSTREAM] {
+            let result = exec.fork().execute_lib().await.unwrap();
+            let parts = shlex::split(result.value_ref().as_str().unwrap()).unwrap();
+            assert_eq!(parts[0], FORWARD_GROUP_CMD);
+            let plan = ForwardPlan::decode(&parts[1]).unwrap();
+            assert_eq!(plan.candidates[0].url, url);
+            assert_eq!(plan.next_upstream.tries, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_requires_string_destinations() {
+        for script in ["forward 123;", "forward $target;"] {
+            let exec = link_forward(script).await;
+            exec.global_env()
+                .create("target", CollectionValue::Bool(true))
+                .await
+                .unwrap();
+            let err = exec.execute_lib().await.unwrap_err();
+            assert!(
+                err.contains("Invalid upstream argument at position 1: expected string"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_forward_invalid_single_url_is_lazy() {
+        let exec =
+            link_forward(r#"eq $site "skip" && return --from lib "skip"; forward "bad";"#).await;
+        for site in ["skip", "run"] {
+            let fork = exec.fork();
+            fork.global_env()
+                .create("site", CollectionValue::String(site.into()))
+                .await
+                .unwrap();
+            let result = fork.execute_lib().await;
+            if site == "skip" {
+                assert_eq!(result.unwrap().value(), "skip");
+            } else {
+                assert!(result.unwrap_err().contains("Invalid upstream url 'bad'"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_ip_hash_prefers_real_source_ip() {

@@ -1,4 +1,4 @@
-use super::context::Context;
+use super::context::{Context, ContextResources};
 use super::env::EnvRef;
 use super::manager::{ProcessChainLibRef, ProcessChainLinkedManagerRef};
 use super::stack::{
@@ -45,9 +45,8 @@ impl ProcessChainExecutor {
         let _block_guard = ExecPointerBlockGuard::new(context.current_pointer(), block_id)?;
 
         let block = block.unwrap();
-        let block_executer = BlockExecuter::new(&block.id);
         let block_context = context.fork_block();
-        let result = block_executer.execute_block(block, &block_context).await?;
+        let result = BlockExecuter::run_block(&block.id, block, &block_context).await?;
 
         Ok(result)
     }
@@ -70,9 +69,8 @@ impl ProcessChainExecutor {
         for block in blocks {
             let _block_guard = ExecPointerBlockGuard::new(context.current_pointer(), &block.id)?;
 
-            let block_executer = BlockExecuter::new(&block.id);
             let block_context = context.fork_block();
-            let result = block_executer.execute_block(block, &block_context).await?;
+            let result = BlockExecuter::run_block(&block.id, block, &block_context).await?;
             if result.is_control() {
                 // If the block execution result is a control action, we handle it immediately
                 // info!("Control action in block '{}': {:?}", block.id, result);
@@ -147,9 +145,21 @@ impl ProcessChainLibExecutor {
         hook_point_env: Option<EnvRef>,
         pipe: CommandPipe,
     ) -> Self {
+        Self::with_resources(
+            process_chain_lib,
+            ContextResources::shared(process_chain_manager, pipe),
+            hook_point_env,
+        )
+    }
+
+    pub(crate) fn with_resources(
+        process_chain_lib: ProcessChainLibRef,
+        resources: Arc<ContextResources>,
+        hook_point_env: Option<EnvRef>,
+    ) -> Self {
         let counter = Arc::new(GotoCounter::new());
         let global_env = Arc::new(Env::new(EnvLevel::Global, hook_point_env));
-        let context = Context::new(process_chain_manager, global_env, counter, pipe.clone());
+        let context = Context::with_resources(resources, global_env, counter);
 
         Self {
             process_chain_lib,
@@ -190,22 +200,13 @@ impl ProcessChainLibExecutor {
     /// Fork the executor to create a new context to execute the process chain lib or chain.
     /// The new executor will have a new global environment(include global/chain/block envs) and share the same hook point env.
     pub fn fork(&self) -> Self {
-        let counter = Arc::new(GotoCounter::new());
-
-        let hook_point_env = self.context.global_env().parent().cloned();
-        let global_env = Arc::new(Env::new(EnvLevel::Global, hook_point_env));
-        let context = Context::new(
-            self.context.process_chain_manager().clone(),
-            global_env,
-            counter,
-            self.context.pipe().clone(),
+        let fork = Self::with_resources(
+            self.process_chain_lib.clone(),
+            self.context.resources.clone(),
+            self.hook_point_env().cloned(),
         );
-        context.env().set_policy(self.context.env().policy());
-
-        Self {
-            process_chain_lib: self.process_chain_lib.clone(),
-            context,
-        }
+        fork.context.env().set_policy(self.context.env().policy());
+        fork
     }
 
     /// Consume the executor and execute the process chain lib

@@ -22,5 +22,6 @@ pub use cmd::*;
 pub use collection::*;
 pub use hook_point::*;
 pub use http::*;
+pub use js::{JsCommandStats, JsLatencyStats, JsRuntimeStats, JsRuntimeStatsSnapshot};
 pub use pipe::*;
 pub use tcp::*;
