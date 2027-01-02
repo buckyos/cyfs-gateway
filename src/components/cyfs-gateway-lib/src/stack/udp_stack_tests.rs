@@ -11,6 +11,7 @@ use crate::{
 use buckyos_kit::init_logging;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
@@ -518,6 +519,115 @@ async fn test_udp_stack_serve() {
 
     assert!(stack.get_session_count() > 0);
     wait_for_sessions_to_clear(&stack).await;
+}
+
+/// Answers with the request. "slow" takes a while and "fail" is an error.
+#[derive(Default)]
+struct SlowServer {
+    running: AtomicUsize,
+    most_running: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl DatagramServer for SlowServer {
+    async fn serve_datagram(&self, buf: &[u8], _info: DatagramInfo) -> ServerResult<Vec<u8>> {
+        let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_running.fetch_max(running, Ordering::SeqCst);
+        if buf == b"slow" {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        if buf == b"fail" {
+            return Err(crate::server_err!(crate::ServerErrorCode::InvalidData));
+        }
+        Ok(buf.to_vec())
+    }
+
+    fn id(&self) -> String {
+        "slow".to_string()
+    }
+}
+
+async fn start_slow_server(bind: &str, concurrency: u32) -> (UdpStack, Arc<SlowServer>) {
+    let chains = r#"
+- id: main
+  priority: 1
+  blocks:
+    - id: main
+      block: |
+        return "server slow";
+        "#;
+    let server = Arc::new(SlowServer::default());
+    let servers = Arc::new(ServerManager::new());
+    servers
+        .add_server(Server::Datagram(server.clone()))
+        .unwrap();
+    let stack = UdpStack::builder()
+        .id("test")
+        .bind(bind)
+        .hook_point(serde_yaml_ng::from_str(chains).unwrap())
+        .concurrency(concurrency)
+        .stack_context(build_udp_context(
+            servers,
+            TunnelManager::new(),
+            Arc::new(DefaultLimiterManager::new()),
+            StatManager::new(),
+            Some(Arc::new(GlobalProcessChains::new())),
+            None,
+        ))
+        .build()
+        .await
+        .unwrap();
+    stack.start().await.unwrap();
+    (stack, server)
+}
+
+async fn recv_text(client: &UdpSocket) -> String {
+    let mut buf = [0; 1024];
+    let len = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8(buf[..len].to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn test_udp_server_slow_answer_does_not_hold_back_the_next_one() {
+    let (stack, _server) = start_slow_server("127.0.0.1:8945", 16).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect("127.0.0.1:8945").await.unwrap();
+
+    // the first round opens the session, the second one finds it
+    for _ in 0..2 {
+        client.send(b"slow").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client.send(b"fast").await.unwrap();
+        assert_eq!(recv_text(&client).await, "fast");
+        assert_eq!(recv_text(&client).await, "slow");
+    }
+    assert_eq!(stack.get_session_count(), 1);
+
+    // an error ends the session and the next datagram starts a new one
+    client.send(b"fail").await.unwrap();
+    wait_for_sessions_to_clear(&stack).await;
+    client.send(b"again").await.unwrap();
+    assert_eq!(recv_text(&client).await, "again");
+}
+
+#[tokio::test]
+async fn test_udp_server_concurrency_limit_covers_serving() {
+    let (_stack, server) = start_slow_server("127.0.0.1:8946", 2).await;
+    let mut clients = Vec::new();
+    for _ in 0..5 {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect("127.0.0.1:8946").await.unwrap();
+        client.send(b"slow").await.unwrap();
+        clients.push(client);
+    }
+    for client in &clients {
+        assert_eq!(recv_text(client).await, "slow");
+    }
+    assert_eq!(server.most_running.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
