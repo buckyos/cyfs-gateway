@@ -158,7 +158,26 @@ TCP、TLS、RTCP 等 stream 入口只在打开目标 stream 的阶段重试。�
 
 UDP、RUDP 等 datagram 入口只在创建目标 datagram client 的阶段重试。client 创建成功并开始转发后，不会在同一个 session 内切换目标。
 
-### 3.3 HTTP 转发
+### 3.3 DNS 转发
+
+`type: dns` 的 server 在自己的 process chain 里也可以使用 `forward`，把这次 DNS 查询交给上游 DNS 服务器：
+
+```text
+forward "udp:///192.0.2.53:53";
+
+map-create backup;
+map-add backup "udp:///198.51.100.53:53" 1;
+forward round_robin "udp:///192.0.2.53:53" --backup-map $backup --next-upstream "error,timeout" --tries 2;
+```
+
+- 查询和应答都按原始报文转发，网关不解析记录，因此任何记录类型、否定应答和 EDNS 选项都不会丢失。网关不缓存应答。
+- `udp://` 跟随客户端的传输方式：客户端用 UDP 就走 UDP，用 TCP 就走 TCP。`tcp://`、`rtcp://` 等 stream scheme 总是使用带两字节长度前缀的 DNS over TCP。
+- 应答超过 UDP 客户端能接收的长度时，网关返回带 TC 标志的空应答，客户端会改用 TCP 重新查询。
+- 重试以“收到应答”为准，而不是建链成功：上游拒绝连接属于 `error`，没有应答属于 `timeout`。上游返回的 SERVFAIL 等应答码会原样交给客户端，不触发重试。
+- 总时间预算默认 5 秒，可用 `--next-upstream-timeout` 修改。条件中包含 `timeout` 时，剩余时间由剩下的候选平分。
+- 所有候选都失败时，客户端收到 SERVFAIL。
+
+### 3.4 HTTP 转发
 
 HTTP 有两种重试方式：
 

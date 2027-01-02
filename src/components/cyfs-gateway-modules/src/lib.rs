@@ -246,6 +246,7 @@ impl GatewayModule for DnsGatewayModule {
                     .map_err(|e| server_err!(ServerErrorCode::InvalidConfig, "{}", e))?;
                 Ok(Some(Arc::new(DnsServerContext::new(
                     runtime.server_manager.clone(),
+                    runtime.tunnel_manager.clone(),
                     runtime.global_process_chains.clone(),
                     runtime.js_externals.clone(),
                     runtime.global_collection_manager.clone(),

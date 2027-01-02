@@ -21,6 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
 use crate::cmd_resolve::CmdResolve;
+use crate::dns_forward::{forward_query, forward_query_group};
 use crate::map_collection_to_nameinfo;
 use anyhow::Result;
 use cyfs_gateway_lib::*;
@@ -126,6 +127,24 @@ fn nameinfo_to_rdata(record_type: &str, name_info: &NameInfo) -> Result<Vec<RDat
         _ => {
             return Err(anyhow::anyhow!("Unknown record type:{}", record_type));
         }
+    }
+}
+
+/// The response codes a process chain can answer with. `noerror` is the answer
+/// "the name exists, but not with this record type".
+fn parse_rcode(name: &str) -> ServerResult<ResponseCode> {
+    match name.to_ascii_lowercase().as_str() {
+        "noerror" => Ok(ResponseCode::NoError),
+        "formerr" => Ok(ResponseCode::FormErr),
+        "servfail" => Ok(ResponseCode::ServFail),
+        "nxdomain" => Ok(ResponseCode::NXDomain),
+        "notimp" => Ok(ResponseCode::NotImp),
+        "refused" => Ok(ResponseCode::Refused),
+        _ => Err(server_err!(
+            ServerErrorCode::InvalidParam,
+            "unknown dns rcode {}",
+            name
+        )),
     }
 }
 
@@ -373,6 +392,7 @@ impl InnerDnsRecordManager {
 pub struct ProcessChainDnsServer {
     id: String,
     server_mgr: ServerManagerWeakRef,
+    tunnel_manager: TunnelManager,
     global_process_chains: Option<GlobalProcessChainsRef>,
     global_collection_manager: Option<GlobalCollectionManagerRef>,
     executor: Arc<Mutex<ProcessChainLibExecutor>>,
@@ -486,6 +506,7 @@ impl ProcessChainDnsServer {
     pub async fn create_server(
         id: String,
         server_mgr: ServerManagerWeakRef,
+        tunnel_manager: TunnelManager,
         global_process_chains: Option<GlobalProcessChainsRef>,
         global_collection_manager: Option<GlobalCollectionManagerRef>,
         hook_point: ProcessChainConfigs,
@@ -511,6 +532,7 @@ impl ProcessChainDnsServer {
         Ok(Self {
             id,
             server_mgr,
+            tunnel_manager,
             global_process_chains,
             global_collection_manager,
             executor: Arc::new(Mutex::new(executor)),
@@ -673,9 +695,61 @@ impl ProcessChainDnsServer {
         }
     }
 
+    /// An answer that is larger than the client accepts over UDP becomes an
+    /// empty one with the TC bit, which makes the client ask again over TCP.
+    fn fit_forwarded_answer(&self, request: &Request, answer: Vec<u8>) -> ServerResult<Vec<u8>> {
+        if answer.len() <= Self::response_max_size(request) as usize {
+            return Ok(answer);
+        }
+        let mut header = Header::response_from_request(request.header());
+        header.set_truncated(true);
+        let mut buffer = Vec::with_capacity(512);
+        MessageResponseBuilder::from_message_request(request)
+            .build_no_records(header)
+            .destructive_emit(&mut BinEncoder::new(&mut buffer))
+            .map_err(into_server_err!(ServerErrorCode::EncodeError))?;
+        Ok(buffer)
+    }
+
+    /// Runs the action of `return "<action> ..."`. None if it is not a DNS action.
+    async fn run_chain_action(
+        &self,
+        request: &Request,
+        query: &[u8],
+        action: &[String],
+    ) -> Option<ServerResult<Vec<u8>>> {
+        let (cmd, arg) = match action {
+            [cmd, arg] => (cmd.as_str(), arg.as_str()),
+            _ => return None,
+        };
+        let answer = match cmd {
+            FORWARD_CMD => {
+                forward_query(&self.tunnel_manager, query, request.protocol(), arg).await
+            }
+            FORWARD_GROUP_CMD => match ForwardPlan::decode(arg) {
+                Ok(plan) => {
+                    forward_query_group(&self.tunnel_manager, query, request.protocol(), plan).await
+                }
+                Err(e) => Err(server_err!(
+                    ServerErrorCode::InvalidConfig,
+                    "invalid forward plan: {}",
+                    e
+                )),
+            },
+            "rcode" => {
+                return Some(
+                    parse_rcode(arg).and_then(|code| self.response_code_to_buffer(request, code)),
+                )
+            }
+            _ => return None,
+        };
+        Some(answer.and_then(|answer| self.fit_forwarded_answer(request, answer)))
+    }
+
     async fn handle_request<'a>(
         &self,
         request: &Request,
+        query: &[u8],
         dst_addr: Option<String>,
     ) -> ServerResult<Vec<u8>> {
         if request.op_code() != OpCode::Query {
@@ -785,6 +859,16 @@ impl ProcessChainDnsServer {
                 "{}",
                 ret.value()
             ));
+        }
+
+        // An action the chain chose itself. It comes before the status of an
+        // earlier `resolve`, so that a chain can fall back from one to the other.
+        if let Some(CommandControl::Return(ret)) = ret.as_control() {
+            if let Some(action) = ret.value.as_str().and_then(shlex::split) {
+                if let Some(response) = self.run_chain_action(request, query, &action).await {
+                    return response;
+                }
+            }
         }
 
         let structured_status = chain_env
@@ -909,11 +993,6 @@ impl ProcessChainDnsServer {
                             }
                         }
                     }
-
-                    // let cmd = list[0].as_str();
-                    // match cmd {
-                    //     "inner_service" => {}
-                    // }
                 }
             }
         }
@@ -950,7 +1029,10 @@ impl ProcessChainDnsServer {
                     .map_err(into_server_err!(ServerErrorCode::BadRequest))?;
                 let query_name = request_info.query.name().to_string();
                 let query_type = request_info.query.query_type().to_string();
-                match self.handle_request(&request, dst_addr.clone()).await {
+                match self
+                    .handle_request(&request, message_bytes, dst_addr.clone())
+                    .await
+                {
                     Ok(response) => Ok(response),
                     Err(e) => {
                         let response_code = match e.code() {
@@ -1179,6 +1261,7 @@ pub struct ProcessChainDnsServerFactory;
 #[derive(Clone)]
 pub struct DnsServerContext {
     pub server_mgr: ServerManagerWeakRef,
+    pub tunnel_manager: TunnelManager,
     pub global_process_chains: GlobalProcessChainsRef,
     pub js_externals: JsExternalsManagerRef,
     pub global_collection_manager: GlobalCollectionManagerRef,
@@ -1188,6 +1271,7 @@ pub struct DnsServerContext {
 impl DnsServerContext {
     pub fn new(
         server_mgr: ServerManagerWeakRef,
+        tunnel_manager: TunnelManager,
         global_process_chains: GlobalProcessChainsRef,
         js_externals: JsExternalsManagerRef,
         global_collection_manager: GlobalCollectionManagerRef,
@@ -1195,6 +1279,7 @@ impl DnsServerContext {
     ) -> Self {
         Self {
             server_mgr,
+            tunnel_manager,
             global_process_chains,
             js_externals,
             global_collection_manager,
@@ -1247,6 +1332,7 @@ impl ServerFactory for ProcessChainDnsServerFactory {
             ProcessChainDnsServer::create_server(
                 config.id.clone(),
                 context.server_mgr.clone(),
+                context.tunnel_manager.clone(),
                 Some(context.global_process_chains.clone()),
                 Some(context.global_collection_manager.clone()),
                 config.hook_point.clone(),

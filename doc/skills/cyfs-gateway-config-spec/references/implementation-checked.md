@@ -405,6 +405,8 @@ DNS / SOCKS / TUN 的 adapter parser 位于 `src/components/cyfs-gateway-modules
   目标兼容性与路由循环检查由 `stack/stack.rs` 的 manager 处理，目前可接收的目标为 TCP/TLS。
 - `DnsGatewayModule` 安装 `src/components/cyfs-dns/src/cmd_resolve.rs` 的 `resolve` 扩展，
   支持默认 DNS、指定 DNS IP/端口或已声明的 name server；不是名为 dns-resolve 的命令。
+- `cyfs-dns/src/dns_server.rs` 的 `run_chain_action` 消费 `forward`、`forward-group` 和
+  `return "rcode <name>"`；转发实现见 `cyfs-dns/src/dns_forward.rs`，不解析也不缓存应答。
 
 ### 21. DSL 当前语法与内建命令
 
