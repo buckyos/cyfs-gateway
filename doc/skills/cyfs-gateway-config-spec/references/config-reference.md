@@ -515,6 +515,9 @@ QUIC / RTCP / SOCKS 的 `stream_idle_timeout`、`connect_timeout` 使用整数�
 
 - `hook_point`
 
+process chain 可用的结束动作：`resolve` 后 `return`、`forward` / `forward-group`（原样转发给上游
+DNS 服务器）、`return "rcode <name>"`（直接返回应答码）、`reject` / `drop`（REFUSED）。
+
 ### `local_dns`
 
 字段：

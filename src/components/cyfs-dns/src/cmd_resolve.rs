@@ -8,10 +8,14 @@ use cyfs_process_chain::{
 use hickory_proto::xfer::Protocol;
 use log::error;
 use name_client::{DnsProvider, NameInfo, NsProvider, RecordType};
-use name_lib::{EncodedDocument, DID};
+use name_lib::{EncodedDocument, NSError, DID};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
+
+/// Error code of a `resolve` whose upstream answered that the name exists, but
+/// not with this record type. The other codes are those of `ServerErrorCode`.
+pub(crate) const RESOLVE_NO_DATA: &str = "NoData";
 
 //todo:implement the cmd_resolve_did
 
@@ -149,16 +153,43 @@ async fn server_error_result(
     code: ServerErrorCode,
     message: impl Into<String>,
 ) -> Result<CommandResult, String> {
+    error_code_result(format!("{:?}", code), message).await
+}
+
+async fn error_code_result(
+    code: String,
+    message: impl Into<String>,
+) -> Result<CommandResult, String> {
     let map = MemoryMapCollection::new_ref();
-    let code_str = format!("{:?}", code);
     let message = message.into();
-    map.insert("code", CollectionValue::String(code_str))
+    map.insert("code", CollectionValue::String(code))
         .await
         .map_err(|e| e.to_string())?;
     map.insert("message", CollectionValue::String(message))
         .await
         .map_err(|e| e.to_string())?;
     Ok(CommandResult::error_with_value(CollectionValue::Map(map)))
+}
+
+/// The result of a query that an upstream DNS server did not answer with
+/// records. It is an error in every case, so that the chain goes on to its next
+/// rule. If it is the last result of the chain, the code decides the response.
+async fn upstream_error_result(
+    error: NSError,
+    query_name: &str,
+    record_type: &str,
+    provider_name: &str,
+) -> Result<CommandResult, String> {
+    let code = match error {
+        NSError::NoRecord(_) => RESOLVE_NO_DATA.to_string(),
+        NSError::NotFound(_) => format!("{:?}", ServerErrorCode::NotFound),
+        _ => format!("{:?}", ServerErrorCode::DnsQueryError),
+    };
+    let message = format!(
+        "Failed to resolve domain {} record_type {} via {}: {:?}",
+        query_name, record_type, provider_name, error
+    );
+    error_code_result(code, message).await
 }
 
 async fn authority_to_collection(authority: &DnsAuthority) -> Result<MemoryMapCollection, String> {
@@ -295,10 +326,13 @@ impl ExternalCommand for CmdResolve {
             {
                 Ok(name_info) => name_info,
                 Err(e) => {
-                    return Ok(CommandResult::error_with_string(format!(
-                        "Failed to resolve domain {} record_type {} via {}: {:?}",
-                        query_name, record_type_str, provider_name, e
-                    )));
+                    return upstream_error_result(
+                        e,
+                        &query_name,
+                        record_type_str,
+                        &provider_name,
+                    )
+                    .await;
                 }
             };
             (provider_name, name_info)
@@ -319,10 +353,13 @@ impl ExternalCommand for CmdResolve {
                 {
                     Ok(name_info) => name_info,
                     Err(e) => {
-                        return Ok(CommandResult::error_with_string(format!(
-                            "Failed to resolve domain {} record_type {} via {}: {:?}",
-                            query_name, record_type_str, provider_name, e
-                        )));
+                        return upstream_error_result(
+                            e,
+                            &query_name,
+                            record_type_str,
+                            &provider_name,
+                        )
+                        .await;
                     }
                 };
                 (provider_name, name_info)
@@ -341,10 +378,13 @@ impl ExternalCommand for CmdResolve {
                 {
                     Ok(name_info) => name_info,
                     Err(e) => {
-                        return Ok(CommandResult::error_with_string(format!(
-                            "Failed to resolve domain {} record_type {} via {}: {:?}",
-                            query_name, record_type_str, provider_name, e
-                        )));
+                        return upstream_error_result(
+                            e,
+                            &query_name,
+                            record_type_str,
+                            &provider_name,
+                        )
+                        .await;
                     }
                 };
                 (provider_name, name_info)
@@ -453,6 +493,10 @@ impl ExternalCommand for CmdResolve {
         Ok(CommandResult::success_with_string("RESOLVE_RESP"))
     }
 }
+
+#[cfg(test)]
+#[path = "cmd_resolve_tests.rs"]
+mod upstream_tests;
 
 #[cfg(test)]
 mod tests {

@@ -681,7 +681,8 @@ pub async fn datagram_forward_group(
     Ok(())
 }
 
-fn policy_max_attempts(policy: &NextUpstreamPolicy, candidate_count: usize) -> usize {
+/// How many candidates of a plan one request may try.
+pub fn policy_max_attempts(policy: &NextUpstreamPolicy, candidate_count: usize) -> usize {
     if !policy.is_enabled() {
         return candidate_count.min(1).max(1);
     }
@@ -693,7 +694,8 @@ fn policy_max_attempts(policy: &NextUpstreamPolicy, candidate_count: usize) -> u
     }
 }
 
-fn should_continue(
+/// Whether `cond` at the candidate `attempted_idx` leads to the next one.
+pub fn should_continue(
     policy: &NextUpstreamPolicy,
     attempted_idx: usize,
     max_attempts: usize,

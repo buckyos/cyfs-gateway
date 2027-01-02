@@ -1,6 +1,7 @@
 #![allow(unused)]
 
 mod cmd_resolve;
+mod dns_forward;
 mod dns_server;
 mod local_dns;
 

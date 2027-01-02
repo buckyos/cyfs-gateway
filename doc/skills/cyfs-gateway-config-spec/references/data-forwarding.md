@@ -37,6 +37,7 @@
 - HTTP server 当前会消费 `server` / `forward` / `forward-group` 动作
 - TCP / TLS / QUIC / RTCP stream stack 当前会消费 `forward` / `forward-group` 动作
 - UDP / RTCP datagram stack 当前会消费 `forward` / `forward-group` 动作
+- `dns` server 当前会消费 `forward` / `forward-group` 动作，按一问一答转发原始 DNS 报文
 - `socks` server 的 `target` / `enable_tunnel` / `rule_config` 会进入代理接入执行路径
 - `enable_tunnel` 虽被传入，当前 `TunnelManager::get_tunnel()` 忽略它，只按目标 URL scheme 选择 builder；不能把它当有效的协议开关
 - `call-stack` 返回 `stack <id>`，由 TCP/TLS 交给支持 ordered stream 的目标；缺失目标、不兼容类型或环路会报错
@@ -233,6 +234,7 @@ group 模式的关键事实：
 
 - stream：只在目标 stream 建立阶段重试；开始双向复制后不切换
 - datagram：只在目标 datagram client 创建阶段重试；session 开始后不切换
+- DNS server：以收到应答为成功；上游拒绝是 `error`，没有应答是 `timeout`，都可以切换候选
 - HTTP `error` / `timeout`：仅在请求仍可安全交给下一候选时重试
 - HTTP 状态码：`http_5xx` 或指定的 `http_502` / `http_503` / `http_504` 需要缓冲并重放请求体
 - HTTP 状态码重试默认只允许 GET、HEAD、PUT、DELETE、OPTIONS、TRACE；`non_idempotent` 会显式放开 POST/PATCH 等方法，并带来重复提交风险

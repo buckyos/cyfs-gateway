@@ -180,6 +180,7 @@ hook_point:
     let server_mgr = Arc::new(ServerManager::new());
     let context = DnsServerContext::new(
         Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
         Arc::new(GlobalProcessChains::new()),
         Arc::new(JsExternalsManager::new()),
         GlobalCollectionManager::create(vec![]).await.unwrap(),
@@ -218,6 +219,7 @@ hook_point:
     let server = ProcessChainDnsServer::create_server(
         config.id,
         Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
         Some(Arc::new(GlobalProcessChains::new())),
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
@@ -251,6 +253,7 @@ hook_point:
     let server = ProcessChainDnsServer::create_server(
         config.id,
         Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
         Some(Arc::new(GlobalProcessChains::new())),
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
@@ -391,6 +394,53 @@ async fn test_authoritative_backend_failure_is_servfail() {
     assert_eq!(response.response_code(), ResponseCode::ServFail);
     assert!(response.answers().is_empty());
     assert!(response.name_servers().is_empty());
+}
+
+#[tokio::test]
+async fn test_chain_action_overrides_the_status_of_an_earlier_resolve() {
+    let server_mgr = Arc::new(ServerManager::new());
+    server_mgr
+        .add_server(Server::NameServer(Arc::new(EmptyAaaaNameServer)))
+        .unwrap();
+    let config = r#"
+type: dns
+id: test
+hook_point:
+  - id: main
+    priority: 1
+    blocks:
+      - id: main
+        block: |
+          call resolve ${REQ.name} ${REQ.record_type} empty_aaaa;
+          eq ${RESOLVE_DNS_STATUS} "temporary_failure" && return "rcode refused";
+          return;
+        "#;
+    let config: DnsServerConfig = serde_yaml_ng::from_str(config).unwrap();
+    let server = ProcessChainDnsServer::create_server(
+        config.id,
+        Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
+        Some(Arc::new(GlobalProcessChains::new())),
+        Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
+        config.hook_point,
+        InnerDnsRecordManager::new(),
+        Some(Arc::new(JsExternalsManager::new())),
+    )
+    .await
+    .unwrap();
+    for (name, expected) in [
+        ("backend.web3.buckyos.ai.", ResponseCode::Refused),
+        ("missing.web3.buckyos.ai.", ResponseCode::NXDomain),
+    ] {
+        let response = query_wire(
+            &server,
+            name,
+            RecordType::A,
+            hickory_proto::xfer::Protocol::Udp,
+        )
+        .await;
+        assert_eq!(response.response_code(), expected, "{name}");
+    }
 }
 
 #[tokio::test]
@@ -711,6 +761,7 @@ hook_point:
     let server = ProcessChainDnsServer::create_server(
         config.id,
         Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
         Some(Arc::new(GlobalProcessChains::new())),
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
@@ -771,6 +822,7 @@ hook_point:
     let server = ProcessChainDnsServer::create_server(
         config.id,
         Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
         Some(Arc::new(GlobalProcessChains::new())),
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
@@ -993,6 +1045,7 @@ hook_point:
     let server = ProcessChainDnsServer::create_server(
         config.id,
         Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
         Some(Arc::new(GlobalProcessChains::new())),
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,
@@ -1077,6 +1130,7 @@ hook_point:
     let global_process_chains = Arc::new(GlobalProcessChains::new());
     let context = DnsServerContext::new(
         Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
         global_process_chains.clone(),
         Arc::new(JsExternalsManager::new()),
         GlobalCollectionManager::create(vec![]).await.unwrap(),
@@ -1142,6 +1196,7 @@ hook_point:
     let server = ProcessChainDnsServer::create_server(
         config.id,
         Arc::downgrade(&server_mgr),
+        TunnelManager::new(),
         Some(Arc::new(GlobalProcessChains::new())),
         Some(GlobalCollectionManager::create(vec![]).await.unwrap()),
         config.hook_point,

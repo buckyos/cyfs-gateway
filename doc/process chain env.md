@@ -229,6 +229,27 @@ cyfs_gateway中各个process chain执行位置都可以通过环境变量获取�
 | `dest_port`   | `String` | 目标端口（可选）          |
 
 
+DNS Server 的 process chain 可以用以下方式结束：
+
+
+| 动作                        | 结果                                                                                    |
+| ------------------------- | ------------------------------------------------------------------------------------- |
+| `return`                  | 使用前面 `resolve` 得到的结果应答                                                                |
+| `forward "<url>"`         | 把查询原样转发给上游 DNS 服务器，见 [forward 使用说明](forward使用说明.md) 的 DNS 转发一节                         |
+| `return "rcode <name>"`   | 直接用该应答码应答，不带记录。可用 `noerror`、`formerr`、`servfail`、`nxdomain`、`notimp`、`refused`，不区分大小写 |
+| `reject` / `drop`         | 应答 REFUSED                                                                            |
+
+
+`rcode noerror` 表示“域名存在，但没有这种记录”。例如不向客户端提供 IPv6 地址：
+
+```text
+match-reg ${REQ.record_type} "^AAAA\$" && return "rcode noerror";
+forward "udp:///192.0.2.53:53";
+```
+
+`forward` 和 `rcode` 优先于前面 `resolve` 留下的状态，因此可以在 `resolve` 失败后改用它们。
+
+
 ### SOCKS Server 环境变量
 
 

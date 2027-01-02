@@ -131,7 +131,7 @@ impl UdpDatagramHandler {
         udp_socket: Arc<UdpSocket>,
         src_addr: SocketAddr,
         dest_addr: SocketAddr,
-        data: Vec<u8>,
+        data: &[u8],
         len: usize,
     ) -> StackResult<Option<NewDatagramSession>> {
         log::debug!("new udp session: {} -> {}", src_addr, dest_addr);
@@ -282,7 +282,8 @@ impl UdpDatagramHandler {
                         ));
                     }
 
-                    let udp_socket = if state.is_local_ip(&dest_addr.ip()) {
+                    let is_own_addr = udp_socket.local_addr().is_ok_and(|own| own == dest_addr);
+                    let udp_socket = if is_own_addr || state.is_local_ip(&dest_addr.ip()) {
                         udp_socket.clone()
                     } else {
                         state.socket_cache.get_socket(dest_addr).await?
@@ -654,6 +655,7 @@ impl UdpDatagramHandler {
                                     let notify = Arc::new(Notify::new());
                                     let is_limit = limiter.is_some();
                                     let session_server = server.clone();
+                                    let session_socket = udp_socket.clone();
                                     if is_limit {
                                         let (sender, receive) =
                                             tokio::sync::mpsc::channel::<Vec<u8>>(512);
@@ -744,6 +746,7 @@ impl UdpDatagramHandler {
                                             session: DatagramSession::Server(
                                                 DatagramServerSession {
                                                     server: session_server,
+                                                    udp_socket: session_socket,
                                                     latest_time: chrono::Utc::now().timestamp()
                                                         as u64,
                                                     notify: notify.clone(),
@@ -756,46 +759,11 @@ impl UdpDatagramHandler {
                                             speed_stat: speed_stat_ref.clone(),
                                         });
                                     } else {
-                                        let buf = datagram_server
-                                            .serve_datagram(
-                                                &data[..len],
-                                                DatagramInfo::new(Some(src_addr.to_string()))
-                                                    .with_dst_addr(Some(dest_addr.to_string())),
-                                            )
-                                            .await
-                                            .map_err(|e| {
-                                                stack_err!(
-                                                    StackErrorCode::ServerError,
-                                                    "server error: {}",
-                                                    e
-                                                )
-                                            })?;
-                                        udp_socket
-                                            .send_to(buf.as_slice(), src_addr)
-                                            .await
-                                            .map_err(|e| {
-                                                stack_err!(
-                                                    StackErrorCode::BindFailed,
-                                                    "send datagram error: {}",
-                                                    e
-                                                )
-                                            })?;
-                                        if let Some(io_dump) = self.io_dump.as_ref() {
-                                            dump_single_datagram(
-                                                io_dump,
-                                                src_addr.to_string(),
-                                                dest_addr.to_string(),
-                                                Vec::new(),
-                                                buf.clone(),
-                                            );
-                                        }
-                                        speed_stat.add_read_data_size(len as u64);
-                                        speed_stat.add_write_data_size(buf.len() as u64);
-
                                         new_session = Some(NewDatagramSession {
                                             session: DatagramSession::Server(
                                                 DatagramServerSession {
                                                     server: session_server,
+                                                    udp_socket: session_socket,
                                                     latest_time: chrono::Utc::now().timestamp()
                                                         as u64,
                                                     notify: notify.clone(),
@@ -1035,6 +1003,7 @@ impl Drop for DatagramForwardSession {
 
 struct DatagramServerSession {
     server: Server,
+    udp_socket: Arc<UdpSocket>,
     latest_time: u64,
     notify: Arc<Notify>,
     speed_stat: Arc<dyn SpeedTracker>,
@@ -1244,7 +1213,6 @@ struct UdpStackInner {
     connection_manager: Option<ConnectionManagerRef>,
     transparent: bool,
     reuse_address: bool,
-    local_ips: Vec<IpAddr>,
     socket_cache: SocketCache,
     handler: Arc<RwLock<Arc<UdpDatagramHandler>>>,
     io_dump: Arc<RwLock<Option<IoDumpStackConfig>>>,
@@ -1265,7 +1233,6 @@ impl UdpStackInner {
             ));
         }
 
-        let local_ips = Self::local_ips()?;
         let io_dump = handler.read().unwrap().io_dump.clone();
         Ok(Self {
             id: builder.id.unwrap(),
@@ -1277,14 +1244,13 @@ impl UdpStackInner {
             connection_manager: builder.connection_manager,
             transparent: builder.transparent,
             reuse_address: builder.reuse_address,
-            local_ips,
             socket_cache: SocketCache::new(),
             io_dump: Arc::new(RwLock::new(io_dump)),
             handler,
         })
     }
 
-    fn local_ips() -> StackResult<Vec<IpAddr>> {
+    fn local_ips() -> Vec<IpAddr> {
         let mut list = vec![];
 
         let interfaces = match list_afinet_netifas() {
@@ -1294,20 +1260,23 @@ impl UdpStackInner {
                     "list local ip error: {}, continuing with loopback-only detection",
                     e
                 );
-                return Ok(list);
+                return list;
             }
         };
         for (_, ip) in interfaces {
             list.push(ip);
         }
-        Ok(list)
+        list
     }
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
         if ip.is_loopback() || ip.is_unspecified() {
             return true;
         }
-        self.local_ips.contains(ip)
+        // Read every time: an interface can get its address after the stack
+        // started. A second socket on an address of this host would take the
+        // datagrams of the listening one.
+        Self::local_ips().contains(ip)
     }
 
     async fn handle_datagram(
@@ -1392,57 +1361,22 @@ impl UdpStackInner {
                             }
                         }
                     } else {
-                        match &server_session.server {
-                            Server::Datagram(server) => {
-                                match server
-                                    .serve_datagram(
-                                        &data[..len],
-                                        DatagramInfo::new(Some(src_addr.to_string()))
-                                            .with_dst_addr(Some(dest_addr.to_string())),
-                                    )
-                                    .await
-                                {
-                                    Ok(resp) => {
-                                        if let Err(e) =
-                                            udp_socket.send_to(resp.as_slice(), &src_addr).await
-                                        {
-                                            log::error!("send datagram error: {}", e);
-                                            *session_guard = None;
-                                        } else {
-                                            if let Some(io_dump) =
-                                                self.io_dump.read().unwrap().clone()
-                                            {
-                                                dump_single_datagram(
-                                                    &io_dump,
-                                                    src_addr.to_string(),
-                                                    dest_addr.to_string(),
-                                                    Vec::new(),
-                                                    resp.clone(),
-                                                );
-                                            }
-                                            server_session.latest_time =
-                                                chrono::Utc::now().timestamp() as u64;
-                                            server_session
-                                                .speed_stat
-                                                .add_read_data_size(len as u64);
-                                            server_session
-                                                .speed_stat
-                                                .add_write_data_size(resp.len() as u64);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::error!("send datagram error: {}", e);
-                                        *session_guard = None;
-                                    }
-                                }
-                            }
-                            _ => {
-                                return Err(stack_err!(
-                                    StackErrorCode::InvalidConfig,
-                                    "Unsupport server type"
-                                ));
-                            }
-                        }
+                        server_session.latest_time = chrono::Utc::now().timestamp() as u64;
+                        let server = server_session.server.clone();
+                        let udp_socket = server_session.udp_socket.clone();
+                        let speed_stat = server_session.speed_stat.clone();
+                        drop(session_guard);
+                        return self
+                            .serve_datagram(
+                                &cleanup.session,
+                                server,
+                                udp_socket,
+                                speed_stat,
+                                src_addr,
+                                dest_addr,
+                                &data[..len],
+                            )
+                            .await;
                     }
                 }
             }
@@ -1454,7 +1388,7 @@ impl UdpStackInner {
             handler.clone()
         };
         if let Some(new_session) = handler_snapshot
-            .handle_datagram(self, udp_socket, src_addr, dest_addr, data, len)
+            .handle_datagram(self, udp_socket, src_addr, dest_addr, &data, len)
             .await?
         {
             let NewDatagramSession {
@@ -1465,6 +1399,14 @@ impl UdpStackInner {
             let notify = match &session {
                 DatagramSession::Forward(session) => session.notify.clone(),
                 DatagramSession::Server(session) => session.notify.clone(),
+            };
+            let serve = match &session {
+                DatagramSession::Server(session) if session.send_handle.is_none() => Some((
+                    session.server.clone(),
+                    session.udp_socket.clone(),
+                    session.speed_stat.clone(),
+                )),
+                _ => None,
             };
             *session_guard = Some(session);
             if let Some(connection_manager) = self.connection_manager.as_ref() {
@@ -1478,6 +1420,75 @@ impl UdpStackInner {
                     controller,
                 ));
             }
+            if let Some((server, udp_socket, speed_stat)) = serve {
+                drop(session_guard);
+                return self
+                    .serve_datagram(
+                        &cleanup.session,
+                        server,
+                        udp_socket,
+                        speed_stat,
+                        src_addr,
+                        dest_addr,
+                        &data[..len],
+                    )
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Answers one datagram. The caller has released the session, so a slow
+    /// answer does not hold back the next datagrams of the same client, and it
+    /// still has its concurrency permit. A failure ends the session.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_datagram(
+        &self,
+        session: &tokio::sync::Mutex<Option<DatagramSession>>,
+        server: Server,
+        udp_socket: Arc<UdpSocket>,
+        speed_stat: Arc<dyn SpeedTracker>,
+        src_addr: SocketAddr,
+        dest_addr: SocketAddr,
+        data: &[u8],
+    ) -> StackResult<()> {
+        let Server::Datagram(server) = server else {
+            return Err(stack_err!(
+                StackErrorCode::InvalidConfig,
+                "Unsupport server type"
+            ));
+        };
+        let info = DatagramInfo::new(Some(src_addr.to_string()))
+            .with_dst_addr(Some(dest_addr.to_string()));
+        let resp = match server.serve_datagram(data, info).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                *session.lock().await = None;
+                return Err(stack_err!(
+                    StackErrorCode::ServerError,
+                    "server error: {}",
+                    e
+                ));
+            }
+        };
+        if let Err(e) = udp_socket.send_to(resp.as_slice(), src_addr).await {
+            *session.lock().await = None;
+            return Err(stack_err!(
+                StackErrorCode::IoError,
+                "send datagram error: {}",
+                e
+            ));
+        }
+        speed_stat.add_read_data_size(data.len() as u64);
+        speed_stat.add_write_data_size(resp.len() as u64);
+        if let Some(io_dump) = self.io_dump.read().unwrap().clone() {
+            dump_single_datagram(
+                &io_dump,
+                src_addr.to_string(),
+                dest_addr.to_string(),
+                Vec::new(),
+                resp,
+            );
         }
         Ok(())
     }
