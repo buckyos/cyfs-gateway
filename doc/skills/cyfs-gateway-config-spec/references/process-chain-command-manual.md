@@ -477,6 +477,16 @@ socks://user:pass@127.0.0.1:1080
 返回 success 值 `RESOLVE_DNS_STATUS`；不能把这类 success 视为解析到了地址。
 查询错误可能返回 error，或宿主可识别的 server-error 结构。
 
+查询默认 DNS、DNS IP 或 IP:port 时，没有得到记录都是 error，所以
+`resolve ... && return;` 会继续执行后面的规则。error 的值是 map，`code` 说明原因；
+如果它是 chain 的最后结果，就决定客户端收到的应答：
+
+| `code` | 含义 | 客户端收到 |
+| --- | --- | --- |
+| `NoData` | 域名存在，但没有这种记录 | NOERROR，空应答 |
+| `NotFound` | 域名不存在 | NXDOMAIN |
+| `DnsQueryError` | 查询失败：超时，或上游答 SERVFAIL、REFUSED 等 | SERVFAIL |
+
 补充说明：
 
 - `verify-jwt`

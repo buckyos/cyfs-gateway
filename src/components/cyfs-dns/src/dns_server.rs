@@ -20,7 +20,7 @@ use rdata::{A, AAAA, CNAME, NS, PTR, SOA, TXT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
-use crate::cmd_resolve::CmdResolve;
+use crate::cmd_resolve::{CmdResolve, RESOLVE_NO_DATA};
 use crate::dns_forward::{forward_query, forward_query_group};
 use crate::map_collection_to_nameinfo;
 use anyhow::Result;
@@ -474,6 +474,16 @@ impl ProcessChainDnsServer {
         })
     }
 
+    /// Whether the chain ended with a `resolve` that found the name, but no record
+    /// of the asked type.
+    async fn is_no_data(value: &CollectionValue) -> bool {
+        let CollectionValue::Map(map) = value else {
+            return false;
+        };
+        let code = map.get("code").await.ok().flatten();
+        code.as_ref().and_then(|code| code.as_str()) == Some(RESOLVE_NO_DATA)
+    }
+
     async fn command_error_to_server_error(&self, value: &CollectionValue) -> Option<ServerError> {
         let CollectionValue::Map(map) = value else {
             return None;
@@ -851,6 +861,9 @@ impl ProcessChainDnsServer {
             .await
             .map_err(into_server_err!(ServerErrorCode::ProcessChainError))?;
         if ret.is_error() {
+            if Self::is_no_data(ret.value_ref()).await {
+                return self.response_code_to_buffer(request, ResponseCode::NoError);
+            }
             if let Some(err) = self.command_error_to_server_error(ret.value_ref()).await {
                 return Err(err);
             }
