@@ -573,6 +573,7 @@ async fn build_acme_mgr_from_config(
         .join("acme_dns_provider");
     cert_config.keystore_path = data_dir.to_string_lossy().to_string();
     if let Some(acme_config) = acme_config.clone() {
+        cert_config.eab = acme_config.eab;
         cert_config.account = acme_config.account;
         if acme_config.issuer.is_some() {
             cert_config.acme_server = acme_config.issuer.unwrap();

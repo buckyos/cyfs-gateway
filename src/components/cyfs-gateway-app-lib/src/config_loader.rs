@@ -188,11 +188,26 @@ impl GatewayConfigParser {
             (None, None) => None,
         };
 
+        let acme_config = parse_acme_config_from_raw_config(&json_value, identity_manager.as_ref());
+        if json_value
+            .pointer("/acme/eab")
+            .is_some_and(|eab| !eab.is_null())
+            && acme_config
+                .as_ref()
+                .and_then(|config| config.issuer.as_deref())
+                .is_none()
+        {
+            return Err(config_err!(
+                ConfigErrorCode::InvalidConfig,
+                "acme.eab requires a valid ACME configuration with an explicit issuer"
+            ));
+        }
+
         Ok(GatewayConfig {
             raw_config,
             identity_manager: identity_manager.clone(),
             limiters_config,
-            acme_config: parse_acme_config_from_raw_config(&json_value, identity_manager.as_ref()),
+            acme_config,
             self_cert_report: parse_self_cert_report_from_raw_config(&json_value)?,
             tls_ca,
             stacks,

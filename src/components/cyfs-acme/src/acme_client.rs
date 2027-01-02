@@ -1,5 +1,6 @@
 //! acme_client.rs
 //! ACME 客户端实现
+use crate::eab::EabRegistration;
 use anyhow::Result;
 use base64::Engine;
 use openssl::{
@@ -84,7 +85,7 @@ struct AccountInner {
 /// ACME 账户信息
 #[derive(Serialize, Deserialize)]
 #[serde(into = "AccountConfig")]
-#[serde(from = "AccountConfig")]
+#[serde(try_from = "AccountConfig")]
 pub struct AcmeAccount {
     inner: Arc<AccountInner>,
 }
@@ -114,19 +115,18 @@ impl Into<AccountConfig> for AcmeAccount {
     }
 }
 
-impl From<AccountConfig> for AcmeAccount {
-    fn from(inner: AccountConfig) -> Self {
-        let key_pem = inner.key.as_bytes();
-        let key =
-            PKey::private_key_from_pem(key_pem).expect("Failed to parse private key from PEM");
+impl TryFrom<AccountConfig> for AcmeAccount {
+    type Error = openssl::error::ErrorStack;
 
-        Self {
+    fn try_from(inner: AccountConfig) -> Result<Self, Self::Error> {
+        let key = PKey::private_key_from_pem(inner.key.as_bytes())?;
+        Ok(Self {
             inner: Arc::new(AccountInner {
                 email: inner.email,
                 key,
                 kid: RwLock::new(inner.kid),
             }),
-        }
+        })
     }
 }
 
@@ -301,6 +301,7 @@ pub struct AcmeClient {
 }
 
 struct AcmeClientInner {
+    registration: Option<EabRegistration>,
     directory: tokio::sync::Mutex<Option<Directory>>,
     http_client: reqwest::Client,
     nonce_manager: NonceManager,
@@ -548,13 +549,23 @@ impl std::fmt::Display for AcmeClient {
 impl AcmeClient {
     // 已有方法改为使用 inner
     pub async fn new(account: AcmeAccount, acme_directory: String) -> Result<Self> {
+        Self::with_registration(account, acme_directory, None)
+    }
+
+    pub(crate) fn with_registration(
+        account: AcmeAccount,
+        acme_directory: String,
+        registration: Option<EabRegistration>,
+    ) -> Result<Self> {
         info!("create acme client, account: {}", account);
         // RFC 8555 6.1 requires a User-Agent.
         let http_client = reqwest::Client::builder()
+            .https_only(registration.is_some() && !cfg!(test))
             .user_agent(concat!("cyfs-acme/", env!("CARGO_PKG_VERSION")))
             .build()?;
 
         let inner = AcmeClientInner {
+            registration,
             directory: tokio::sync::Mutex::new(None),
             http_client,
             nonce_manager: NonceManager::new(),
@@ -599,25 +610,52 @@ impl AcmeClient {
                 })?;
 
             info!("get acme directory success, directory: {:?}", dir);
-            *directory = Some(dir.clone());
-
             if self.account().kid().is_none() {
                 self.register_account(dir.clone()).await?;
             }
+            *directory = Some(dir.clone());
             Ok(dir)
         }
     }
     async fn register_account(&self, directory: Directory) -> Result<()> {
         info!("register acme account, client: {}", self);
-        let payload = serde_json::json!({
-            "termsOfServiceAgreed": true,
-            "contact": [
-                format!("mailto:{}", self.account().email())
-            ]
-        });
+        let mut payload = serde_json::json!({ "termsOfServiceAgreed": true });
+        if self.inner.registration.is_none() || !self.account().email().is_empty() {
+            payload["contact"] = serde_json::json!([format!("mailto:{}", self.account().email())]);
+        }
+        let mut existing = None;
+        if let Some(eab) = &self.inner.registration {
+            if eab.should_lookup() {
+                let lookup = serde_json::json!({ "onlyReturnExisting": true });
+                existing = self.post_account(&directory, &lookup).await?;
+            }
+            if existing.is_none() {
+                payload["externalAccountBinding"] = eab
+                    .binding(&directory.new_account, &self.account_jwk()?)
+                    .await?;
+            }
+        }
+        let kid = match existing {
+            Some(kid) => kid,
+            None => self
+                .post_account(&directory, &payload)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("ACME account not found"))?,
+        };
+        if let Some(eab) = &self.inner.registration {
+            eab.store(self.account(), &kid)?;
+        }
+        self.inner.account.set_kid(kid);
+        Ok(())
+    }
 
+    async fn post_account(
+        &self,
+        directory: &Directory,
+        payload: &serde_json::Value,
+    ) -> Result<Option<String>> {
         let nonce = self.get_nonce(directory.clone()).await?;
-        let jws = self.sign_request_new_account(&directory.new_account, &nonce, &payload)?;
+        let jws = self.sign_request_new_account(&directory.new_account, &nonce, payload)?;
 
         let response = self
             .inner
@@ -633,21 +671,38 @@ impl AcmeClient {
                     .context(format!("register acme account failed, client: {self}"))
             })?;
 
-        if response.status().is_success() {
-            // 获取账户 URL (kid)
-            let kid = response
-                .headers()
-                .get("Location")
-                .ok_or_else(|| anyhow::anyhow!("No Location header in new account response"))?
-                .to_str()?
-                .to_string();
-
-            self.inner.account.set_kid(kid.clone());
-            info!("got account kid: {}", kid);
+        if !response.status().is_success() {
+            let err = Self::response_error(response).await;
+            if payload.get("onlyReturnExisting").is_some()
+                && let Some(http) = err.downcast_ref::<AcmeHttpError>()
+                && http.status == reqwest::StatusCode::BAD_REQUEST
+                && let Ok(problem) = serde_json::from_str::<AcmeError>(&http.body)
+                && problem.type_ == "urn:ietf:params:acme:error:accountDoesNotExist"
+            {
+                return Ok(None);
+            }
+            return Err(err);
         }
+        let kid = response
+            .headers()
+            .get("Location")
+            .ok_or_else(|| anyhow::anyhow!("No Location header in new account response"))?
+            .to_str()?
+            .to_string();
+        let account: AccountResponse = self.handle_response(response).await?;
+        if self.inner.registration.is_some() && (account.status != "valid" || kid.is_empty()) {
+            anyhow::bail!("ACME account is not valid");
+        }
+        Ok(Some(kid))
+    }
 
-        let _: AccountResponse = self.handle_response(response).await?;
-        Ok(())
+    fn account_jwk(&self) -> Result<serde_json::Value> {
+        let rsa = self.account().key().rsa()?;
+        Ok(serde_json::json!({
+            "kty": "RSA",
+            "n": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rsa.n().to_vec()),
+            "e": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rsa.e().to_vec()),
+        }))
     }
 
     /// 专门用于账户注册的签名请求
@@ -664,11 +719,7 @@ impl AcmeClient {
             "alg": "RS256",
             "nonce": nonce,
             "url": url,
-            "jwk": {  // 对于新账户注册，使用 jwk 而不是 kid
-                "kty": "RSA",
-                "n": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.account().key().rsa()?.n().to_vec()),
-                "e": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.account().key().rsa()?.e().to_vec()),
-            }
+            "jwk": self.account_jwk()?
         });
 
         let protected_str = serde_json::to_string(&protected)?;
@@ -1568,6 +1619,7 @@ mod tests {
     fn post_as_get_uses_empty_payload() {
         let client = AcmeClient {
             inner: Arc::new(AcmeClientInner {
+                registration: None,
                 directory: tokio::sync::Mutex::new(None),
                 http_client: reqwest::Client::new(),
                 nonce_manager: NonceManager::new(),

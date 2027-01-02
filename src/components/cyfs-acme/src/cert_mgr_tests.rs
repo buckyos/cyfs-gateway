@@ -1731,3 +1731,6 @@ fn generate_test_cert_between(
     let key = pkey.private_key_to_pem_pkcs8().unwrap();
     (cert, key)
 }
+
+#[path = "eab_tests.rs"]
+mod eab_tests;

@@ -16,6 +16,9 @@ use tokio::task::{JoinHandle, JoinSet};
 
 #[derive(Default)]
 pub(crate) struct MockAcmeState {
+    pub account_requests: Mutex<Vec<Value>>,
+    pub account_exists: AtomicBool,
+    pub lose_registration_response: AtomicBool,
     pub orders: AtomicUsize,
     pub fail_orders: AtomicBool,
     pub refuse_orders: AtomicBool,
@@ -149,7 +152,28 @@ async fn serve(
         .to_string()
         .into_bytes(),
         "/nonce" => Vec::new(),
-        "/account" => json!({"status": "valid"}).to_string().into_bytes(),
+        "/account" => {
+            let request = serde_json::from_slice(&body).unwrap();
+            state.account_requests.lock().unwrap().push(request);
+            if payload["onlyReturnExisting"] == true && !state.account_exists.load(Ordering::SeqCst)
+            {
+                status = "400 Bad Request";
+                json!({"type": "urn:ietf:params:acme:error:accountDoesNotExist"})
+            } else {
+                state.account_exists.store(true, Ordering::SeqCst);
+                if state
+                    .lose_registration_response
+                    .swap(false, Ordering::SeqCst)
+                {
+                    status = "503 Service Unavailable";
+                    json!({"type": "about:blank"})
+                } else {
+                    json!({"status": "valid"})
+                }
+            }
+            .to_string()
+            .into_bytes()
+        }
         "/order" => {
             let id = state.orders.fetch_add(1, Ordering::SeqCst) + 1;
             location = format!("{url}/orders/{id}");

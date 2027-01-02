@@ -723,6 +723,7 @@ pub struct AcmeHostConfig {
 
 #[derive(Deserialize, Clone, Eq, PartialEq)]
 pub struct AcmeConfig {
+    pub eab: Option<cyfs_acme::EabConfig>,
     pub account: Option<String>,
     pub issuer: Option<String>,
     pub dns_providers: Option<HashMap<String, serde_json::Value>>,

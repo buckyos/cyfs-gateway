@@ -16,6 +16,7 @@
 # acme:               # ACME 证书配置（可选）
 #   account: "admin@example.com"  # ACME 账户
 #   issuer: "https://acme-v02.api.letsencrypt.org/directory"  # ACME 服务地址
+#   使用要求 EAB 的 CA 时，请显式指定对应的 issuer，凭据文件配置见 doc/acme-eab.md
 #   dns_providers:     # DNS 校验配置
 #     sn-dns:          # 挑战写到 BuckyOS SN，固定等待 65 秒
 #       sn: https://sn.buckyos.ai
